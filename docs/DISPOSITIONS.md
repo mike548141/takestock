@@ -318,6 +318,60 @@ your own.
 not-proven-encrypted halves and the distinct hosts beside the total.
 `python3 -m takestock.fronting <observation-dir>` prints the table.
 
+## Cryptography the organisation does not control
+
+An outside provider sets the cryptography on its own endpoints, so a finding
+there is not fixed the way a finding on the organisation's own machines is.
+`takestock.nocontrol.build(assets, summary, target)` turns the profile's
+`third_party:` entries into a position on each supplier: how much it matters,
+what can be done about it, when, and what that asks of a procurement.
+
+```python
+from takestock import nocontrol
+section = nocontrol.build(assets, summary, profile)  # {} with no third_party entry
+section["rows"]      # one per declared supplier, most important first
+section["register"]  # every available lever, soonest-closing first
+section["gaps"]      # each with its count, its denominator and the suppliers
+section["handoff"]   # requirements for a procurement, each with the count behind it
+```
+
+**The ranking is measured.** A supplier whose endpoints carry recorded
+information sharing (the `flows` block of `summary.json`, joined by a channel
+leg's host) comes first, then one whose endpoints were graded in the
+observation, then one the profile names and nothing measured. A host is put
+to a supplier with the `falcon_dns` reader's own tables (pass `attribution=`
+to supply them; by default they are built from the profile's `falcon_dns`
+entry), so the two never disagree about who a supplier is. A host under the
+organisation's own domains is never credited to a supplier; where its name is
+a supplier's, it is shown beside that supplier's row with basis `name-only`
+and the row still reads as not measured. Where one vendor accounts for two
+entries, the first declared holds the evidence and the other says so.
+
+**The levers.** Five, in the order to try them: change a setting the
+organisation controls (`setting-we-own`), buy a control the supplier already
+sells (`buy-the-control`), put it in the agreement (`contract`), design
+around the supplier's leg (`design-around`), and accept it on record
+(`accepted-risk`). Which exist depends on the supplier's class: a
+`commodity-provider` sells on published terms one customer cannot move, so it
+has no `contract` lever and the row says why; a `commercial-arrangement`
+supplier has all five; an unstated class rules nothing out and is a gap. A
+lever declared that the class does not have stays on the row, marked
+unavailable, and is counted as a defect. Where the profile also declares the
+supplier under `infrastructure:`, a `setting-we-own` lever is added first
+with basis `derived`.
+
+**The window** says when a lever can next be pulled: `unsigned`,
+`live-workstream`, `dated-renewal`, `re-procurement`, `open`,
+`not-established` (the default: the agreement's dates are not on record) and
+`none-identified`. A window declared without a `window_basis` is `inferred`.
+The register sorts on it, which is a different order from the supplier
+ranking.
+
+**Wording.** Every name, description and sentence comes from a
+`nocontrol.Wording`. Pass your own (`wording=`) to write in another voice; the
+structure and every count stay the same. The profile fields are in
+[`TARGET-PROFILE.md`](TARGET-PROFILE.md#third_party-and-infrastructure).
+
 ## Dispensations
 
 Deciding that a finding can wait is a priority call. It is not, by itself, a

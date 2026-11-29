@@ -9,6 +9,20 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock.nocontrol`: a position on each supplier's cryptography**
+  (`docs/DISPOSITIONS.md`). `build(assets, summary, target)` ranks the
+  profile's `third_party:` entries by evidence (carries recorded information
+  sharing, measured, or only named), attributing hosts with the `falcon_dns`
+  reader's own tables, and says for each which of five levers apply given
+  the supplier's class (`supplier_class:`), when each can next be pulled, and
+  on what basis it was recorded. A product the profile also lists under
+  `infrastructure:` gets a derived `setting-we-own` lever. Returns the ranked
+  rows, a register of available levers ordered by when they close, gaps with
+  their counts and denominators, and requirements for a procurement. Every
+  sentence comes from a replaceable `Wording`. New profile fields:
+  `supplier_class`, `class_basis`, `class_reason`, `levers`, `lever_gap`
+  (`docs/TARGET-PROFILE.md`).
+
 - **The `falcon_dns` reader: outside organisations depended on, from DNS
   lookups** (`docs/COLLECTORS.md`). Reads a CrowdStrike Falcon LogScale export
   of DNS names with lookup counts (the query is in the docs) and puts each

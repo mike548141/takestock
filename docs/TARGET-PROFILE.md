@@ -143,8 +143,8 @@ collector reads is ignored.
 | `plugins` | The plug-in collectors to run, each with its input and settings ([`PLUGINS.md`](PLUGINS.md#declaring-a-plug-in-in-the-target-profile)) | the named plug-ins |
 | `collectors` | Built-in collectors to turn off, each with the reason | every observation |
 | `dns_zones` | Settings for reading supplied zone files | `dns_zones` |
-| `third_party` | Outside providers and the domains they operate; for the `privileged_coverage` plug-in also each one's `role` and `uses` | dispositions, `dns_zones`, the `privileged_coverage` plug-in ([`COLLECTORS.md`](COLLECTORS.md#privileged_coverage)) |
-| `infrastructure` | Infrastructure providers and their domains | `dns_zones` |
+| `third_party` | Outside providers and the domains they operate; for the `privileged_coverage` plug-in also each one's `role` and `uses`; for `nocontrol` also its class and levers | dispositions, `dns_zones`, the `privileged_coverage` plug-in ([`COLLECTORS.md`](COLLECTORS.md#privileged_coverage)), `nocontrol` ([below](#third_party-and-infrastructure)) |
+| `infrastructure` | Infrastructure providers and their domains | `dns_zones`, `nocontrol` |
 | `asset_classes` | The classes of equipment the organisation runs, each with the instruments meant to serve it | the `estate` plug-in ([`COLLECTORS.md`](COLLECTORS.md#estate)) |
 | `endpoint_control_families` | Endpoint control families to leave out, and instruments that evidence a family | the `endpoint_coverage` plug-in ([`COLLECTORS.md`](COLLECTORS.md#endpoint_coverage)) |
 | `lifecycle` | Planned migration and vendor support, per host | every observation |
@@ -402,6 +402,42 @@ Both name outside organisations and the domains they operate, so a DNS
 record pointing into one of those domains is attributed to them. A
 `third_party` entry also marks every host under its domains as operated
 elsewhere when dispositions are proposed.
+
+A `third_party` entry may also say what kind of supplier it is and what can be
+done about its cryptography, which `takestock.nocontrol` reads (see
+[`DISPOSITIONS.md`](DISPOSITIONS.md#cryptography-the-organisation-does-not-control)):
+
+```yaml
+third_party:
+  - name: Example Files
+    uses: [file transfer]
+    domains: [files.example.net]
+    supplier_class: commercial-arrangement
+    class_reason: A service agreement with a named account manager.
+    levers:
+      - lever: contract
+        scope: the transfer service's agreement
+        basis: decided
+        window: dated-renewal
+        window_detail: renews in the middle of 2030
+      - lever: design-around
+        scope: files while in transit
+    lever_gap: Whether the agreement covers the archive copies.
+```
+
+| Field | Means |
+|---|---|
+| `uses`, `role` | What the organisation uses the supplier for; carried onto the row |
+| `supplier_class` | `commodity-provider` (published terms one customer cannot move; no `contract` lever) or `commercial-arrangement` (all five levers). Unstated is a gap |
+| `class_basis`, `class_reason` | `proposed` (the default) or `decided`, and why |
+| `levers` | A list, in the order to read them. Each has `lever` (`setting-we-own`, `buy-the-control`, `contract`, `design-around`, `accepted-risk`), `scope` (what it reaches), `basis` (`proposed` by default), `reason`, `window`, `window_basis` (`evidenced` or `inferred`, the default once a window is given), `window_detail` and, for a bought control, `operated_by` |
+| `lever`, `lever_scope`, `lever_basis`, `lever_reason` | One lever, read when there is no `levers:` list; the window keys then sit on the entry |
+| `lever_gap` | The open question that decides which lever applies |
+| `pq_roadmap` | The supplier's post-quantum position as the organisation records it; it wins over a published position |
+
+An entry whose name also appears, by whole words, in an `infrastructure`
+entry is a product the organisation runs itself, and gets a derived
+`setting-we-own` lever.
 
 ### `lifecycle`
 
