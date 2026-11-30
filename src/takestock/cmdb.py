@@ -33,6 +33,11 @@ What the builder reads from each row of ``assets.json``:
 =====================  ===================================================
 row                    becomes
 =====================  ===================================================
+a cloud resource row   the class ``extra.cloud_resource`` names (a Platform
+(any data state,       and Storage class, or Virtual Machine), keyed on
+checked first)         ``extra.resource_id``, else on its name within
+                       provider, account and type, and contained in a Cloud
+                       Account for ``extra.cloud_account``
 ``data_state`` estate  a Declared Asset Class (``extra``: ``estate_class``,
                        ``estate_state``, ``declared_crypto``,
                        ``collectors_live``, its live instruments by collector
@@ -125,6 +130,13 @@ SCHEMA_FILE = "cmdb-schema.yaml"
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}$")
 
 
+def _ends(value: Any) -> list[str]:
+    """A relationship end as a list: one family or class, or several."""
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    return [str(value)] if value else []
+
+
 class SchemaError(ValueError):
     """The schema does not hold together, or the builder stepped outside it."""
 
@@ -182,9 +194,10 @@ class Schema:
         known = set(self.families) | set(self.classes)
         for name, spec in self.relationships.items():
             for end in ("from", "to"):
-                if spec.get(end) not in known:
-                    out.append(f"relationship {name!r} {end} {spec.get(end)!r} is neither "
-                               "a declared family nor a declared class")
+                for kind in _ends(spec.get(end)):
+                    if kind not in known:
+                        out.append(f"relationship {name!r} {end} {kind!r} is neither "
+                                   "a declared family nor a declared class")
             if not spec.get("test"):
                 out.append(f"relationship {name!r} has no one-sentence test")
             if "built" not in spec:
@@ -935,6 +948,7 @@ _DEVICE_CLASS_CLASS: dict[str, str] = {
     "vpn-gateway": "Network Device",
 }
 _UNTYPED_CLASS = "Host"
+_CLOUD_FAMILY = "Platform and Storage"
 _DECLARED_CLASS = "Declared Asset Class"
 
 _NAME_STATES = ("discovery", "email-auth")
@@ -970,7 +984,20 @@ _NOT_MACHINE_STATES = ("third-party", "certificate", "key-material")
 def _is_machine_row(asset: Mapping[str, Any]) -> bool:
     """True for a row the register reads as about a machine, named or not."""
     return not (_is_estate(asset) or asset.get("data_state") in _NOT_MACHINE_STATES
-                or _is_name_row(asset))
+                or _is_name_row(asset) or _is_cloud_row(asset))
+
+
+def _is_cloud_row(asset: Mapping[str, Any]) -> bool:
+    """True for a row a reader says is about a cloud or platform resource.
+
+    The reader names the resource's class in ``extra.cloud_resource``, with
+    ``resource_name``, and where it has them ``resource_id``,
+    ``cloud_provider``, ``cloud_account``, ``storage_kind``, ``service_kind``,
+    ``substrate`` and ``key_custody``. The register never guesses one from a
+    resource type it has not been told about, and refuses a class outside the
+    Platform and Storage family other than Virtual Machine.
+    """
+    return bool(str((asset.get("extra") or {}).get("cloud_resource") or "").strip())
 
 
 def _installed_software(asset: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -1531,12 +1558,36 @@ class _Builder:
             merged_at=self._recorded_on(asset),
             reason=f"one row named both identifiers ({self.artefact})")
 
+    def _cloud_key(self, asset: Mapping[str, Any]) -> str | None:
+        """A cloud resource's key: the provider's identifier where the row gives
+        one, otherwise its name within its provider, account and kind."""
+        extra = asset.get("extra") or {}
+        rid = str(extra.get("resource_id") or "").strip()
+        if rid:
+            return self._named_key("resource-id", rid, asset)
+        name = str(extra.get("resource_name") or "").strip()
+        if not name:
+            return None
+        scope = ":".join(str(extra.get(k) or "").strip()
+                         for k in ("cloud_provider", "cloud_account", "service_kind"))
+        return self._named_key("estate-name", f"cloud:{scope}:{name}", asset)
+
+    def _account_key(self, asset: Mapping[str, Any]) -> str | None:
+        extra = asset.get("extra") or {}
+        account = str(extra.get("cloud_account") or "").strip()
+        if not account:
+            return None
+        provider = str(extra.get("cloud_provider") or "").strip()
+        return self._named_key("estate-name", f"cloud-account:{provider}:{account}", asset)
+
     def _key_of(self, asset: Mapping[str, Any]) -> str | None:
         """The key of the item a row is about; None for a row about no item."""
         extra = asset.get("extra") or {}
         state = asset.get("data_state")
         host = str(asset.get("host") or "")
         name = str(asset.get("name") or "")
+        if _is_cloud_row(asset):
+            return self._cloud_key(asset)
         if _is_estate(asset):
             return self._named_key("estate-name", f"estate:{name}", asset) if name else None
         if state == "third-party":
@@ -1625,6 +1676,9 @@ class _Builder:
             if _is_machine_row(asset):
                 self._classify_machine_row(asset, key)
                 continue
+            if _is_cloud_row(asset):
+                self._classify_cloud_row(asset, key)
+                continue
             if key is None:
                 continue
             extra = asset.get("extra") or {}
@@ -1646,6 +1700,20 @@ class _Builder:
                 self._names[host] = key
         for machine in self._plan:
             self._set(self._plan_key(machine), _UNTYPED_CLASS, str(machine["name"]))
+
+    def _classify_cloud_row(self, asset: Mapping[str, Any], key: str | None) -> None:
+        extra = asset.get("extra") or {}
+        item_class = str(extra["cloud_resource"]).strip()
+        allowed = sorted(c for c, spec in self.schema.classes.items()
+                         if spec.get("family") == _CLOUD_FAMILY or c == "Virtual Machine")
+        if item_class not in allowed:
+            raise ValueError(f"{self._actor(asset).name} names cloud resource class "
+                             f"{item_class!r}, which is not one of {', '.join(allowed)}")
+        if key is not None:
+            self._set(key, item_class, str(extra.get("resource_name") or ""))
+        account = self._account_key(asset)
+        if account is not None:
+            self._set(account, "Cloud Account", str(extra["cloud_account"]).strip())
 
     def _classify_machine_row(self, asset: Mapping[str, Any], key: str | None) -> None:
         extra = asset.get("extra") or {}
@@ -1767,6 +1835,8 @@ class _Builder:
                     self._edge("presents", name_key, key, strength, seen, actor,
                                qualifier=_TRANSPARENCY_QUALIFIER
                                if asset.get("source") == "ct_dns" else "")
+            if _is_cloud_row(asset):
+                self._cloud_facts(key, asset, extra, strength, seen, actor)
             if self._is_hardware(key):
                 self._machine_facts(key, asset, extra, strength, seen, actor)
             if _is_machine_row(asset):
@@ -1785,6 +1855,21 @@ class _Builder:
                       self._plan_actor)
             self._say(key, "address", ", ".join(machine["addresses"]), strength, valid_at,
                       self._plan_actor)
+
+    def _cloud_facts(self, key: str, asset: Mapping[str, Any], extra: Mapping[str, Any],
+                     strength: str, seen: str, actor: Actor) -> None:
+        """The account a cloud resource is held in: its facts, and one contains
+        edge from it, however many rows name the resource."""
+        account = self._account_key(asset)
+        if account is None:
+            return
+        self._say(account, "name", str(extra["cloud_account"]).strip(), strength, seen, actor)
+        if extra.get("cloud_provider"):
+            self._say(account, "provider", str(extra["cloud_provider"]), strength, seen, actor)
+        held = self._contains.get((account, key))
+        if held is None or ((_STRENGTH_RANK[strength], _invert_date(seen))
+                            < (_STRENGTH_RANK[held[0]], _invert_date(held[1]))):
+            self._contains[(account, key)] = (strength, seen, actor, self._recording)
 
     def _machine_facts(self, key: str, asset: Mapping[str, Any], extra: Mapping[str, Any],
                        strength: str, seen: str, actor: Actor) -> None:
@@ -1952,7 +2037,19 @@ class _Builder:
         elif extra.get("ip_stack") == "unresolved":
             out["address"] = Absence("not-applicable", note="the name resolves to no address")
 
-        if _is_estate(asset):
+        if _is_cloud_row(asset):
+            out["name"] = str(extra.get("resource_name") or "")
+            out["resource_id"] = (str(extra["resource_id"]) if extra.get("resource_id")
+                                  else Absence("not-measured",
+                                               note="the row gives no provider identifier"))
+            for attribute, src in (("provider", "cloud_provider"), ("substrate", "substrate"),
+                                   ("storage_kind", "storage_kind"),
+                                   ("service_kind", "service_kind")):
+                if extra.get(src):
+                    out[attribute] = str(extra[src])
+            if _ISO_DATE.match(str(asset.get("collected_at") or "")):
+                out["last_seen"] = str(asset["collected_at"])
+        elif _is_estate(asset):
             out["name"] = str(extra.get("estate_class") or asset.get("name") or "")
             out["instrument_state"] = str(extra.get("estate_state") or "")
             declared = extra.get("declared_crypto")
@@ -2222,8 +2319,8 @@ def _schema_payload(schema: Schema) -> dict[str, Any]:
                         "note": str(spec.get("note") or ""),
                         "carried_by": sorted(carried.get(name, []))}
                        for name, spec in sorted(schema.attributes.items())],
-        "relationships": [{"name": name, "from": str(spec.get("from") or ""),
-                           "to": str(spec.get("to") or ""),
+        "relationships": [{"name": name, "from": " or ".join(_ends(spec.get("from"))),
+                           "to": " or ".join(_ends(spec.get("to"))),
                            "cardinality": str(spec.get("cardinality") or ""),
                            "asserts": str(spec.get("asserts") or ""),
                            "test": str(spec.get("test") or ""),

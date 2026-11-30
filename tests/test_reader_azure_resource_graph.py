@@ -9,11 +9,14 @@ export.
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
 from pathlib import Path
 
+import cmdbfake
+import pytest
 from entra_helpers import ctx, guid, write
 
-from takestock import config, coverage
+from takestock import cmdb, config, coverage
 from takestock.policy import Policy
 from takestock.readers import azure_resource_graph as reader
 from takestock.readers import library
@@ -87,6 +90,10 @@ def test_a_storage_account_gives_an_at_rest_row_and_a_tls_floor_row(tmp_path):
     assert (rest.data_state, rest.protocol, rest.verdict) == ("at-rest", "azure-storage", "strong")
     assert rest.flags == ["key-custody:platform-managed"]
     assert rest.extra == {"resource_type": STORAGE.lower(), "subscription": SUB_A,
+                          "cloud_resource": "Storage", "resource_name": "stexample01",
+                          "cloud_provider": "Microsoft Azure", "cloud_account": SUB_A,
+                          "service_kind": STORAGE.lower(), "substrate": "provider-run",
+                          "key_custody": "platform-managed",
                           "public_network_access": "Disabled"}
     assert "256-bit AES" in rest.notes and "a platform-managed key" in rest.notes
     assert (floor.data_state, floor.protocol) == ("in-transit", "tls")
@@ -310,3 +317,50 @@ def test_other_headings_are_named_in_the_settings(tmp_path):
     assert rows["Azure storage account stexample01"].flags == [
         "key-custody:platform-managed", "public-network-access:unset"]
     assert rows["Azure storage account stexample01 TLS floor"].protocol_versions == ["TLSv1.1"]
+
+
+def test_the_register_records_each_resource_in_its_subscription(tmp_path):
+    path = _export(tmp_path / "r.csv", [
+        _storage("stexample01"),
+        _row(f"vm-01_OsDisk_1_{HEX32}", DISK, encryptionType="EncryptionAtRestWithPlatformKey"),
+        _row("snap-01", SNAPSHOT, SUB_B, encryptionType="EncryptionAtRestWithCustomerKey"),
+        _row("rsv-01", VAULT),
+        _row("kv-01", KEY_VAULT, enableRbacAuthorization="true"),
+    ])
+    rows = [asdict(a) for a in _run(path).records]
+    register = cmdb.build(cmdbfake.write_observation(tmp_path / "obs", assets=rows))
+    items = {i.label: i for i in register.items.values()}
+    resolved = register.resolved()
+
+    def value(label, attribute):
+        return resolved[items[label].key][attribute].value
+
+    # A storage account's two rows are one item, and no resource is a machine.
+    assert sorted((i.label, i.item_class) for i in items.values()) == [
+        (SUB_A, "Cloud Account"), (SUB_B, "Cloud Account"),
+        ("kv-01", "Platform Service"), ("rsv-01", "Storage"), ("snap-01", "Storage"),
+        ("stexample01", "Storage"), (f"vm-01_OsDisk_1_{HEX32}", "Storage")]
+    assert not [i for i in items.values() if i.family == "Hardware"]
+    assert value(f"vm-01_OsDisk_1_{HEX32}", "storage_kind") == "block"
+    assert value("snap-01", "storage_kind") == "backup"
+    assert value("snap-01", "key_custody") == "customer-managed"
+    assert value("stexample01", "key_custody") == "platform-managed"
+    assert value("kv-01", "service_kind") == KEY_VAULT.lower()
+    assert value("stexample01", "substrate") == "provider-run"
+    assert value("stexample01", "provider") == "Microsoft Azure"
+    assert value(SUB_A, "provider") == "Microsoft Azure"
+    # An account can hold blobs, shares, queues and tables, so no kind is said.
+    assert "storage_kind" not in resolved[items["stexample01"].key]
+    assert resolved[items["stexample01"].key]["resource_id"].value.reason == "not-measured"
+    # Each resource is contained in its subscription, once.
+    held = sorted((register.items[e.from_key].label, register.items[e.to_key].label)
+                  for e in register.edges if e.kind == "contains")
+    assert held == [(SUB_A, "kv-01"), (SUB_A, "rsv-01"), (SUB_A, "stexample01"),
+                    (SUB_A, f"vm-01_OsDisk_1_{HEX32}"), (SUB_B, "snap-01")]
+
+
+def test_a_cloud_resource_class_outside_the_schema_is_refused(tmp_path):
+    rows = [asdict(a) for a in _run(_export(tmp_path / "r.csv", [_storage("st01")])).records]
+    rows[0]["extra"]["cloud_resource"] = "Bucket"
+    with pytest.raises(ValueError, match="'Bucket'"):
+        cmdb.build(cmdbfake.write_observation(tmp_path / "obs", assets=rows))

@@ -180,6 +180,7 @@ exist and of which class, then to record what the row says about them.
 
 | A row that is | becomes |
 |---|---|
+| one a reader marks as a cloud resource (`extra.cloud_resource`), whatever its data state; checked before every row below | that class (Storage, Platform Service, Container Platform or Virtual Machine), keyed on `resource_id`, else on its name within provider, account and type, and contained in a **Cloud Account** |
 | from the target profile's declared estate (`data_state: estate`) | a **Declared Asset Class**: something the organisation says it has, which no instrument may yet have seen |
 | a third-party row naming a vendor (`extra.vendor`) | a **Vendor** |
 | a third-party row naming only a domain (`extra.registrable_domain`) | an **Unattributed Dependency**, keyed on that domain |
@@ -400,12 +401,15 @@ two items, because nothing in either says they are the same machine.
 | Service | Business Service, Technical Service | nothing yet: declared for the organisation to fill |
 | Deployment | Application, Application Instance | nothing yet |
 | Hardware | Server, Endpoint Device, Domain Controller, Network Device, Virtual Machine, Host | machine rows, by host type; with `--ip-plan`, the plan's machines |
+| Platform and Storage | Storage, Platform Service | rows a reader marks as a cloud resource (`extra.cloud_resource`), such as the Azure Resource Graph reader's storage accounts, disks, snapshots, backup vaults and key vaults |
+| Platform and Storage | Container Platform | nothing yet |
 | Software | Software Product, Software Release | rows naming software, on a machine or in an inventory, and releases a row lists |
 | Network and Naming | DNS Name | discovery and mail-authentication rows, DNS-layer readings of a name, and names a zone file publishes |
 | Network and Naming | Network Service | rows naming a listening port on a machine |
 | Network and Naming | Certificate | certificate rows |
 | Network and Naming | Network Range | nothing yet |
-| Location | Site | nothing yet |
+| Location | Cloud Account | the account or subscription a cloud resource row names |
+| Location | Site, Cloud Region | nothing yet |
 | Identity and Secret | Account | nothing yet |
 | Identity and Secret | Credential | key-material rows |
 | Commercial and Organisation | Vendor, Unattributed Dependency | third-party rows |
@@ -417,6 +421,28 @@ of zero and the reason: it is declared for the organisation to populate, so
 an empty class there means *not measured*, not *found empty*. A class that
 rows do feed but that this observation left empty is reported as possibly
 unmeasured, not clean.
+
+**Virtual and cloud resources.** A virtual machine is Hardware whoever owns
+the hosts beneath it; its `substrate` says whose (`physical`, `virtual-own`,
+`virtual-provider` or `provider-run`). A resource with no machine of the
+organisation's at all (object storage, a managed disk, a managed database, a
+serverless function, a container cluster) is in the Platform and Storage
+family, kept apart from Hardware so a count of machines never counts a
+bucket. The register stops at the lowest layer the organisation runs: the
+provider's hardware beneath a cloud resource is not recorded, and the Cloud
+Region it is hosted at, the Cloud Account that contains it and the Contract
+that covers it stand for that hardware. Such a resource is keyed on the
+provider's `resource-id` where the row gives one, because it has no hostname;
+otherwise on its name within its provider, account and resource type. A reader
+says what a row is about in `extra`: `cloud_resource` (the class),
+`resource_name`, and where it has them `resource_id`, `cloud_provider`,
+`cloud_account`, `service_kind`, `storage_kind`, `substrate` and
+`key_custody`. The register never infers a class from a resource type it was
+not told about, and a class outside the Platform and Storage family, other
+than Virtual Machine, is refused. Individual containers
+are not recorded: an Application Instance runs on the Container Platform and
+the image is a Software Release, as an installation is an edge rather than an
+item.
 
 Support and end-of-life dates live on the **Software Release** only: on the
 product, every version would share one date; on each copy, the same date
@@ -565,6 +591,7 @@ aliases in this order, most stable first:
 | Alias kind | What it is |
 |---|---|
 | `estate-name` | A name the organisation assigns: hostname, service name, certificate subject |
+| `resource-id` | The identifier a cloud provider issues for a resource; the key for a resource with no hostname, and ahead of a cloud machine's own hostname |
 | `hostname` | A host's name as an export gives it |
 | `agent-id` | A management agent's install identifier, unchanged by renames |
 | `serial` | A hardware serial number |

@@ -2171,6 +2171,17 @@ as not set.
 | `Azure resource <name>` | at rest, `azure-at-rest` | any other type: `unknown`, `ungraded:azure-resource-type:<type>` |
 | `Azure resource-graph encryption scope` | at rest, `azure-at-rest` | `n/a`, `scope-queried-types-only`: counts by type and subscription, and the custody and exposure totals |
 
+**In the configuration register.** Each storage account, disk, snapshot and
+backup vault becomes a `Storage` item and each key vault a `Platform Service`
+item, contained in a `Cloud Account` for its subscription. The rows say so in
+`extra`: `cloud_resource`, `resource_name`, `cloud_provider`
+(`Microsoft Azure`), `cloud_account`, `service_kind` (the resource type),
+`substrate` (`provider-run`), `storage_kind` (`block` for a disk, `backup` for
+a snapshot or vault, none for a storage account, which can hold blobs, shares,
+queues and tables) and, where read, `key_custody`. The export has no full
+resource identifier, so each item is keyed on its name within its subscription
+and type.
+
 What the grades rest on, from Microsoft's documentation (learn.microsoft.com,
 read on 4 November 2026, New Zealand time):
 

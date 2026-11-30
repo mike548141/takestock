@@ -25,7 +25,7 @@ def test_every_view_is_written(written):
     names = {p.relative_to(out).as_posix() for p in paths}
     assert {"cmdb.json", "cmdb.xlsx", "keys.jsonl", "csv/server.csv",
             "csv/relationships.csv", "csv/contract.csv"} <= names
-    assert len([n for n in names if n.startswith("csv/")]) == 26
+    assert len([n for n in names if n.startswith("csv/")]) == 31
 
 
 def test_the_json_carries_the_schema_beside_the_data(written):

@@ -26,7 +26,7 @@ def _say(value, strength=cmdb.MEASURED, valid_at="2030-01-10", basis=cmdb.PROPOS
 def test_the_bundled_schema_holds_together():
     schema = cmdb.load_schema()
     assert schema.problems() == []
-    assert len(schema.classes) == 25
+    assert len(schema.classes) == 30
     assert schema.unassigned_roles() == []
 
 
@@ -76,6 +76,39 @@ def test_zones_and_locations_are_the_geanz_model_groups():
     # A product can run anywhere, so it has a zone and no location.
     assert "technology_zone" in schema.class_attributes("Software Product")
     assert "technology_location" not in schema.class_attributes("Software Product")
+
+
+def test_a_resource_with_no_machine_beneath_it_has_a_class_and_is_not_a_machine():
+    schema = cmdb.load_schema()
+    for item_class in ("Container Platform", "Storage", "Platform Service"):
+        assert schema.classes[item_class]["family"] == "Platform and Storage"
+        assert {"resource_id", "substrate", "provider"} <= set(
+            schema.class_attributes(item_class))
+    assert schema.allowed_values("substrate") == frozenset(
+        {"physical", "virtual-own", "virtual-provider", "provider-run"})
+    assert schema.allowed_values("storage_kind") == frozenset(
+        {"block", "object", "file", "backup"})
+    for item_class in ("Server", "Host", "Virtual Machine"):
+        assert "substrate" in schema.class_attributes(item_class)
+    assert {"Cloud Region", "Cloud Account"} <= {
+        c for c, spec in schema.classes.items() if spec["family"] == "Location"}
+    # The provider's identifier is matched after the organisation's own names
+    # and before any name a machine reports about itself.
+    ranks = {k: v["rank"] for k, v in schema.vocabularies["alias_kind"].items()}
+    assert ranks["estate-name"] < ranks["resource-id"] < ranks["hostname"] < ranks["agent-id"]
+
+
+def test_a_relationship_end_may_name_several_kinds(tmp_path):
+    raw = copy.deepcopy(cmdb.raw_schema())
+    assert raw["relationships"]["runs-on"]["to"] == ["Hardware", "Platform and Storage"]
+    raw["relationships"]["runs-on"]["to"] = ["Hardware", "Weather"]
+    problems = cmdb.Schema(raw).problems()
+    assert any("runs-on" in p and "'Weather'" in p for p in problems)
+    assert not any("runs-on" in p and "'Hardware'" in p for p in problems)
+    payload = cmdb.build_register(cmdbfake.write_observation(tmp_path))
+    declared = {r["name"]: r for r in payload["schema"]["relationships"]}
+    assert declared["runs-on"]["to"] == "Hardware or Platform and Storage"
+    assert declared["release-of"]["to"] == "Software Product"
 
 
 def test_an_attribute_naming_an_undeclared_vocabulary_is_refused():
@@ -925,7 +958,7 @@ def test_a_torn_observation_is_refused(tmp_path):
 def test_the_payload_carries_the_schema_and_never_a_blank(tmp_path):
     payload = cmdb.build_register(cmdbfake.write_observation(tmp_path))
     assert payload["schema"]["version"] == "1.0.0"
-    assert len(payload["census"]) == 25
+    assert len(payload["census"]) == 30
     for item in payload["items"]:
         declared = cmdb.load_schema().class_attributes(item["class"])
         assert list(item["attributes"]) == declared

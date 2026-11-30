@@ -9,6 +9,26 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **Virtual and cloud resources in the configuration register**
+  (`docs/CMDB.md`). A new family, Platform and Storage, holds what software
+  runs on or keeps data in that is not a machine: `Storage` (a volume,
+  bucket, file share or backup, with `storage_kind` `block`, `object`, `file`
+  or `backup`), `Platform Service` (a managed database, serverless function,
+  queue or key vault) and `Container Platform`. Location gains `Cloud Region`
+  and `Cloud Account`. A new `substrate` attribute says whose hardware is
+  beneath an item (`physical`, `virtual-own`, `virtual-provider`,
+  `provider-run`), on Server, Host, Virtual Machine and the new classes, and
+  `resource_id` with a `resource-id` alias kind (matched after estate names,
+  before hostnames) keys a resource by the provider's identifier. A reader marks a row as a cloud resource in `extra`
+  (`cloud_resource`, `resource_name`, `cloud_provider`, `cloud_account` and
+  the rest); the `azure_resource_graph` reader now does, so its storage
+  accounts, disks, snapshots and backup vaults become Storage items and its
+  key vaults Platform Service items, each contained in its subscription's
+  Cloud Account. A key vault is no longer recorded as a Credential.
+  Relationship ends in the schema may name several families or classes, and
+  the register's schema block writes them joined by "or". The schema now
+  declares 30 classes, so a register writes 31 CSV files.
+
 - **`takestock.nocontrol`: a position on each supplier's cryptography**
   (`docs/DISPOSITIONS.md`). `build(assets, summary, target)` ranks the
   profile's `third_party:` entries by evidence (carries recorded information

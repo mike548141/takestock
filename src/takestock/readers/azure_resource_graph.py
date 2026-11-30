@@ -38,6 +38,15 @@ subscription's name, and the scope row says whether every listed
 subscription contributed a row. It may be a path or a pattern; for a pattern
 the last file in name order is read.
 
+**For the configuration register**, each placed resource's ``extra`` names
+the class it is recorded as (``cloud_resource``: ``Storage`` for an account,
+disk, snapshot or backup vault, ``Platform Service`` for a key vault), with
+``resource_name``, ``cloud_provider``, ``cloud_account`` (the subscription),
+``service_kind`` (the resource type), ``substrate`` (``provider-run``),
+``storage_kind`` (``block`` for a disk, ``backup`` for a snapshot or vault)
+and, where read, ``key_custody``. The export carries no full resource
+identifier, so none is given.
+
 **A storage account gives two rows**, because the export answers two
 questions about it. At rest: whose key encrypts the stored data
 (``keySource``). In transit: the oldest TLS version its endpoints accept.
@@ -187,6 +196,18 @@ KINDS = {
     "microsoft.keyvault/vaults": KEY_VAULT,
 }
 
+#: The configuration register class each kind is recorded as, and its storage
+#: kind. A storage account is given none: one account can hold blobs, file
+#: shares, queues and tables, and the export does not say which this one holds.
+REGISTER_CLASSES = {
+    STORAGE: ("Storage", ""),
+    DISK: ("Storage", "block"),
+    SNAPSHOT: ("Storage", "backup"),
+    BACKUP_VAULT: ("Storage", "backup"),
+    KEY_VAULT: ("Platform Service", ""),
+}
+PROVIDER = "Microsoft Azure"
+
 #: ``encryption.keySource`` on a storage account (Microsoft's values, matched ignoring case).
 KEY_SOURCES = {"microsoft.storage": "platform-managed", "microsoft.keyvault": "customer-managed"}
 
@@ -330,6 +351,7 @@ def _storage_rows(name: str, cell: dict[str, str], base: dict, extra: dict[str, 
     if custody:
         verdict = "strong"
         flags.append(CUSTODY + custody)
+        extra["key_custody"] = custody
         tally["custody"][custody] += 1
         note = (f"The stored data is encrypted under {CUSTODY_WORDS[custody]} "
                 f"(key source {key_raw}). Microsoft documents Azure Storage encryption as "
@@ -404,6 +426,7 @@ def _disk_row(name: str, kind: str, cell: dict[str, str], base: dict, extra: dic
     if custody:
         verdict = "strong"
         flags.append(CUSTODY + custody)
+        extra["key_custody"] = custody
         tally["custody"][custody] += 1
         note = (f"Encrypted at rest under {CUSTODY_WORDS[custody]} ({enc_raw}). Microsoft documents "
                 "the data in managed disks as encrypted with 256-bit AES.")
@@ -547,6 +570,15 @@ def read(path: Path, *, subscriptions: Path | None = None, headings: dict[str, s
         subs_seen[sub] += 1
         kinds[kind or rtype] += 1
         extra: dict[str, str] = {"resource_type": rtype, "subscription": sub}
+        if kind in REGISTER_CLASSES:
+            # What the configuration register records the resource as: a
+            # service Azure runs beneath its interface, held in a subscription.
+            register_class, storage_kind = REGISTER_CLASSES[kind]
+            extra.update({"cloud_resource": register_class, "resource_name": name,
+                          "cloud_provider": PROVIDER, "cloud_account": sub,
+                          "service_kind": rtype, "substrate": "provider-run"})
+            if storage_kind:
+                extra["storage_kind"] = storage_kind
         if kind == STORAGE:
             out.extend(_storage_rows(name, cell, base, extra, tally))
         elif kind in (DISK, SNAPSHOT):

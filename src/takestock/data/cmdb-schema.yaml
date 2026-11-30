@@ -225,22 +225,75 @@ vocabularies:
         A name the organisation assigns: a hostname, service name or
         certificate subject. Survives re-addressing.
       rank: 1
+    resource-id:
+      definition: >-
+        The identifier a cloud provider or platform issues for a resource,
+        such as a subscription-scoped resource path or a provider resource
+        name. Fixed for the life of the resource, so it is the key for a
+        bucket, volume or managed service that has no hostname at all, and
+        it outranks the hostname a cloud machine reports about itself.
+      rank: 2
     hostname:
       definition: A host's name as an export gives it.
-      rank: 2
+      rank: 3
     agent-id:
       definition: >-
         A stable identifier issued by a management agent, one per install,
         unchanged when the machine is renamed or re-addressed.
-      rank: 3
+      rank: 4
     serial:
       definition: >-
         A hardware serial number. Stable, often absent, sometimes mistyped or
         shared.
-      rank: 4
+      rank: 5
     address:
       definition: A network address. Used only when nothing better exists.
-      rank: 5
+      rank: 6
+
+  # Whose hardware is beneath an item, and so how far down the organisation
+  # can see. A machine row often does not say whether the machine is
+  # physical or virtual, and a cloud resource has no hardware the
+  # organisation will ever see; both are facts a change or an outage plan
+  # turns on.
+  substrate:
+    physical:
+      definition: >-
+        A machine the organisation owns or leases, whose hardware it can see
+        and is responsible for.
+    virtual-own:
+      definition: >-
+        A virtual machine or platform on hosts the organisation runs. The
+        hardware beneath it is in the register as its own machines.
+    virtual-provider:
+      definition: >-
+        A virtual machine or platform on a provider's hosts. The organisation
+        runs the operating system and above; the hardware is the provider's
+        and is not seen.
+    provider-run:
+      definition: >-
+        A service the provider runs end to end beneath its interface, such as
+        object storage, a managed database or a serverless function. The
+        organisation configures it and holds its data; no machine of it is
+        visible.
+
+  # What kind of storage a Storage item is. Four kinds, because each is
+  # reached, exposed and backed up differently.
+  storage_kind:
+    block:
+      definition: >-
+        A volume attached to a machine as a disk, such as a cloud managed disk
+        or a storage-array volume.
+    object:
+      definition: >-
+        A store of objects reached over an API by name, such as a cloud
+        storage bucket or blob container. Can be exposed to the internet
+        without any machine in front of it.
+    file:
+      definition: A shared file system reached over a network file protocol.
+    backup:
+      definition: >-
+        A copy kept to restore from: a backup vault, or a snapshot kept on its
+        own outside one.
 
   # Which technology zone of the GEANZ Technologies model an item belongs
   # to, by the model's own codes and names. Each zone's published code ends
@@ -354,9 +407,29 @@ families:
     validated_by: null
     answers: What is running, where, and in which environment.
   Hardware:
-    definition: A physical or virtual machine.
+    definition: >-
+      A physical or virtual machine: a server, endpoint, network device, or a
+      virtual machine on the organisation's own hosts or a cloud provider's.
     validated_by: null
     answers: What machines exist, and how much of each can be seen.
+    note: >-
+      The family is the register's count of machines. A virtual machine is a
+      machine whoever owns the hardware beneath it; substrate says whose.
+  Platform and Storage:
+    definition: >-
+      What software runs on or keeps data in that is not a machine: a
+      container platform, storage, or a service a provider runs beneath its
+      own interface.
+    validated_by: null
+    answers: >-
+      Where software runs and data is kept when there is no machine of the
+      organisation's to point at, and who runs each layer beneath it.
+    note: >-
+      The record stops at the lowest layer the organisation runs. Beneath a
+      cloud resource the provider's hardware is not recorded: the region it is
+      hosted at, the account that contains it and the contract that covers it
+      stand for that hardware. Kept apart from Hardware so a count of machines
+      never counts a bucket.
   Software:
     definition: What is installed, held as a product and its releases.
     validated_by: null
@@ -416,9 +489,9 @@ classes:
   Server:
     family: Hardware
     attributes: [hostname, agent_id, host_type, os, os_version, address, mac_address,
-                 serial_number, criticality, environment, lifecycle_state, sensor_version,
-                 last_seen, disk_encryption_state, key_custody, technology_zone,
-                 technology_location]
+                 serial_number, substrate, criticality, environment, lifecycle_state,
+                 sensor_version, last_seen, disk_encryption_state, key_custody,
+                 technology_zone, technology_location]
     built_from: machine rows whose host type is a server
     answers: What runs on it, is it managed, and what stops if it stops.
 
@@ -451,15 +524,21 @@ classes:
 
   Virtual Machine:
     family: Hardware
-    attributes: [hostname, address, os, os_version, environment, lifecycle_state, last_seen,
+    attributes: [hostname, resource_id, address, os, os_version, substrate, provider,
+                 environment, lifecycle_state, last_seen, disk_encryption_state, key_custody,
                  technology_zone, technology_location]
     built_from: machine rows whose host type is a virtual machine
+    answers: What runs on it, whose hardware is beneath it, and is it managed.
+    note: >-
+      A cloud instance is a virtual machine on a provider's hosts: its
+      substrate says so, and the provider's resource identifier outranks its
+      hostname as a key, because the hostname inside it can be anything.
 
   Host:
     family: Hardware
-    attributes: [hostname, agent_id, os, os_version, address, environment, lifecycle_state,
-                 last_seen, disk_encryption_state, key_custody, technology_zone,
-                 technology_location]
+    attributes: [hostname, agent_id, os, os_version, address, substrate, environment,
+                 lifecycle_state, last_seen, disk_encryption_state, key_custody,
+                 technology_zone, technology_location]
     built_from: >-
       machine rows that do not say what kind of machine they are, and machines
       an IP address plan names, when the build is given one
@@ -468,6 +547,45 @@ classes:
       Its own class rather than a guess, because "nothing said what this is"
       is a finding someone can act on. A row that types the machine moves it
       to the matching class.
+
+  Container Platform:
+    family: Platform and Storage
+    attributes: [name, resource_id, substrate, provider, environment, lifecycle_state,
+                 last_seen, technology_zone, technology_location]
+    built_from: null
+    answers: What runs in containers, on which platform, and who runs the platform.
+    note: >-
+      A cluster or service that runs containers, on the organisation's own
+      machines or run by a provider. Individual containers are not recorded:
+      they come and go by the minute, as installations and addresses do. An
+      Application Instance runs on the platform, and the image it runs is a
+      Software Release.
+
+  Storage:
+    family: Platform and Storage
+    attributes: [name, resource_id, storage_kind, substrate, provider, internet_facing,
+                 disk_encryption_state, key_custody, environment, lifecycle_state, last_seen,
+                 technology_zone, technology_location]
+    built_from: rows a reader marks as a cloud resource of this class
+    answers: Where data is kept, can it be reached from the internet, and who holds its keys.
+    note: >-
+      A volume, bucket, file share or backup vault. A volume attached to a
+      machine is part of that machine and can be moved to another; the data
+      it holds is the reason to record it, so a volume is never folded into
+      its machine.
+
+  Platform Service:
+    family: Platform and Storage
+    attributes: [name, resource_id, service_kind, substrate, provider, internet_facing,
+                 key_custody, environment, lifecycle_state, last_seen, technology_zone,
+                 technology_location]
+    built_from: rows a reader marks as a cloud resource of this class
+    answers: Which provider-run services the estate depends on, and how each is exposed.
+    note: >-
+      A service a provider runs that the organisation configures and puts
+      data or code into, with no machine of its own beneath: a managed
+      database, a serverless function, a queue, a key vault. A whole
+      application bought as a service is an Application, not this.
 
   Software Product:
     family: Software
@@ -524,6 +642,22 @@ classes:
     family: Location
     attributes: [name, description, lifecycle_state]
     built_from: null
+
+  Cloud Region:
+    family: Location
+    attributes: [name, provider, description, lifecycle_state]
+    built_from: null
+    answers: What is lost if a provider's region is lost.
+
+  Cloud Account:
+    family: Location
+    attributes: [name, resource_id, provider, environment, lifecycle_state]
+    built_from: the account a cloud resource row names
+    answers: What a compromise or closure of this account would take with it.
+    note: >-
+      A provider's subscription, account or project: the boundary that holds
+      resources, permissions and the bill. Deleting it deletes what it
+      contains.
 
   Account:
     family: Identity and Secret
@@ -594,10 +728,12 @@ classes:
 relationships:
 
   runs-on:
-    from: Deployment
-    to: Hardware
+    from: [Deployment, Hardware, Platform and Storage]
+    to: [Hardware, Platform and Storage]
     cardinality: N:M
-    asserts: B is the execution substrate for A.
+    asserts: >-
+      B is the execution substrate for A: an application on a machine, a
+      virtual machine on its host, a container platform on virtual machines.
     test: Is B the execution substrate for A?
     wrong_if: >-
       Confused with hosted-at, a question such as "which applications does
@@ -608,11 +744,11 @@ relationships:
       Matching them by name would look joined and be wrong where nobody can see.
 
   hosted-at:
-    from: Hardware
+    from: [Hardware, Platform and Storage]
     to: Location
     cardinality: N:1
-    asserts: Where the machine physically or logically sits.
-    test: If this site or region were lost, would the machine be lost with it?
+    asserts: Where the machine or resource physically or logically sits.
+    test: If this site, region or account were lost, would the item be lost with it?
     built: false
     note: Not drawn; no collector reads locations.
 
@@ -656,8 +792,8 @@ relationships:
       count carries its unit, and counts in different units are never added.
 
   contains:
-    from: Hardware
-    to: Network Service
+    from: [Hardware, Cloud Account]
+    to: [Network Service, Hardware, Platform and Storage]
     cardinality: 1:N
     asserts: The child does not exist without the parent.
     test: If the parent is deleted, does the child cease to exist?
@@ -779,10 +915,12 @@ relationships:
     built: true
 
   part-of:
-    from: Hardware
+    from: [Hardware, Storage]
     to: Hardware
     cardinality: N:1
-    asserts: Physical composition, such as a blade in a chassis.
+    asserts: >-
+      Composition, such as a blade in a chassis or a volume attached to a
+      virtual machine.
     test: Is the left a component of the right's assembly?
     built: false
     note: Not drawn; no collector reads physical composition.
@@ -965,12 +1103,31 @@ attributes:
       Who uses the machine, which is not who is accountable for it; those are
       different relationships.
   hosting_model: {refresh_interval_days: 365, expected_strength: declared}
+  resource_id: {refresh_interval_days: null, expected_strength: reported}
+  substrate:
+    refresh_interval_days: 365
+    expected_strength: reported
+    vocabulary: substrate
+    note: >-
+      Whose hardware is beneath the item. A management system or a cloud
+      provider's API can report it; a machine row that does not say is an
+      absence, not a guess from the host name.
+  storage_kind: {refresh_interval_days: 365, expected_strength: reported, vocabulary: storage_kind}
+  service_kind:
+    refresh_interval_days: 365
+    expected_strength: reported
+    note: The provider's own name for the kind of service, such as a resource type.
   vendor_name: {refresh_interval_days: 365, expected_strength: declared}
   contract_expiry: {refresh_interval_days: null, expected_strength: declared}
   contract_value: {refresh_interval_days: null, expected_strength: declared}
   notice_period: {refresh_interval_days: null, expected_strength: declared}
   support_tier: {refresh_interval_days: 365, expected_strength: declared}
-  provider: {refresh_interval_days: 365, expected_strength: declared}
+  provider:
+    refresh_interval_days: 365
+    expected_strength: reported
+    note: >-
+      The organisation that supplies or runs the item: a support provider, or
+      the cloud provider whose API reports the resource.
   support_hours: {refresh_interval_days: 365, expected_strength: declared}
   escalation_path: {refresh_interval_days: 365, expected_strength: declared}
   licence_metric:
