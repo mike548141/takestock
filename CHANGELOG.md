@@ -9,6 +9,30 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock.lenses`** says which of three questions each observed fact
+  answers: encryption, endpoint management or privileged access. A fact may
+  answer more than one (a device's disk encryption is both encryption and
+  endpoint management), so the per-lens counts overlap on purpose.
+  `lenses_of` classifies one fact from its `data_state`, `source` and flags;
+  `summarise` returns one row per lens, in a fixed order and including a lens
+  with no facts, with its graded share (every verdict but `unknown` and an
+  empty one counts as graded, `n/a` included) and its count graded `weak`. The
+  rules are a `Rules` value a caller can widen with readers of its own
+  (`Rules.with_sources`), and each lens's label and question come from a
+  `Wording` with plain defaults.
+- **`takestock.architecture`** builds the content of an architecture view,
+  with no coordinates in it: `picture` (the estate as declared bands of
+  boxes and edges; each box's state, unless the caller declares it, derived
+  by counting the observation through its selector: holding, below the
+  baseline, or unmeasured, which is never read as passed), `context` (the
+  weak findings split by hardware and software binding, beside the caller's
+  declared risk trajectory and partners) and `keep_and_change` (the measured
+  rows of each kind that usually holds, with their verdicts, and the counts
+  of assets carrying each gap's flag (or, for one row, with no grade), with
+  its unit and denominator). `node_state`, `matches` and `node_reason` are
+  public, and every sentence the builders emit comes from a `Wording` a
+  caller may replace.
+
 - **`takestock diff <before> <after>`** compares two observations through
   their `bom.cdx.json`, prints the comparison as Markdown (or, with
   `--format json`, as JSON with its regressions) and writes it as
