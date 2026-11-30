@@ -2174,7 +2174,9 @@ as not set.
 **In the configuration register.** Each storage account, disk, snapshot and
 backup vault becomes a `Storage` item and each key vault a `Platform Service`
 item, contained in a `Cloud Account` for its subscription. The rows say so in
-`extra`: `cloud_resource`, `resource_name`, `cloud_provider`
+`extra`: `cloud_resource`, `resource_name` (a disk's or snapshot's split
+where a `disk_name_shapes` pattern splits it, as its row name is),
+`cloud_provider`
 (`Microsoft Azure`), `cloud_account`, `service_kind` (the resource type),
 `substrate` (`provider-run`), `storage_kind` (`block` for a disk, `backup` for
 a snapshot or vault, none for a storage account, which can hold blobs, shares,

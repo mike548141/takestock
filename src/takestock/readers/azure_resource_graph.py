@@ -41,7 +41,8 @@ the last file in name order is read.
 **For the configuration register**, each placed resource's ``extra`` names
 the class it is recorded as (``cloud_resource``: ``Storage`` for an account,
 disk, snapshot or backup vault, ``Platform Service`` for a key vault), with
-``resource_name``, ``cloud_provider``, ``cloud_account`` (the subscription),
+``resource_name`` (a disk's split as its row name is, where a shape splits
+it), ``cloud_provider``, ``cloud_account`` (the subscription),
 ``service_kind`` (the resource type), ``substrate`` (``provider-run``),
 ``storage_kind`` (``block`` for a disk, ``backup`` for a snapshot or vault)
 and, where read, ``key_custody``. The export carries no full resource
@@ -574,7 +575,12 @@ def read(path: Path, *, subscriptions: Path | None = None, headings: dict[str, s
             # What the configuration register records the resource as: a
             # service Azure runs beneath its interface, held in a subscription.
             register_class, storage_kind = REGISTER_CLASSES[kind]
-            extra.update({"cloud_resource": register_class, "resource_name": name,
+            # A disk's name is shown split where a shape splits it, as its
+            # row name is, so the joined name never appears whole.
+            parts = (split_disk_name(name, shapes or [])
+                     if kind in (DISK, SNAPSHOT) else None)
+            extra.update({"cloud_resource": register_class,
+                          "resource_name": " ".join(parts) if parts else name,
                           "cloud_provider": PROVIDER, "cloud_account": sub,
                           "service_kind": rtype, "substrate": "provider-run"})
             if storage_kind:

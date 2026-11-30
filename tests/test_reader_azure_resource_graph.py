@@ -225,6 +225,7 @@ def test_disk_name_shapes_split_a_name_into_its_parts(tmp_path):
     assert (split.extra["azure_disk_machine"], split.extra["azure_disk_role"],
             split.extra["azure_disk_uid"]) == ("vm-example-01", "disk1", HEX32)
     assert name not in split.role and name not in split.name
+    assert split.extra["resource_name"] == f"vm-example-01 disk1 {HEX32}"
     assert "Azure managed disk other-disk" in rows
     # A shape must match the whole name, not a part of it.
     assert f"Azure disk snapshot {name}-copy" in rows
