@@ -461,7 +461,8 @@ def _ports_producing_no_row(plan: ProbePlan, table: PortTable) -> list[tuple[str
     return out
 
 
-def _nmap_command(host: str, ports: list[str] | tuple[str, ...]) -> list[str]:
+def nmap_command(host: str, ports: list[str] | tuple[str, ...]) -> list[str]:
+    """The nmap command sent to ``host`` for ``ports`` (each ``"<n>/tcp"``); refuses any other."""
     numbers = []
     for spec in ports:
         m = PORT_SPEC.match(spec)
@@ -473,6 +474,10 @@ def _nmap_command(host: str, ports: list[str] | tuple[str, ...]) -> list[str]:
     family = ["-6"] if is_ipv6_literal(host) else []
     return ["nmap", *NMAP_FLAGS, *family, "-p", ",".join(numbers),
             "--script", NMAP_SCRIPT, scan_address(host)]
+
+
+#: The earlier, private name, kept for callers that import it.
+_nmap_command = nmap_command
 
 
 def parse_nmap(out: str) -> HostScan:
@@ -752,7 +757,7 @@ def _scan_host(step: ProbeStep, table: PortTable, raw_dir: Path | None,
                ref_time: datetime | None,
                role: str = "") -> tuple[list[CryptoAsset], list[str]]:
     host = step.host
-    out = _redact_redirect_queries(run(_nmap_command(host, step.ports), timeout=RUN_TIMEOUT))
+    out = _redact_redirect_queries(run(nmap_command(host, step.ports), timeout=RUN_TIMEOUT))
     if raw_dir:
         (raw_dir / f"nmap-plaintext-{host}.txt").write_text(out)
     scan = parse_nmap(out)

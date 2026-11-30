@@ -32,6 +32,25 @@ command line or a file format, and its entry says how.
   the caller supplies (names, notes, a declared programme) passes through as
   given.
 
+- **`takestock.evidence`** builds the evidence a report shows beside each
+  graded row, as data: the command that re-checks it, built by the
+  collector's own command builder wherever one exists (so the command shown
+  is the command sent) and otherwise written to match what the collector
+  sends, and its files in `raw/` (a name the run did not write is dropped);
+  for a listening service, what is known about fixing its class, in one of
+  four states (`researched`, `verdict-only`, `unresearched`,
+  `not-modelled`), from the port table and a research document the caller
+  names with two maps (its sections by port and by measured protocol); the
+  flows recorded as riding it, capped and most sensitive first; and the
+  standards and dispensations behind the grade. A row read from an export
+  gets no command; every library reader that writes rows is classed as an
+  export, as are the two collectors that read a supplied export (`netdev`,
+  `winrm_config`); the declared-estate reader is derived. A caller may widen
+  the source kinds with readers of its own (`with_sources`), name the
+  certificate-transparency search service its observation used
+  (`ct_search_api`) and adjust each row's commands (`rerun`), and every
+  sentence comes from a `Wording` with plain defaults.
+
 - **`takestock.lenses`** says which of three questions each observed fact
   answers: encryption, endpoint management or privileged access. A fact may
   answer more than one (a device's disk encryption is both encryption and
@@ -795,6 +814,11 @@ command line or a file format, and its entry says how.
   optional `detail`, which a newer source's `cannot_see` is compared with.
 
 ### Changed
+
+- The command builders of the `hsts`, `plaintext_scan`, `ssh_audit` and
+  `smb_scan` collectors are public (`curl_command`, `nmap_command`), as
+  `rdp_scan`'s and `intel_amt`'s already were; the earlier private names
+  still work.
 
 - **Observation archive manifests are schema
   `takestock.observation-archive/2`**: a member may carry `held_in`. A

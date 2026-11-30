@@ -712,7 +712,7 @@ def auth_row(probe: Probe, caps: Capabilities, ref_time: datetime | None) -> Cry
 def measure_http(probe: Probe, raw_dir: Path | None, ref_time: datetime | None) -> CryptoAsset:
     """One row for a port declared to speak HTTP."""
     host, port = probe.host, probe.port
-    out = run(plaintext_scan._nmap_command(host, [f"{port}/tcp"]),
+    out = run(plaintext_scan.nmap_command(host, [f"{port}/tcp"]),
               timeout=plaintext_scan.RUN_TIMEOUT)
     if raw_dir:
         (raw_dir / f"internal-nmap-http-{scan_address(host)}-{port}.txt").write_text(out)

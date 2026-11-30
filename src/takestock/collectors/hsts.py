@@ -137,8 +137,13 @@ def _url(host: str) -> str:
     return f"https://[{address}]/" if is_ipv6_literal(host) else f"https://{address}/"
 
 
-def _curl_command(host: str) -> list[str]:
+def curl_command(host: str) -> list[str]:
+    """The one request sent to ``host``."""
     return ["curl", *CURL_FLAGS, "-m", str(REQUEST_TIMEOUT), _url(host)]
+
+
+#: The earlier, private name, kept for callers that import it.
+_curl_command = curl_command
 
 
 def parse_policy(header: str) -> tuple[int | None, bool, bool, bool]:
@@ -598,7 +603,7 @@ def third_party_reads() -> tuple[int, str]:
 
 
 def _read_once(host: str, raw_dir: Path | None, index: int) -> HeaderRead:
-    out = run(_curl_command(host), timeout=RUN_TIMEOUT)
+    out = run(curl_command(host), timeout=RUN_TIMEOUT)
     if raw_dir:
         suffix = "" if index == 1 else f".read{index}"
         (raw_dir / f"hsts-{host}{suffix}.txt").write_text(redact_capture(out))

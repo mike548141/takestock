@@ -188,10 +188,15 @@ def check_scope(target: dict) -> list[str]:
     return hosts
 
 
-def _nmap_command(host: str) -> list[str]:
+def nmap_command(host: str) -> list[str]:
+    """The one nmap command sent to ``host``."""
     family = ["-6"] if is_ipv6_literal(host) else []
     return ["nmap", *NMAP_FLAGS, *family, "-p", PORT, "--script", NMAP_SCRIPTS,
             scan_address(host)]
+
+
+#: The earlier, private name, kept for callers that import it.
+_nmap_command = nmap_command
 
 
 def budget_lines(hosts: list[str]) -> list[str]:
@@ -339,7 +344,7 @@ def collect(target: dict, raw_dir: Path | None = None,
     for n, host in enumerate(hosts):
         if n:
             _settle()
-        out = run(_nmap_command(host), timeout=RUN_TIMEOUT)
+        out = run(nmap_command(host), timeout=RUN_TIMEOUT)
         if raw_dir:
             (raw_dir / f"nmap-smb-{scan_address(host)}.txt").write_text(out)
         scan = parse_nmap(out)

@@ -196,7 +196,7 @@ def collect(target: dict, raw_dir: Path | None = None,
     assets: list[CryptoAsset] = []
     failures: list[str] = []
     for e in entries:
-        out = run(_nmap_command(e.probe, e.port), timeout=NMAP_RUN_TIMEOUT)
+        out = run(nmap_command(e.probe, e.port), timeout=NMAP_RUN_TIMEOUT)
         if raw_dir:
             (raw_dir / f"nmap-ssh2-{e.probe}-{e.port}.txt").write_text(out)
         asset, failure = asset_from_nmap(InsideHost(e.probe, e.port, ""), out, ref_time,
@@ -375,10 +375,15 @@ def inside_budget_lines(plan: list[list[InsideHost]], instrument: str) -> list[s
     return out
 
 
-def _nmap_command(host: str, port: str) -> list[str]:
+def nmap_command(host: str, port: str) -> list[str]:
+    """The nmap command sent where ssh-audit is not available."""
     family = ["-6"] if is_ipv6_literal(host) else []
     return ["nmap", *NMAP_SSH_FLAGS, *family, "-p", str(int(port)),
             "--script", NMAP_SSH_SCRIPT, scan_address(host)]
+
+
+#: The earlier, private name, kept for callers that import it.
+_nmap_command = nmap_command
 
 
 def parse_nmap_ssh2(out: str) -> tuple[str, dict[str, list[str]], list[str]]:
@@ -512,7 +517,7 @@ def collect_inside(target: dict, raw_dir: Path | None = None,
                 a.extra.update({"ssh_instrument": INSTRUMENT_SSH_AUDIT, "ssh_batch": h.batch})
                 assets.append(a)
             elif nmap:
-                out = run(_nmap_command(h.host, h.port), timeout=NMAP_RUN_TIMEOUT)
+                out = run(nmap_command(h.host, h.port), timeout=NMAP_RUN_TIMEOUT)
                 if raw_dir:
                     (raw_dir / f"nmap-ssh2-{h.host}-{h.port}.txt").write_text(out)
                 asset, failure = asset_from_nmap(h, out, ref_time)
