@@ -33,6 +33,23 @@ command line or a file format, and its entry says how.
   public, and every sentence the builders emit comes from a `Wording` a
   caller may replace.
 
+- **`takestock.workbook`** writes an observation's graded rows and its
+  summary as a workbook for people to sort and filter: a Read me, the
+  inventory (one row per asset, with the grade, the standards reading,
+  evidence depth, the disposition, post-quantum readiness, any MUST-level
+  control not met and whether a dispensation stands behind the wait), the
+  full reading of each control a row is marked against, a summary of
+  verdicts, flags and coverage gaps, and a data dictionary of every column
+  and coded value. The header row is frozen and every column filters.
+  Verdict, disposition and adverse dispensation cells are styled from a
+  `Palette`, and every sheet's column widths come from a `Layout`. Every
+  word a reader sees comes from a `Wording` with plain defaults; the Read
+  me's paragraphs are templates over facts measured off the rows
+  (`readme_facts`), each written only when its fact holds. A
+  `row_hook` may adjust each inventory row before it is written,
+  `Wording.cell_text` is applied to every text cell, and `after_write` runs
+  on the saved file.
+
 - **`takestock diff <before> <after>`** compares two observations through
   their `bom.cdx.json`, prints the comparison as Markdown (or, with
   `--format json`, as JSON with its regressions) and writes it as
