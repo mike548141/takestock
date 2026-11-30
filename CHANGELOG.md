@@ -9,6 +9,29 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock.stages`** builds the content of a staged report's executive
+  part and the orientation that opens its engineer part, as plain JSON-ready
+  dicts any renderer can draw. `executive` gathers the posture (graded, weak
+  and ungraded shares, accepted findings, each verdict with its label), the
+  lens rows (`takestock.lenses`), evidence depth, where encryption is
+  missing (clear text and unverified never added together), the
+  hardware/software horizon of the weak findings, the units of work per
+  disposition track (a shared effort group counted once), the decisions owed
+  by a person, the coverage gaps by kind with their impact and nature
+  splits, how much of the declared estate an instrument reads, the trend
+  (`takestock.diff.trend`, or for a derived observation the reason there is
+  none, with what was read again and when) and the information-sharing join
+  with every asset name and leg reduced to a count. It reads no asset's
+  name, host or address. `engineer` gives the counts an engineer starts
+  from, the assets behind each unit of work and the flows each asset
+  carries. Every sentence and label the module writes comes from a
+  `Wording` with plain defaults (the blocks it gathers from `depth`, `flows`
+  and `diff` keep those modules' own words); tracks are a
+  `remediation.TrackTables` and the lens rules a `lenses.Rules`, both
+  replaceable; a derived observation is described by a `Derivation`. Text
+  the caller supplies (names, notes, a declared programme) passes through as
+  given.
+
 - **`takestock.lenses`** says which of three questions each observed fact
   answers: encryption, endpoint management or privileged access. A fact may
   answer more than one (a device's disk encryption is both encryption and
