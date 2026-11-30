@@ -9,6 +9,31 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock.stages` builds the architect part and all three parts
+  together.** `architect` gathers the estate picture's content and its
+  context (`takestock.architecture`), how to read the part, rows per data
+  state, the judgement-flag families, the lifecycle and agility summaries,
+  the units of work, the remediation view, the profile's declared
+  infrastructure and third parties, the no-control section, shared keys, the
+  Secure Government Email conformance table and every recorded information
+  flow, named. `standards_conformance` reads the rows for the given email
+  domains and keeps what it could not measure as its own count and rows;
+  `by_requirement` collapses them to one entry per requirement, stating a
+  reason, source, citation or detail only when every subject that gives one
+  gives the same, and flagging a disagreement over a reason, citation or
+  detail. `information_sharing_detail` names each flow's organisation and
+  the assets it was measured on, with flow counts by evidence state that
+  partition the flows and tables by channel, classification, category and
+  the organisations nothing measured reaches. `cmdb_stage` gives a
+  configuration register's census: classes by state and items by family,
+  zeros kept, and items by populated class. `build` returns the executive,
+  architect and engineer parts, and the census only when a register is
+  given. New `Wording` fields carry the data-state
+  labels, the reading guide, the flow table's column, facet and matrix words
+  and its fill-ins, and the census state labels. A caller may pass its own
+  remediation view and no-control section, and a `voice` callable rewrites
+  the text of the agility block and the conformance table.
+
 - **`takestock.stages`** builds the content of a staged report's executive
   part and the orientation that opens its engineer part, as plain JSON-ready
   dicts any renderer can draw. `executive` gathers the posture (graded, weak

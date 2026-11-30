@@ -1,13 +1,13 @@
-"""The content of a staged report: the executive part and the engineer's orientation.
+"""The content of a staged report: its executive, architect and engineer parts.
 
 A report on one observation can be read at three altitudes, one after another
 in the same document: an executive part (where the estate stands, what the
 work is, what is owed, what is not yet known), an architect part (where the
 findings land in the estate, the lifecycle and the standards) and an engineer
-part (the inventory itself). This module builds the content of the first and
-the short orientation that opens the third, as plain JSON-ready dicts, so any
-renderer (a page, a document, a slide) draws the same numbers. None of it
-draws anything, and the architect part is not built here.
+part (the inventory itself). This module builds the content of the first two
+and the short orientation that opens the third, as plain JSON-ready dicts, so
+any renderer (a page, a document, a slide) draws the same numbers. None of it
+draws anything.
 
 * :func:`executive`: the top part, assembled from the builders below it
   (:func:`work_units`, :func:`missing_encryption`, :func:`decisions_owed`,
@@ -15,7 +15,14 @@ draws anything, and the architect part is not built here.
   :func:`information_sharing`, :func:`horizon`) and from takestock's
   :mod:`~takestock.lenses`, :mod:`~takestock.depth` and
   :mod:`~takestock.disposition`.
+* :func:`architect`: the middle part, from :mod:`~takestock.architecture`,
+  :mod:`~takestock.lifecycle`, :mod:`~takestock.agility`,
+  :mod:`~takestock.remediation`, :mod:`~takestock.nocontrol`, the
+  conformance table (:func:`standards_conformance`) and the named flows
+  (:func:`information_sharing_detail`).
 * :func:`engineer`: where an engineer reading the inventory should start.
+* :func:`build`: all three, and a configuration register's census
+  (:func:`cmdb_stage`) when one is given.
 
 **The executive part names no asset.** :func:`executive` never reads an
 asset's ``name``, ``host`` or ``ip``: every figure it computes from the
@@ -38,25 +45,50 @@ from a :class:`Wording` with plain defaults; a caller with its own voice
 passes its own and the structure does not change. The blocks it gathers from
 other takestock modules keep those modules' own words: the evidence-depth
 labels and sentences (:mod:`~takestock.depth`), the flow kinds' labels and
-glosses (:data:`takestock.flows.KIND_LABEL`) and the reason
-:func:`takestock.diff.trend` gives when there is nothing to compare. How
-tracks are labelled and ordered is a :class:`~takestock.remediation.TrackTables`,
-and which of three questions a fact answers is a
-:class:`~takestock.lenses.Rules`, both replaceable the same way.
+glosses (:data:`takestock.flows.KIND_LABEL`), the reason
+:func:`takestock.diff.trend` gives when there is nothing to compare, and in
+the architect part the agility, lifecycle, remediation, no-control and
+conformance blocks; the picture and its context take an
+:class:`takestock.architecture.Wording`, and the no-control section and the
+remediation view may be built by the caller in its own words. A ``voice``
+callable, where accepted, rewrites the text of the agility block and the
+conformance table. How tracks are labelled and ordered is a
+:class:`~takestock.remediation.TrackTables`, and which of three questions a
+fact answers is a :class:`~takestock.lenses.Rules`, both replaceable the same
+way.
+
+**The architect part may name.** It names system classes, products and
+suppliers, and its information-flow table names each organisation and the
+assets each flow was measured on, since a join between a register and the
+measurements can only be checked with both ends in view. It holds no copy of
+the inventory: its other tables count rows rather than list them.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from . import binding, coverage, depth, flows, lenses, remediation
+from . import (
+    agility,
+    architecture,
+    binding,
+    coverage,
+    depth,
+    flows,
+    lenses,
+    lifecycle,
+    nocontrol,
+    remediation,
+    sge,
+)
 from . import diff as diff_module
 from .disposition import BASIS_DECIDED, BASIS_PROPOSED, accepted_breakout, load_dispositions
-from .model import CryptoAsset
+from .model import CryptoAsset, is_informational_flag
+from .readers import falcon_dns
 from .remediation import TrackTables
 
 #: Verdicts on the graded scale. ``unknown`` is the absence of a grade, and
@@ -168,6 +200,96 @@ class Wording:
                                "July", "August", "September", "October", "November",
                                "December")
     date_format: str = "{day} {month} {year}"
+
+    # ── the architect part ────────────────────────────────────────────────
+    #: ``data_state`` -> its label in :func:`architect`'s ``by_class`` rows;
+    #: a state not listed is printed as it is stored.
+    state_labels: Mapping[str, str] = field(default_factory=lambda: _frozen({
+        "in-transit": "Data in transit",
+        "at-rest": "Data at rest",
+        "email-auth": "Email authentication",
+        "certificate": "Certificates",
+        "key-material": "Key material",
+        "discovery": "Discovered assets",
+        "platform-integrity": "Platform integrity",
+        "identity": "Identity and privilege",
+        "estate": "Declared asset classes",
+        "third-party": "Third parties",
+    }))
+    #: How to read the architect part: ``{"key", "text"}`` entries, in order.
+    reading_guide: Sequence[Mapping[str, str]] = (
+        _frozen({"key": "layers",
+                 "text": "Evidence is read in layers: whether a thing exists, what it "
+                         "can negotiate, and whether that meets the policy. A fourth "
+                         "layer, the disposition, says what is to be done about it; "
+                         "the tool proposes it and a person decides."}),
+        _frozen({"key": "two-judgements",
+                 "text": "A verdict and a reading against a standard are separate "
+                         "judgements with separate authorities, and one is never "
+                         "merged into the other."}),
+        _frozen({"key": "absence",
+                 "text": "No findings is not a pass. A row not graded was not "
+                         "measured, and a class no instrument reads gives no rows at "
+                         "all, which is a gap rather than a clean result."}),
+    )
+    #: Column key -> its heading in :func:`information_sharing_detail`'s table.
+    flow_column_labels: Mapping[str, str] = field(default_factory=lambda: _frozen({
+        "flow_id": "Flow",
+        "direction": "Direction",
+        "party": "Organisation",
+        "category": "Category",
+        "purpose": "Purpose",
+        "channels": "Channels",
+        "classification": "Classification",
+        "state": "Evidence state",
+        "information": "Information",
+        "compliance": "Compliance flag in the register",
+        "verdict": "Grade of what was measured",
+        "measured_on": "Measured on",
+        "request": "What would close it",
+    }))
+    #: Facet key -> its label as a filter.
+    flow_facet_labels: Mapping[str, str] = field(default_factory=lambda: _frozen({
+        "state": "Evidence state",
+        "direction": "Direction",
+        "classification": "Classification",
+        "category": "Category",
+        "compliance": "Compliance flag",
+    }))
+    #: Matrix key -> (the label of its rows, a note printed with it).
+    flow_matrices: Mapping[str, tuple[str, str]] = field(default_factory=lambda: _frozen({
+        "channel_by_state": (
+            "Channel",
+            "A flow naming several channels is counted on each of their rows, so "
+            "the rows add to more than the number of flows. The evidence state is "
+            "the flow's, not the channel's."),
+        "classification_by_state": ("Classification", ""),
+        "sector_by_state": ("Category", ""),
+        "unmeasured_parties": (
+            "Organisation",
+            "Nothing measured reaches these organisations: the register gives "
+            "no endpoint for their channels, or their channels carry nothing "
+            "cryptographic to measure. That describes the evidence held, not "
+            "the organisations."),
+    }))
+    #: A flow field the register leaves empty, in the table.
+    flow_unrecorded: str = "Not recorded"
+    #: The same, as a row of a matrix.
+    flow_unrecorded_row: str = "(not recorded)"
+    #: A flow with no classification.
+    flow_unclassified: str = "Not classified"
+    #: Appended to a classification the register marks as uncertain.
+    flow_uncertain: str = " (the register is not certain)"
+    #: A flow none of whose channels was measured and graded.
+    flow_ungraded: str = "Nothing measured to grade"
+    #: A data request with a title; ``{id}`` and ``{title}``.
+    flow_request: str = "{id}: {title}"
+    #: Configuration class state -> its label (:data:`CMDB_CLASS_STATES`).
+    cmdb_state_labels: Mapping[str, str] = field(default_factory=lambda: _frozen({
+        "populated": "Holds items",
+        "no-source": "Empty: nothing feeds this class",
+        "source-silent": "Empty: a source is named and gave nothing",
+    }))
 
 
 #: The default words.
@@ -784,3 +906,507 @@ def engineer(assets: Sequence[CryptoAsset], summary: Mapping,
         "work_unit_assets": remediation.unit_assets(list(assets)),
         "flow_assets": dict((summary.get("flows") or {}).get("by_asset") or {}),
     }
+
+
+# ── the architect part ─────────────────────────────────────────────────────
+#
+# Where the findings land: in the estate, the lifecycle and the standards, and
+# what shape the work takes. This part may name a system class, a product or a
+# supplier, since a finding cannot be placed without them, but it is not a
+# second inventory: its tables count rows rather than list them. The one block
+# that names organisations and the assets each flow was measured on is
+# :func:`information_sharing_detail`, because whoever checks a join between a
+# register and the measurements needs to see both ends of it.
+
+#: The keys of a conformance table's sections, in order of severity.
+REQUIREMENT_LEVELS = ("must", "should", "recommended")
+
+
+def _same(values: set[str]) -> str:
+    """The one value every row agrees on, or ``""`` when they differ or say nothing."""
+    return next(iter(values)) if len(values) == 1 else ""
+
+
+def by_requirement(rows: Iterable[Mapping[str, Any]], status: str) -> list[dict]:
+    """The conformance rows of one ``status``, one entry per requirement.
+
+    ``rows`` are :class:`takestock.sge.Conformance` rows as dicts, one per
+    requirement and subject. A requirement failing on several subjects is one
+    piece of work, so it is one entry here, carrying every subject
+    (``subjects``, ``subject_count``) and each subject's own note
+    (``subject_notes``).
+
+    Collapsing must not hide a disagreement. ``reason``, ``source``,
+    ``citation`` and ``detail`` are filled only when every subject that gives
+    one gives the same (a subject that leaves the field empty does not count
+    against it); otherwise they are empty, ``reasons_differ``,
+    ``citations_differ`` or ``details_differ`` says so (a differing
+    ``source`` is left empty with no flag), and the reader goes down to the
+    rows. ``detail`` is read only for ``not-measured`` rows, where
+    a row's ``evidence`` explains what could not be seen (on other rows it
+    names the asset read). ``reason_label`` is the shared reason in words
+    (:data:`takestock.sge.UNMEASURED_LABEL`).
+
+    Entries come in :data:`REQUIREMENT_LEVELS` order, then most subjects
+    first, then by requirement.
+    """
+    groups: dict[str, dict] = {}
+    for r in rows:
+        if r.get("status") != status:
+            continue
+        g = groups.setdefault(r["requirement"], {
+            "requirement": r["requirement"], "title": r.get("title", ""),
+            "level": r.get("level", ""), "scope": r.get("scope", ""),
+            "status": status, "subjects": [], "reasons": set(), "sources": set(),
+            "citations": set(), "details": set(), "subject_notes": {},
+        })
+        g["subjects"].append(r.get("subject", ""))
+        for key, field_name in (("reasons", "reason"), ("sources", "source"),
+                                ("citations", "citation")):
+            if r.get(field_name):
+                g[key].add(r[field_name])
+        if status == sge.NOT_MEASURED and r.get("evidence"):
+            g["details"].add(r["evidence"])
+        if r.get("subject_note"):
+            g["subject_notes"][r.get("subject", "")] = r["subject_note"]
+    out = []
+    for g in groups.values():
+        reasons, sources = g.pop("reasons"), g.pop("sources")
+        citations, details = g.pop("citations"), g.pop("details")
+        reason = _same(reasons)
+        out.append({**g,
+                    "subject_count": len(g["subjects"]),
+                    "reason": reason,
+                    "reasons_differ": len(reasons) > 1,
+                    "reason_label": sge.UNMEASURED_LABEL.get(reason, reason),
+                    "detail": _same(details),
+                    "details_differ": len(details) > 1,
+                    "source": _same(sources),
+                    "citation": _same(citations),
+                    "citations_differ": len(citations) > 1})
+    rank = {level: i for i, level in enumerate(REQUIREMENT_LEVELS)}
+    out.sort(key=lambda g: (rank.get(g["level"], len(rank)), -g["subject_count"],
+                            g["requirement"]))
+    return out
+
+
+def _as_is(value: Any) -> Any:
+    return value
+
+
+def standards_conformance(assets: Sequence[CryptoAsset], email_domains: Iterable[str], *,
+                          bulk_mail_domains: Iterable[str] = (),
+                          parked: Iterable[str] = (),
+                          voice: Callable[[Any], Any] | None = None) -> dict:
+    """The rows read against Secure Government Email, for the architect part.
+
+    ``{}`` when no email domain is given: a conformance table with nothing
+    measured behind it would claim coverage nobody has. ``bulk_mail_domains``
+    and ``parked`` are passed to :func:`takestock.sge.evaluate`.
+
+    Keys: ``standard``, ``domains``, ``counts`` (pass, fail, not measured),
+    ``readings`` (every row), ``unmeasured_reasons``, ``breaches`` (the rows
+    that break a mandatory requirement), ``rows``, and the rows grouped by
+    requirement (:func:`by_requirement`) as ``failing``, ``unmeasurable`` and
+    ``met``. A not-measured row is never folded into a pass or a fail.
+
+    ``voice`` rewrites the text a caller prints in its own voice; it is
+    applied to the rows before they are grouped, so the grouping compares
+    what a reader will see, and to the whole block after. It must leave
+    statuses, identifiers and counts as they are.
+    """
+    domains = list(email_domains or [])
+    if not domains:
+        return {}
+    say = voice or _as_is
+    report = sge.evaluate(list(assets), domains, bulk_mail_domains=tuple(bulk_mail_domains),
+                          parked=tuple(parked))
+    rows = say([asdict(r) for r in report.rows])
+    return say({
+        "standard": report.standard,
+        "domains": domains,
+        "counts": report.counts(),
+        "readings": len(rows),
+        "unmeasured_reasons": report.unmeasured_reasons(),
+        "breaches": [asdict(r) for r in report.breaches()],
+        "rows": rows,
+        "failing": by_requirement(rows, sge.FAIL),
+        "unmeasurable": by_requirement(rows, sge.NOT_MEASURED),
+        "met": by_requirement(rows, sge.PASS),
+    })
+
+
+#: :func:`information_sharing_detail`'s columns, in reading order, and the
+#: group each belongs to. A page shows one table; a narrow document prints the
+#: ``travel`` group and the ``evidence`` group as two tables of the same rows.
+#: The split is made here so every renderer makes the same one.
+FLOW_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("flow_id", "travel"), ("direction", "travel"), ("party", "travel"),
+    ("category", "travel"), ("purpose", "travel"), ("channels", "travel"),
+    ("classification", "travel"), ("state", "travel"),
+    ("information", "evidence"), ("compliance", "evidence"), ("verdict", "evidence"),
+    ("measured_on", "evidence"), ("request", "evidence"),
+)
+
+#: The fields a reader filters the flow table by: each holds a small set of
+#: values, so a filter over it is short.
+FLOW_FACETS: tuple[str, ...] = ("state", "direction", "classification", "category",
+                                "compliance")
+
+
+def _kind_label(kind: str) -> str:
+    return flows.KIND_LABEL.get(kind, (kind, ""))[0]
+
+
+def _matrix(rows: Sequence[Mapping[str, Any]], key: str, label: str, note: str, *,
+            unrecorded: str, multi: bool = False, only: set[str] | None = None) -> dict:
+    """One table of flows by ``key`` against the evidence states.
+
+    When ``multi`` the field is a list (a flow naming three channels is on
+    three rows), so the rows add to more than the flows and ``sums_to_flows``
+    is false: a renderer must not print their total as a count of flows.
+    Rows with most untested flows come first, then the largest.
+    """
+    cols = [{"key": k, "label": _kind_label(k)} for k in flows.KIND_CONCERN]
+    buckets: dict[str, dict[str, int]] = {}
+    for r in rows:
+        kind = str(r.get("kind") or "")
+        if kind not in flows.KIND_RANK:
+            continue
+        values = (list(r.get(key) or []) if multi
+                  else [str(r.get(key) or "").strip() or unrecorded])
+        for value in values:
+            value = str(value).strip()
+            if not value or (only is not None and value not in only):
+                continue
+            buckets.setdefault(value, {c["key"]: 0 for c in cols})[kind] += 1
+    ordered = sorted(buckets.items(),
+                     key=lambda item: (-item[1][flows.KIND_UNJOINED],
+                                       -sum(item[1].values()), item[0]))
+    body = [{"key": name, "label": name, "cells": [cells[c["key"]] for c in cols],
+             "total": sum(cells.values())} for name, cells in ordered]
+    return {
+        "row_label": label,
+        "row_key": key,
+        "multi": multi,
+        "cols": cols,
+        "rows": body,
+        "total": sum(r["total"] for r in body),
+        "sums_to_flows": not multi,
+        "note": note,
+    }
+
+
+def _flow_states(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict]:
+    """``{kind: {"count", "label"}}`` over flows, every kind present even at zero."""
+    counts = {k: 0 for k in flows.KINDS}
+    for r in rows:
+        kind = str(r.get("kind") or "")
+        if kind in counts:
+            counts[kind] += 1
+    return {k: {"count": n, "label": _kind_label(k)} for k, n in counts.items()}
+
+
+def information_sharing_detail(summary: Mapping, wording: Wording = WORDING,
+                               group_column: str = "") -> dict:
+    """Every recorded information flow, named, with the tables that lead into it.
+
+    The same join :func:`information_sharing` reduces to counts, with the
+    organisations, purposes and measured assets kept. ``{}`` when the summary
+    has no flows. The join is a judgement a person wrote down (``basis``), so
+    nothing here is evidence about an organisation, and the words describe the
+    evidence held, never the organisation: a flow is never graded, only the
+    transport an instrument reached (``verdict``).
+
+    ``group_column`` names the register field holding its own grouping of the
+    flows; each row's ``group`` is that field, or ``""`` when none is named.
+
+    Keys: ``basis``, ``register`` (its source, issue, read time and flow
+    count), ``sensitivity_floor``, ``columns`` (:data:`FLOW_COLUMNS` with
+    their labels), ``facets`` (each :data:`FLOW_FACETS` field's values, most
+    common first), ``rows``, ``totals``, ``by_state`` and
+    ``by_state_by_compliance`` (flow counts that partition the flows, so a
+    figure over either can state its total), ``matrices`` (by channel,
+    classification, category, and the organisations nothing measured
+    reaches) and ``kind_labels``.
+    """
+    payload = summary.get("flows") or {}
+    flow_rows = list(payload.get("flows") or [])
+    if not flow_rows:
+        return {}
+    w = wording
+    declared = dict(payload.get("requests") or {})
+
+    def text(value: Any, empty: str) -> str:
+        return str(value or "").strip() or empty
+
+    table: list[dict] = []
+    for r in flow_rows:
+        extra = dict(r.get("extra") or {})
+        kind = str(r.get("kind") or "")
+        classification = text(r.get("classification"), w.flow_unclassified)
+        if not r.get("classification_certain"):
+            classification += w.flow_uncertain
+        requests = [str(g) for g in (r.get("data_requests") or [])]
+        table.append({
+            "flow_id": str(r.get("flow_id") or ""),
+            "direction": text(r.get("direction"), w.flow_unrecorded),
+            "party": text(r.get("party"), w.flow_unrecorded),
+            "category": text(extra.get("external_category"), w.flow_unrecorded),
+            "purpose": text(extra.get("purpose"), w.flow_unrecorded),
+            "information": text(extra.get("information_type"), w.flow_unrecorded),
+            "channels": [str(c) for c in (r.get("channels") or [])],
+            "classification": classification,
+            "sensitive": bool(r.get("sensitive")),
+            "kind": kind,
+            "state": _kind_label(kind),
+            "compliance": text(r.get("compliance_flag"), w.flow_unrecorded),
+            "verdict": text(r.get("worst_verdict"), w.flow_ungraded),
+            "measured_on": [str(a) for a in (r.get("assets") or [])],
+            "request": "; ".join(
+                w.flow_request.format(id=g, title=declared[g]["title"])
+                if g in declared and declared[g].get("title") else g
+                for g in requests),
+            "group": str(extra.get(group_column) or "").strip() if group_column else "",
+        })
+
+    measured = {r["party"] for r in table
+                if r["kind"] in (flows.KIND_MEASURED, flows.KIND_MEASURED_PARTIAL)}
+    unmeasured = sorted({r["party"] for r in table
+                         if r["kind"] in (flows.KIND_UNJOINED, flows.KIND_NOT_CRYPTOGRAPHIC)}
+                        - measured)
+
+    facets = []
+    for key in FLOW_FACETS:
+        counts: dict[str, int] = {}
+        for r in table:
+            counts[str(r[key])] = counts.get(str(r[key]), 0) + 1
+        facets.append({
+            "key": key, "label": w.flow_facet_labels.get(key, key),
+            "values": [{"value": v, "count": n}
+                       for v, n in sorted(counts.items(), key=lambda kv: -kv[1])],
+        })
+
+    def matrix(name: str, key: str, **kw: Any) -> dict:
+        label, note = w.flow_matrices.get(name, (key, ""))
+        return _matrix(table, key, label, note, unrecorded=w.flow_unrecorded_row, **kw)
+
+    return {
+        "basis": str(payload.get("basis") or ""),
+        "register": {k: v for k, v in (payload.get("register") or {}).items()
+                     if k in ("source", "issued", "read_at", "flows")},
+        "sensitivity_floor": str(payload.get("sensitivity_floor") or flows.SENSITIVITY_FLOOR),
+        "columns": [{"key": k, "label": w.flow_column_labels.get(k, k), "group": grp}
+                    for k, grp in FLOW_COLUMNS],
+        "facets": facets,
+        "rows": table,
+        "totals": {
+            "flows": len(table),
+            "parties": len({r["party"] for r in table}),
+            "channels": len({c for r in table for c in r["channels"]}),
+            "sensitive_flows": sum(1 for r in table if r["sensitive"]),
+            "parties_no_measurement": len(unmeasured),
+        },
+        "by_state": _flow_states(table),
+        "by_state_by_compliance": {
+            flag: _flow_states([r for r in table if r["compliance"] == flag])
+            for flag in sorted({r["compliance"] for r in table})},
+        "matrices": {
+            "channel_by_state": matrix("channel_by_state", "channels", multi=True),
+            "classification_by_state": matrix("classification_by_state", "classification"),
+            "sector_by_state": matrix("sector_by_state", "category"),
+            "unmeasured_parties": matrix("unmeasured_parties", "party", only=set(unmeasured)),
+        },
+        "kind_labels": {k: {"label": v[0], "gloss": v[1]} for k, v in flows.KIND_LABEL.items()},
+    }
+
+
+def _declared(entries: Any, fields: tuple[tuple[str, bool], ...]) -> list[dict]:
+    """The profile's declaration as given: each mapping's named fields, lists as lists."""
+    return [{name: (list(e.get(name, []) or []) if is_list else e.get(name, ""))
+             for name, is_list in fields}
+            for e in (entries or []) if isinstance(e, Mapping)]
+
+
+def architect(assets: Sequence[CryptoAsset], summary: Mapping,
+              profile: Mapping[str, Any] | None = None, *,
+              wording: Wording = WORDING,
+              tracks: TrackTables | None = None,
+              picture_spec: Mapping[str, Any] | None = None,
+              picture_wording: architecture.Wording = architecture.WORDING,
+              risk_trajectory: str = "",
+              partners: Iterable[Any] = (),
+              standards_args: Mapping[str, Any] | None = None,
+              group_column: str = "",
+              plan: Mapping[str, Any] | None = None,
+              no_control: Mapping[str, Any] | None = None,
+              attribution: falcon_dns.Attribution | None = None,
+              nocontrol_wording: nocontrol.Wording = nocontrol.DEFAULT_WORDING,
+              voice: Callable[[Any], Any] | None = None) -> dict:
+    """The architect part: where the findings land and what shape the work takes.
+
+    ``profile`` is the target profile; its ``infrastructure``, ``third_party``
+    and ``discovery.email_domains`` are read. The estate picture is declared by
+    ``picture_spec`` (:func:`takestock.architecture.picture`) and the context
+    by ``risk_trajectory`` and ``partners``
+    (:func:`takestock.architecture.context`), all in ``picture_wording``.
+    ``standards_args`` are the keyword arguments for
+    :func:`standards_conformance` (``bulk_mail_domains``, ``parked``); by
+    default they are read from the profile by takestock's own readers.
+
+    ``plan`` and ``no_control`` are the remediation view and the
+    no-control section; a caller that words them its own way passes its own,
+    otherwise :func:`takestock.remediation.plan` (over ``tracks``) and
+    :func:`takestock.nocontrol.build` (with ``attribution`` and
+    ``nocontrol_wording``) build them. ``voice`` is applied to the agility
+    block and the standards table (see :func:`standards_conformance`).
+
+    Keys, in order: ``opening`` (``context``, ``picture`` as content with no
+    geometry, ``reading_guide``, ``keep_and_change``), ``by_class`` (rows per
+    ``data_state``, largest first), ``finding_classes`` (flag families on
+    judgement flags, most first), ``lifecycle``, ``agility``, ``programme``
+    (:func:`work_units`), ``remediation``, ``declared_infrastructure`` and
+    ``third_party`` (the profile's declarations as given), ``no_control``,
+    ``shared_keys``, ``standards_conformance`` and
+    ``information_sharing_detail``.
+    """
+    prof = profile or {}
+    say = voice or _as_is
+    rows = list(assets)
+    by_state: dict[str, dict] = {}
+    for a in rows:
+        row = by_state.setdefault(a.data_state, {
+            "state": a.data_state,
+            "label": wording.state_labels.get(a.data_state, a.data_state),
+            "total": 0, "by_verdict": {}, "internet_facing": 0, "public_evidence": 0,
+        })
+        row["total"] += 1
+        row["by_verdict"][a.verdict] = row["by_verdict"].get(a.verdict, 0) + 1
+        row["internet_facing"] += 1 if a.internet_facing else 0
+        row["public_evidence"] += 1 if a.source_class == "public" else 0
+
+    classes: dict[str, int] = {}
+    for a in rows:
+        for f in a.flags:
+            if not is_informational_flag(f):
+                family = f.split(":")[0]
+                classes[family] = classes.get(family, 0) + 1
+
+    if standards_args is None:
+        standards_args = {"bulk_mail_domains": sge.bulk_mail_domains(dict(prof)),
+                          "parked": tuple(sge.parked_domains(dict(prof)))}
+    email_domains = (prof.get("discovery") or {}).get("email_domains") or []
+
+    return {
+        "opening": {
+            "context": architecture.context(rows, risk_trajectory=risk_trajectory,
+                                            partners=partners, wording=picture_wording),
+            "picture": architecture.picture(rows, picture_spec or {}, picture_wording),
+            "reading_guide": [dict(entry) for entry in wording.reading_guide],
+            "keep_and_change": architecture.keep_and_change(rows, picture_wording),
+        },
+        "by_class": sorted(by_state.values(), key=lambda r: -r["total"]),
+        "finding_classes": _by_count(classes),
+        "lifecycle": lifecycle.lifecycle_summary(rows),
+        "agility": say(agility.agility(rows)),
+        "programme": work_units(rows, tracks),
+        "remediation": (dict(plan) if plan is not None
+                        else remediation.plan(rows, dict(summary), tracks=tracks)),
+        "declared_infrastructure": _declared(prof.get("infrastructure"),
+                                             (("name", False), ("crypto", True),
+                                              ("collect", False))),
+        "third_party": _declared(prof.get("third_party"),
+                                 (("name", False), ("uses", True), ("role", False))),
+        "no_control": (dict(no_control) if no_control is not None
+                       else nocontrol.build(rows, summary, prof, attribution=attribution,
+                                            wording=nocontrol_wording)),
+        "shared_keys": summary.get("shared_keys", {}) or {},
+        "standards_conformance": standards_conformance(rows, email_domains, voice=voice,
+                                                       **standards_args),
+        "information_sharing_detail": information_sharing_detail(summary, wording,
+                                                                 group_column),
+    }
+
+
+# ── the configuration register's census ────────────────────────────────────
+
+#: The states a declared configuration class can be in, populated first. The
+#: two empty states are opposite facts and are never merged: nothing feeds a
+#: ``no-source`` class, while a ``source-silent`` class names a source that
+#: gave nothing, which may be evidence not gathered rather than nothing there.
+CMDB_CLASS_STATES = ("populated", "no-source", "source-silent")
+
+
+def cmdb_stage(register: Any, wording: Wording = WORDING) -> dict:
+    """A configuration register's census as figures can draw it.
+
+    ``register`` is a :class:`takestock.cmdb.Cmdb` (anything with ``items``
+    and ``census()``). ``by_class_state`` counts classes per
+    :data:`CMDB_CLASS_STATES` entry, every state present even at zero, so a
+    figure shows the empty classes as well as the full ones; sizes are in
+    ``by_family`` (every family, largest first, zeros kept) and ``by_class``
+    (populated classes only). Each mapping is ``{key: {"count", "label"}}``.
+    """
+    state_counts = {state: 0 for state in CMDB_CLASS_STATES}
+    family_counts: dict[str, int] = {}
+    class_counts: dict[str, int] = {}
+    census = register.census()
+    for row in census:
+        count = int(row.get("items") or 0)
+        family = str(row.get("family") or "")
+        if count:
+            state = "populated"
+            class_counts[str(row.get("class") or "")] = count
+        else:
+            state = "source-silent" if row.get("source") else "no-source"
+        state_counts[state] += 1
+        family_counts[family] = family_counts.get(family, 0) + count
+
+    def segments(counts: Mapping[str, int]) -> dict[str, dict]:
+        return {k: {"count": n, "label": k} for k, n in _by_count(counts).items()}
+
+    return {
+        "items": len(register.items),
+        "classes_declared": len(census),
+        "classes_populated": state_counts["populated"],
+        "by_class_state": {s: {"count": state_counts[s],
+                               "label": wording.cmdb_state_labels.get(s, s)}
+                           for s in CMDB_CLASS_STATES},
+        "by_family": segments(family_counts),
+        "by_class": segments(class_counts),
+    }
+
+
+# ── every part ─────────────────────────────────────────────────────────────
+
+def build(assets: Sequence[CryptoAsset], summary: Mapping, meta: Mapping,
+          diff: Mapping[str, Any] | None = None,
+          profile: Mapping[str, Any] | None = None, *,
+          wording: Wording = WORDING,
+          tracks: TrackTables | None = None,
+          lens_rules: lenses.Rules = lenses.RULES,
+          derivation: Derivation | None = None,
+          programme: Mapping[str, Any] | None = None,
+          architect_options: Mapping[str, Any] | None = None,
+          cmdb_register: Any = None) -> dict:
+    """Every part of a staged report from one observation: the one structure renderers draw.
+
+    ``executive``, ``architect`` and ``engineer``, built by :func:`executive`,
+    :func:`architect` (with ``profile``, and ``architect_options`` as its
+    further keyword arguments) and :func:`engineer` with the same
+    ``wording`` and ``tracks``. A ``cmdb`` key (:func:`cmdb_stage`) is added
+    only when ``cmdb_register`` is given: building a register is costly, and a
+    block of zeros for a register nobody built would read as a measured
+    nothing.
+    """
+    stages = {
+        "executive": executive(assets, summary, meta, diff, wording=wording, tracks=tracks,
+                               lens_rules=lens_rules, derivation=derivation,
+                               programme=programme),
+        "architect": architect(assets, summary, profile, wording=wording, tracks=tracks,
+                               **dict(architect_options or {})),
+        "engineer": engineer(assets, summary, meta),
+    }
+    if cmdb_register is not None:
+        stages["cmdb"] = cmdb_stage(cmdb_register, wording)
+    return stages

@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 
-from takestock import binding, coverage, flows, lenses
+from takestock import binding, coverage, flows, lenses, sge
 from takestock import stages as st
 from takestock.model import CryptoAsset
 from takestock.remediation import TrackTables
@@ -366,3 +366,252 @@ def test_new_words_change_no_structure() -> None:
 
     assert shape(plain) == shape(other)
     assert other["title"] == "Other" and other["posture"]["by_verdict"]["weak"]["label"] == "W"
+
+
+# ── the architect part ─────────────────────────────────────────────────────
+
+def _conf(requirement: str, subject: str, status: str, **kw: object) -> dict:
+    row: dict = {"requirement": requirement, "title": f"Title {requirement}", "level": "must",
+                 "scope": "domain", "status": status, "subject": subject, "reason": "",
+                 "source": "", "citation": "", "evidence": "", "subject_note": ""}
+    row.update(kw)
+    return row
+
+
+def test_a_requirement_failing_on_several_subjects_is_one_entry() -> None:
+    rows = [_conf("R-2", "a.example.test", "fail", reason="no record", source="s 1"),
+            _conf("R-2", "b.example.test", "fail", reason="no record", source="s 1"),
+            _conf("R-1", "a.example.test", "fail", level="should", reason="weak"),
+            _conf("R-3", "a.example.test", "pass")]
+    out = st.by_requirement(rows, "fail")
+    assert [g["requirement"] for g in out] == ["R-2", "R-1"]
+    first = out[0]
+    assert first["subjects"] == ["a.example.test", "b.example.test"]
+    assert first["subject_count"] == 2
+    assert (first["reason"], first["reasons_differ"], first["source"]) == ("no record", False, "s 1")
+
+
+def test_differing_reasons_are_said_to_differ_not_picked() -> None:
+    rows = [_conf("R-1", "a.example.test", "fail", reason="one"),
+            _conf("R-1", "b.example.test", "fail", reason="two")]
+    (g,) = st.by_requirement(rows, "fail")
+    assert (g["reason"], g["reasons_differ"], g["reason_label"]) == ("", True, "")
+
+
+def test_a_subject_that_gives_no_value_does_not_count_against_it() -> None:
+    rows = [_conf("R-1", "a.example.test", "fail", reason="one", source="s 1"),
+            _conf("R-1", "b.example.test", "fail"),
+            _conf("R-2", "a.example.test", "fail", source="s 1"),
+            _conf("R-2", "b.example.test", "fail", source="s 2")]
+    first, second = st.by_requirement(rows, "fail")
+    assert (first["reason"], first["reasons_differ"], first["source"]) == ("one", False, "s 1")
+    assert second["source"] == ""
+
+
+def test_a_gap_carries_its_kind_in_words_and_its_detail() -> None:
+    rows = [_conf("R-1", "a.example.test", "not-measured", reason=sge.NO_INSTRUMENT,
+                  evidence="Nothing reads this from outside.", subject_note="a only"),
+            _conf("R-1", "b.example.test", "not-measured", reason=sge.NO_INSTRUMENT,
+                  evidence="Nothing reads this from outside.")]
+    (g,) = st.by_requirement(rows, "not-measured")
+    assert g["reason_label"] == sge.UNMEASURED_LABEL[sge.NO_INSTRUMENT]
+    assert (g["detail"], g["details_differ"]) == ("Nothing reads this from outside.", False)
+    assert g["subject_notes"] == {"a.example.test": "a only"}
+
+
+def test_a_pass_or_fail_row_never_puts_its_evidence_in_the_detail() -> None:
+    rows = [_conf("R-1", "a.example.test", "pass", evidence="a.example.test TXT",
+                  citation="Standard, version 1")]
+    (g,) = st.by_requirement(rows, "pass")
+    assert g["detail"] == "" and g["citation"] == "Standard, version 1"
+
+
+def test_no_email_domain_gives_no_conformance_table() -> None:
+    assert st.standards_conformance([_a()], []) == {}
+
+
+def test_the_conformance_table_keeps_what_it_could_not_measure() -> None:
+    out = st.standards_conformance([], ["example.test"])
+    assert list(out) == ["standard", "domains", "counts", "readings", "unmeasured_reasons",
+                         "breaches", "rows", "failing", "unmeasurable", "met"]
+    assert out["readings"] == len(out["rows"]) == sum(out["counts"].values())
+    assert out["counts"][sge.NOT_MEASURED] == sum(out["unmeasured_reasons"].values())
+    assert sum(g["subject_count"] for g in out["unmeasurable"]) == out["counts"][sge.NOT_MEASURED]
+
+
+def test_the_voice_reaches_the_rows_and_the_groups() -> None:
+    def shout(value: object) -> object:
+        if isinstance(value, str):
+            return value.replace("the organisation", "THE ORG")
+        if isinstance(value, dict):
+            return {k: shout(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [shout(v) for v in value]
+        return value
+
+    plain = st.standards_conformance([], ["example.test"])
+    voiced = st.standards_conformance([], ["example.test"], voice=shout)
+    assert json.dumps(voiced) == json.dumps(shout(plain))
+    assert voiced["counts"] == plain["counts"]
+
+
+def _detail_summary() -> dict:
+    base = _flows_summary()
+    rows = base["flows"]["flows"]
+    rows[0].update(classification="Restricted", classification_certain=False,
+                   data_requests=["R1"], assets=[])
+    rows[1].update(classification="", classification_certain=True,
+                   extra={"information_type": "Records", "team": "Finance"})
+    rows[2].update(classification="Restricted", classification_certain=True,
+                   assets=["mail.example.test"], worst_verdict="strong",
+                   channels=["Mail", "Portal"])
+    return base
+
+
+def test_no_flows_gives_no_detail() -> None:
+    assert st.information_sharing_detail({}) == {}
+
+
+def test_each_flow_is_named_and_an_empty_field_is_said_to_be_empty() -> None:
+    out = st.information_sharing_detail(_detail_summary())
+    first, second, third = out["rows"]
+    assert first["party"] == "Party A" and first["purpose"] == st.WORDING.flow_unrecorded
+    assert first["classification"] == "Restricted" + st.WORDING.flow_uncertain
+    assert first["verdict"] == st.WORDING.flow_ungraded
+    assert first["request"] == st.WORDING.flow_request.format(id="R1", title="Endpoint list")
+    assert second["classification"] == st.WORDING.flow_unclassified
+    assert third["measured_on"] == ["mail.example.test"] and third["verdict"] == "strong"
+    assert [c["key"] for c in out["columns"]] == [k for k, _g in st.FLOW_COLUMNS]
+    assert out["register"] == {"source": "register.csv", "flows": 3}
+
+
+def test_the_register_grouping_is_read_only_when_named() -> None:
+    plain = st.information_sharing_detail(_detail_summary())
+    grouped = st.information_sharing_detail(_detail_summary(), group_column="team")
+    assert [r["group"] for r in plain["rows"]] == ["", "", ""]
+    assert [r["group"] for r in grouped["rows"]] == ["", "Finance", ""]
+
+
+def test_the_state_counts_partition_the_flows_and_keep_zeros() -> None:
+    out = st.information_sharing_detail(_detail_summary())
+    assert list(out["by_state"]) == list(flows.KINDS)
+    assert sum(v["count"] for v in out["by_state"].values()) == out["totals"]["flows"] == 3
+    assert out["by_state"][flows.KIND_NOT_CRYPTOGRAPHIC]["count"] == 0
+    for states in out["by_state_by_compliance"].values():
+        assert list(states) == list(flows.KINDS)
+
+
+def test_a_channel_table_says_its_rows_do_not_add_to_the_flows() -> None:
+    m = st.information_sharing_detail(_detail_summary())["matrices"]
+    channels = m["channel_by_state"]
+    assert channels["multi"] and not channels["sums_to_flows"]
+    assert channels["total"] == 4
+    assert [r["key"] for r in channels["rows"]] == ["Portal", "Mail"]
+    assert m["classification_by_state"]["sums_to_flows"]
+
+
+def test_only_organisations_nothing_measured_reaches_are_listed() -> None:
+    out = st.information_sharing_detail(_detail_summary())
+    unmeasured = out["matrices"]["unmeasured_parties"]
+    assert [r["key"] for r in unmeasured["rows"]] == ["Party B"]
+    assert out["totals"]["parties_no_measurement"] == 1
+
+
+def _profile() -> dict:
+    return {"infrastructure": [{"name": "Cloud A", "crypto": ["tls"], "collect": "api"}],
+            "third_party": [{"name": "Supplier B", "uses": ["mail"], "role": "relay"}, "x"],
+            "discovery": {"email_domains": ["example.test"]}}
+
+
+def test_the_architect_part_has_every_key_in_order() -> None:
+    out = st.architect([_a()], _summary([_a()]))
+    assert list(out) == [
+        "opening", "by_class", "finding_classes", "lifecycle", "agility", "programme",
+        "remediation", "declared_infrastructure", "third_party", "no_control",
+        "shared_keys", "standards_conformance", "information_sharing_detail"]
+    assert list(out["opening"]) == ["context", "picture", "reading_guide", "keep_and_change"]
+    assert out["standards_conformance"] == {} and out["information_sharing_detail"] == {}
+    assert out["opening"]["reading_guide"] == [dict(e) for e in st.WORDING.reading_guide]
+
+
+def test_the_architect_part_counts_classes_and_skips_informational_flags() -> None:
+    assets = [_a(verdict="weak", flags=["weak-cipher:rc4", "weak-cipher:des"],
+                 internet_facing=True),
+              _a(verdict="unknown", flags=["ungraded:token"]),
+              _a(data_state="at-rest", verdict="strong", source_class="public"),
+              _a(data_state="unlisted-state")]
+    out = st.architect(assets, _summary(assets))
+    rows = {r["state"]: r for r in out["by_class"]}
+    assert rows["in-transit"]["label"] == st.WORDING.state_labels["in-transit"]
+    assert rows["unlisted-state"]["label"] == "unlisted-state"
+    assert (rows["in-transit"]["total"], rows["in-transit"]["internet_facing"]) == (2, 1)
+    assert rows["at-rest"]["public_evidence"] == 1
+    assert out["finding_classes"] == {"weak-cipher": 2}
+
+
+def test_the_profile_declarations_are_carried_as_given() -> None:
+    out = st.architect([_a()], _summary([_a()]), _profile())
+    assert out["declared_infrastructure"] == [
+        {"name": "Cloud A", "crypto": ["tls"], "collect": "api"}]
+    assert out["third_party"] == [{"name": "Supplier B", "uses": ["mail"], "role": "relay"}]
+    assert out["standards_conformance"]["domains"] == ["example.test"]
+
+
+def test_a_callers_own_plan_and_no_control_are_carried() -> None:
+    out = st.architect([_a()], _summary([_a()]), _profile(),
+                       plan={"rows": ["mine"]}, no_control={"position": "mine"})
+    assert out["remediation"] == {"rows": ["mine"]}
+    assert out["no_control"] == {"position": "mine"}
+
+
+def test_the_architect_words_change_no_structure() -> None:
+    assets = [_a(verdict="weak", flags=["weak-cipher:rc4"])]
+    summary = dict(_detail_summary(), **_summary(assets))
+    words = dataclasses.replace(
+        st.WORDING, state_labels={"in-transit": "On the wire"},
+        reading_guide=({"key": "one", "text": "Read it."},),
+        flow_column_labels={"party": "Who"}, flow_unrecorded="-")
+    plain = st.architect(assets, summary, _profile())
+    other = st.architect(assets, summary, _profile(), wording=words)
+    assert other["by_class"][0]["label"] == "On the wire"
+    assert other["opening"]["reading_guide"] == [{"key": "one", "text": "Read it."}]
+    cols = {c["key"]: c["label"] for c in other["information_sharing_detail"]["columns"]}
+    assert cols["party"] == "Who" and cols["flow_id"] == "flow_id"
+    assert list(plain) == list(other)
+    assert list(plain["information_sharing_detail"]) == list(other["information_sharing_detail"])
+
+
+class _Register:
+    def __init__(self, census: list[dict], items: int) -> None:
+        self._census = census
+        self.items = {f"i{n}": n for n in range(items)}
+
+    def census(self) -> list[dict]:
+        return self._census
+
+
+def test_the_census_keeps_both_kinds_of_empty_class_apart() -> None:
+    reg = _Register([
+        {"class": "server", "family": "compute", "items": 3, "source": "scan"},
+        {"class": "switch", "family": "network", "items": 0, "source": ""},
+        {"class": "router", "family": "network", "items": 0, "source": "scan"},
+        {"class": "disk", "family": "compute", "items": 2, "source": "scan"},
+    ], items=5)
+    out = st.cmdb_stage(reg)
+    assert (out["items"], out["classes_declared"], out["classes_populated"]) == (5, 4, 2)
+    assert {k: v["count"] for k, v in out["by_class_state"].items()} == {
+        "populated": 2, "no-source": 1, "source-silent": 1}
+    assert list(out["by_class_state"]) == list(st.CMDB_CLASS_STATES)
+    assert out["by_family"] == {"compute": {"count": 5, "label": "compute"},
+                                "network": {"count": 0, "label": "network"}}
+    assert list(out["by_class"]) == ["server", "disk"]
+
+
+def test_build_gives_every_part_and_a_census_only_when_asked() -> None:
+    assets = [_a()]
+    out = st.build(assets, _summary(assets), META)
+    assert list(out) == ["executive", "architect", "engineer"]
+    with_register = st.build(assets, _summary(assets), META,
+                             cmdb_register=_Register([], items=0))
+    assert list(with_register) == ["executive", "architect", "engineer", "cmdb"]
+    assert with_register["architect"] == st.architect(assets, _summary(assets))
