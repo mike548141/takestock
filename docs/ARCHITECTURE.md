@@ -288,6 +288,7 @@ Each output reads a finished observation, never the network:
 | `ipam.py`, `ipam_view.py` | an `<stem>.ipam.yaml` plan file and the exports it names | `<stem>.json`, `.csv` and `.html` |
 | `remediation.py` | the graded rows (`assets.json` loaded as `CryptoAsset`), optionally `summary.json` | a plan as a dict: units of work, fix kinds and the axes it does not model (see [`DISPOSITIONS.md`](DISPOSITIONS.md#units-of-work)); nothing is written to disk |
 | `nocontrol.py` | the graded rows and the `falcon_dns` reader's rows, `summary.json`'s `flows` and `third_party` blocks, the profile's `third_party:` and `infrastructure:` | a position on each supplier as a dict: ranking, levers, windows, gaps and requirements for a procurement (see [`DISPOSITIONS.md`](DISPOSITIONS.md#cryptography-the-organisation-does-not-control)); nothing is written to disk |
+| `diff.py` | two observations' `bom.cdx.json` and the run record in their `summary.json` | the comparison as a dict, as Markdown (`changes.md`, which `takestock diff` writes) and as a short summary (`what-changed.md`, on request); every sentence from a `Wording` a caller may replace. A tool with its own observation layout builds each side with `diff.side_from_bom` |
 | `fronting.py` | `assets.json` and the port table | one count of service findings by what could be put in front of them, as a dict or a Markdown table (`python3 -m takestock.fronting <observation>`) |
 
 Every HTML page uses one shell, `htmlpage.py`: self-contained, light and dark

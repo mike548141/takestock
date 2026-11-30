@@ -9,6 +9,31 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock diff <before> <after>`** compares two observations through
+  their `bom.cdx.json`, prints the comparison as Markdown (or, with
+  `--format json`, as JSON with its regressions) and writes it as
+  `changes.md` in the later observation. It does not replace a `changes.md`
+  whose content differs unless given `--force`, and `--no-write` skips the
+  file. It exits 1 when something got worse (a verdict lower on the graded
+  scale, a new `weak` asset, or a finding flag gained while the verdict
+  held, whatever the kind of change) and 2 when a collector lost coverage,
+  since the comparison then cannot say whether the estate changed.
+- **`takestock.diff`**, the library behind it. `compare` returns the
+  structured comparison: added and removed components, collectors that lost
+  coverage (they produced components in the earlier observation and, in the
+  later one, produced none or failed, however many they still produced)
+  with the components they no longer report listed apart from the
+  removals, verdict and flag changes, and every changed component with one
+  of eight kinds, which separate an instrument starting or stopping from a
+  grade that moved under the same instrument. `regressions`, `exit_code`,
+  `render_markdown`, `trend` and `write_what_changed` (a short
+  `what-changed.md` summary) build on it, and `find_previous_observation`
+  picks the latest earlier observation that finished and is not degraded.
+  Every sentence the two writers print comes from a `Wording`, so a caller
+  can say the same things in its own words. `side_from_bom` and
+  `index_components` (which reads properties under any namespaces it is
+  given) let a tool compare observations it lays out differently.
+
 - **Store-once observation archives** (`takestock.obsarchive`). A member of
   the heaviest tier (`evidence/`, `cmdb/`) whose bytes another archive on
   this machine already stores is no longer stored again: its manifest entry

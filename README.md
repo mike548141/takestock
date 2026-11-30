@@ -133,6 +133,18 @@ observations/latest/requirements/requirements.json
 6 requirement(s) derived
 ```
 
+**6. Compare two observations** of the same target:
+
+```console
+$ takestock diff observations/2030-02-01T0405Z observations/2030-02-02T0405Z
+```
+
+It prints what was added, what was removed and what kind of change each
+other change was, and writes the same as `changes.md` in the later
+observation. A collector that produced assets in the earlier observation
+and, in the later one, produced none or failed is named first, and the
+assets it no longer reports are not counted as removed.
+
 Run `takestock <command> --help` for every option.
 
 ## What the tool writes, and what a person writes
@@ -211,8 +223,8 @@ Every command follows one contract, so a script can act on the result:
 | Code | Means |
 |---|---|
 | `0` | Clean: the command did its work and found nothing adverse |
-| `1` | Findings present: `observe` found a weak verdict or work on an out-of-cycle rung; `comply` found an unmet MUST requirement; `requirements` derived at least one requirement |
-| `2` | Error: bad arguments, an unreadable input, a refused scan, or an observation that could not judge because a collector failed. The observation is still written, and `summary.json` lists the failures |
+| `1` | Findings present: `observe` found a weak verdict or work on an out-of-cycle rung; `comply` found an unmet MUST requirement; `requirements` derived at least one requirement; `diff` found a change for the worse |
+| `2` | Error: bad arguments, an unreadable input, a refused scan, or an observation that could not judge because a collector failed. The observation is still written, and `summary.json` lists the failures. `diff` exits 2 when a collector lost coverage between the two observations |
 
 ## Documentation
 

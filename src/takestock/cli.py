@@ -5,19 +5,21 @@ Python: ``observe`` over :mod:`takestock.observe`, ``rerun`` over
 :mod:`takestock.rerun`, ``cmdb`` over
 :mod:`takestock.cmdb`, ``requirements`` over :mod:`takestock.requirements`,
 ``comply`` over the standards registered in :mod:`takestock.comply`, and
-``ipam`` over :mod:`takestock.ipam` where that module is installed, and
-``mailpath`` over :mod:`takestock.mailpath.run`.
+``ipam`` over :mod:`takestock.ipam` where that module is installed,
+``mailpath`` over :mod:`takestock.mailpath.run`, and ``diff`` over
+:mod:`takestock.diff`.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import textwrap
 from importlib import import_module
 from pathlib import Path
 
-from . import __version__, carry, comply, config, rerun
+from . import __version__, carry, comply, config, diff, rerun
 from .exits import EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, guarded
 from .observe import ObserveRefused, Options, observe
 
@@ -26,10 +28,12 @@ exit codes:
   {EXIT_CLEAN}  clean: the command did its work and found nothing adverse
   {EXIT_FINDINGS}  findings present: observe (or rerun) found a weak verdict or work for an
      out-of-cycle rung; comply found an unmet MUST requirement;
-     requirements derived at least one requirement
+     requirements derived at least one requirement; diff found a change for the
+     worse
   {EXIT_ERROR}  error: bad arguments, an unreadable input, a refused scan, carry or rerun, or an
      observation that could not judge because a collector failed (the
-     observation is still written, and summary.json lists the failures)
+     observation is still written, and summary.json lists the failures); diff
+     found a collector that lost coverage, so it cannot judge what changed
 """
 
 DESCRIPTION = ("Take stock of an IT estate: a cryptographic bill of materials, a draft "
@@ -221,6 +225,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="probe each MX host's STARTTLS (makes network connections)")
     p.add_argument("--out", type=Path, required=True, help="output directory")
 
+    p = sub.add_parser(
+        "diff", formatter_class=_Formatter, epilog=EXIT_CODES,
+        help="compare two observations",
+        description=textwrap.fill(
+            "Compare two observations of one target through their bom.cdx.json: what was "
+            "added, what was removed, and what kind of change each other change was. "
+            "Prints the comparison and writes it as changes.md in the later observation. "
+            "A collector that produced assets in the earlier observation and, in the "
+            "later one, produced none or failed is named first, and the assets it no "
+            "longer reports are listed apart from the removals.", 78))
+    p.add_argument("before", type=Path, help="the earlier observation directory")
+    p.add_argument("after", type=Path, help="the later observation directory")
+    p.add_argument("--format", choices=("markdown", "json"), default="markdown",
+                   help="print the comparison as Markdown, or as JSON with its regressions "
+                        "(default: markdown)")
+    write = p.add_mutually_exclusive_group()
+    write.add_argument("--no-write", action="store_true",
+                       help=f"do not write {diff.CHANGES_FILE}")
+    write.add_argument("--force", action="store_true",
+                       help=f"replace an existing {diff.CHANGES_FILE} whose content differs")
+
     sub.add_parser("version", help="print the version")
     return parser
 
@@ -349,6 +374,32 @@ def _mailpath(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
+def _diff(args: argparse.Namespace) -> int:
+    d = diff.diff_observations(args.before, args.after)
+    regs = diff.regressions(d)
+    md = diff.render_markdown(d)
+    if args.format == "json":
+        print(json.dumps({**d, "regressions": regs}, indent=2))
+    else:
+        print(md, end="")
+    out = args.after / diff.CHANGES_FILE
+    if args.no_write:
+        print(f"takestock: --no-write: {config.display_path(out)} not written", file=sys.stderr)
+    elif out.exists() and out.read_text(encoding="utf-8") != md and not args.force:
+        print(f"takestock: {config.display_path(out)} exists with different content; not "
+              "replaced (--force replaces it, --no-write skips it)", file=sys.stderr)
+    else:
+        out.write_text(md, encoding="utf-8")
+        print(f"takestock: wrote {config.display_path(out)}", file=sys.stderr)
+    if d["coverage_lost"]:
+        print(f"takestock: {len(d['coverage_lost'])} collector(s) lost coverage, so their "
+              "missing assets may not be gone:", file=sys.stderr)
+        for x in d["coverage_lost"]:
+            print(f"  · {x['source']}: {x['was']} asset(s) before, {x['now']} now "
+                  f"({x['reason']})", file=sys.stderr)
+    return diff.exit_code(d, regs)
+
+
 _COMMANDS = {
     "observe": _observe,
     "rerun": _rerun,
@@ -357,6 +408,7 @@ _COMMANDS = {
     "comply": _comply,
     "requirements": _requirements,
     "mailpath": _mailpath,
+    "diff": _diff,
 }
 
 
