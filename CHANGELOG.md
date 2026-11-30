@@ -9,6 +9,44 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **Store-once observation archives** (`takestock.obsarchive`). A member of
+  the heaviest tier (`evidence/`, `cmdb/`) whose bytes another archive on
+  this machine already stores is no longer stored again: its manifest entry
+  keeps its path, size, time and hash and gains `held_in`, the stamp of the
+  observation whose archive stores it. The lighter tiers are always stored
+  in a run's own archive, so the light view a reader unpacks never needs
+  another archive. `extract` fetches a held member from its holder (beside
+  the manifest or in a folder named with `add_archive_dir`) and checks its
+  hash; `archive_matches` checks that the holder's manifest entry lists
+  those bytes as stored there (it does not open the holder's archive);
+  `check_shape` refuses a `held_in` that is not shaped like a stamp, names
+  its own observation, or sits on a member that is not a file.
+  `archive_past(..., store_once=True)` is the default, and
+  `store_once=False` writes self-contained archives as before.
+  `stored_index(manifest, root=...)` maps each stored heavy hash to its
+  holder, leaving out archives not on this machine, and `archive(obs, held)`
+  takes that map. `archive_past` keeps a folder that differs from an archive
+  other archives hold members in, rather than rewriting it, and
+  `held_by(manifest, stamp)` names those archives, since removing a
+  holder's archive loses the members held in it.
+- **`obsarchive.repack(root, min_free=...)`** rewrites archives written
+  without store-once, oldest first, so each heavy file an earlier archive on
+  this machine stores is held there. Each new archive is written beside the
+  old, read back in full and checked before it replaces it. The run stops,
+  leaving that archive as it was, at one not beside the manifest, one whose
+  hash differs from the manifest, one whose rewrite could leave less than
+  `min_free` bytes free (on the assumption that the rewrite is no larger
+  than the archive it replaces), or one whose rewrite fails a check, whose
+  partial file is then removed. It resumes where it stopped and leaves an
+  archive with nothing to hold untouched. It returns the archives repacked
+  and why it stopped.
+- **`obsarchive.register_light_prefix(*prefixes)`** adds every member whose
+  path starts with a prefix (such as `raw/example-`) to the first tier, so
+  it is stored with the results and unpacked with them; `light_prefixes()`
+  lists them. A prefix may not reach into `evidence/` or `cmdb/`. An archive
+  written before the prefix was registered is unpacked again when an
+  earlier unpacking lacks the newly light members.
+
 - **Virtual and cloud resources in the configuration register**
   (`docs/CMDB.md`). A new family, Platform and Storage, holds what software
   runs on or keeps data in that is not a machine: `Storage` (a volume,
@@ -666,6 +704,17 @@ command line or a file format, and its entry says how.
   optional `detail`, which a newer source's `cannot_see` is compared with.
 
 ### Changed
+
+- **Observation archive manifests are schema
+  `takestock.observation-archive/2`**: a member may carry `held_in`. A
+  version 1 manifest is read as before and is written as version 2 once a
+  member carries `held_in`; a manifest under another tool's schema name
+  keeps it. A version 1 reader of a store-once manifest would not find the
+  held members, all of them in `evidence/` or `cmdb/`.
+- **`obsarchive.observations()` reads the manifest once per call**, however
+  many archives it lists, where it read it again for every archive once a
+  light file was registered. `unpacked` and `extract` take the manifest as
+  an optional `manifest=` argument for the same reason.
 
 - **`binding` places the states and protocols takestock's own readers and
   collectors emit** (`docs/ARCHITECTURE.md`). The tables did not name many of
