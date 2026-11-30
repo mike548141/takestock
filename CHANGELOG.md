@@ -31,15 +31,17 @@ command line or a file format, and its entry says how.
   holder's archive loses the members held in it.
 - **`obsarchive.repack(root, min_free=...)`** rewrites archives written
   without store-once, oldest first, so each heavy file an earlier archive on
-  this machine stores is held there. Each new archive is written beside the
+  this machine stores is held there, unless another archive holds that
+  member in the one being rewritten. Each new archive is written beside the
   old, read back in full and checked before it replaces it. The run stops,
   leaving that archive as it was, at one not beside the manifest, one whose
   hash differs from the manifest, one whose rewrite could leave less than
   `min_free` bytes free (on the assumption that the rewrite is no larger
-  than the archive it replaces), or one whose rewrite fails a check, whose
-  partial file is then removed. It resumes where it stopped and leaves an
-  archive with nothing to hold untouched. It returns the archives repacked
-  and why it stopped.
+  than the archive it replaces), or one whose rewrite fails a check
+  (including one that would leave another archive's held member without its
+  holder), whose partial file is then removed. It resumes where it stopped
+  and leaves an archive with nothing to hold untouched. It returns the
+  archives repacked and why it stopped.
 - **`obsarchive.register_light_prefix(*prefixes)`** adds every member whose
   path starts with a prefix (such as `raw/example-`) to the first tier, so
   it is stored with the results and unpacked with them; `light_prefixes()`
@@ -898,6 +900,23 @@ command line or a file format, and its entry says how.
 - **IP address plan**: a subnet a source of class `observed` declares reads
   `confidence: measured` (it was `declared`); other sources' subnets still
   read `declared`.
+
+### Fixed
+
+- **`obsarchive.repack` keeps a member stored while another archive holds
+  it.** Before, when two archives stored the same heavy file and a third
+  held its copy in the second, `repack` re-pointed the second's copy to the
+  first and reported success, leaving the third holding bytes in an archive
+  that no longer stored them: `archive_matches` on the third then reported
+  them held elsewhere but not stored there, and a full unpacking of it
+  failed. Now a member another archive holds in the one being rewritten
+  stays stored in it, and an archive whose only duplicates are such members
+  is left untouched. After each rewrite `repack` also checks every held
+  member in the manifest against its holder's entry, so a rewrite that
+  would leave any archive's held member without its holder stops the run
+  (`the rewrite would break another archive: …`), with the archive and the
+  manifest left as they were. A problem the manifest already had before the
+  rewrite does not stop it; `archive_matches` reports that one.
 
 ## [0.1.0] — 2026-10-17
 

@@ -34,7 +34,9 @@ fetches a held member from its holder and checks its hash like any other,
 bytes as stored there, and :func:`repack` rewrites archives written without
 store-once, one at a time, keeping a stated amount of disk free. An archive
 others hold members in is part of their record too: removing it loses those
-members from them, and :func:`held_by` names them.
+members from them, and :func:`held_by` names them. So :func:`repack` keeps a
+member stored while another archive holds it there, even when an earlier
+archive stores the same bytes.
 
 An archive is looked for beside its manifest first. A caller whose manifest
 travels without its archives (a working copy that holds the manifest, while
@@ -373,6 +375,12 @@ def archive(obs: Path, held: dict[str, str] | None = None) -> dict:
     }
 
 
+def _stored_pairs(manifest: dict) -> set[tuple[str, str]]:
+    """Each (stamp, SHA-256) a manifest lists as stored in that stamp's own archive."""
+    return {(a["observation"], x["sha256"]) for a in manifest["archives"]
+            for x in a["members"] if x.get("type") == "file" and "held_in" not in x}
+
+
 def _held_problems(manifest: dict, entry: dict) -> list[str]:
     """Each held member whose holder's entry does not list those bytes as stored there.
 
@@ -382,10 +390,18 @@ def _held_problems(manifest: dict, entry: dict) -> list[str]:
     held = [m for m in entry["members"] if "held_in" in m]
     if not held:
         return []
-    stored = {(a["observation"], x["sha256"]) for a in manifest["archives"]
-              for x in a["members"] if x.get("type") == "file" and "held_in" not in x}
+    stored = _stored_pairs(manifest)
     return [f"held elsewhere but not stored there: {m['path']} ({m['held_in']})"
             for m in held if (m["held_in"], m["sha256"]) not in stored]
+
+
+def _all_held_problems(manifest: dict) -> list[str]:
+    """:func:`_held_problems` for every entry in a manifest, each led by its stamp."""
+    stored = _stored_pairs(manifest)
+    return [f"{a['observation']}: {m['path']} is held in {m['held_in']}, "
+            "which does not store it"
+            for a in manifest["archives"] for m in a["members"]
+            if "held_in" in m and (m["held_in"], m["sha256"]) not in stored]
 
 
 def archive_matches(root: Path, entry: dict, *, path: Path | None = None,
@@ -594,6 +610,12 @@ def held_by(manifest: dict, stamp: str) -> list[str]:
                   if any(m.get("held_in") == stamp for m in a["members"]))
 
 
+def _held_hashes(manifest: dict, stamp: str) -> set[str]:
+    """The SHA-256 of every member other archives hold in ``stamp``'s archive."""
+    return {m["sha256"] for a in manifest["archives"] for m in a["members"]
+            if m.get("held_in") == stamp}
+
+
 def archive_past(root: Path, *, dry_run: bool = False,
                  say: Callable[[str], object] = print,
                  store_once: bool = True) -> tuple[list[str], list[str]]:
@@ -659,7 +681,11 @@ def repack(root: Path, *, min_free: int,
     is written beside it as ``<name>.repack``, read back in full, and its
     held members checked against their holders' manifest entries; only then
     does it replace the old file, and the old one is removed after the
-    manifest names the new one.
+    manifest names the new one. A member another archive holds in the one
+    being rewritten stays stored in it, since that archive reads those bytes
+    from it. After each rewrite every held member in the manifest is checked
+    against its holder's entry, so a rewrite that would leave any archive's
+    held member without its holder fails its check.
 
     The run stops at the first archive it cannot rewrite safely, and leaves
     that archive as it was: one not beside the manifest under ``root``; one
@@ -667,8 +693,9 @@ def repack(root: Path, *, min_free: int,
     than ``min_free`` bytes free (the check assumes the rewrite is no larger
     than the archive it replaces, since it holds the same members or fewer);
     or one whose rewrite fails a check, in which case the partial
-    ``.repack`` file is removed. Running it again resumes where it stopped,
-    and an archive with nothing to hold is left untouched.
+    ``.repack`` file is removed and the manifest is not changed. Running it
+    again resumes where it stopped, and an archive with nothing to hold is
+    left untouched.
     """
     manifest = read_manifest(root)
     done: list[str] = []
@@ -678,7 +705,9 @@ def repack(root: Path, *, min_free: int,
         stamp = entry["observation"]
         mine = {m["sha256"] for m in entry["members"]
                 if m.get("type") == "file" and "held_in" not in m and shareable(m["path"])}
-        if not any(stored.get(s, stamp) != stamp for s in mine):
+        # Bytes another archive holds in this one stay stored here.
+        pinned = _held_hashes(manifest, stamp)
+        if not any(stored.get(s, stamp) != stamp for s in mine - pinned):
             if archive_file(root, entry) is not None:
                 for s in sorted(mine):
                     stored.setdefault(s, stamp)
@@ -710,7 +739,8 @@ def repack(root: Path, *, min_free: int,
                         new.addfile(info)
                         continue
                     holder = stored.get(m["sha256"])
-                    if shareable(rel) and holder is not None and holder != stamp:
+                    if (shareable(rel) and holder is not None and holder != stamp
+                            and m["sha256"] not in pinned):
                         m["held_in"] = holder
                         continue
                     m.pop("held_in", None)
@@ -733,6 +763,15 @@ def repack(root: Path, *, min_free: int,
         if problems:
             tmp.unlink(missing_ok=True)
             stopped.append(f"{stamp}: the new archive failed its read-back: {problems[0]}")
+            break
+        # Every other archive's held members must keep their holders too. A
+        # problem the manifest already had is not this rewrite's; that
+        # archive's own archive_matches reports it.
+        already = set(_all_held_problems(manifest))
+        broken = [p for p in _all_held_problems(trial) if p not in already]
+        if broken:
+            tmp.unlink(missing_ok=True)
+            stopped.append(f"{stamp}: the rewrite would break another archive: {broken[0]}")
             break
         before = root / f"{entry['archive']}.pre-repack"
         os.replace(path, before)

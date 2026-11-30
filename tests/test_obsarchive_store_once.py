@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -317,3 +318,144 @@ def test_repack_stops_on_a_member_that_does_not_match_and_removes_its_partial_fi
     assert done == [] and stopped == [f"{SECOND}: notes.txt does not match {obsarchive.MANIFEST}"]
     assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
     assert not (tmp_path / f"{SECOND}.tgz.repack").exists()
+
+
+# A chain: an archive that holds a member in a second archive, which stores
+# bytes a third archive stores too. Rewriting the second archive must not take
+# away what the first still reads from it.
+
+A, B, C, D = "2030-08-01T0000Z", "2030-08-02T0000Z", "2030-08-03T0000Z", "2030-08-04T0000Z"
+X = b"".join(hashlib.sha256(bytes([i, 1])).digest() for i in range(48))
+Y = b"".join(hashlib.sha256(bytes([i, 2])).digest() for i in range(48))
+Z = b"".join(hashlib.sha256(bytes([i, 3])).digest() for i in range(48))
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _packed(root: Path, stamp: str, files: dict[str, bytes],
+            held: dict[str, str] | None = None) -> None:
+    """Archive one run holding ``files`` under ``evidence/``, holding ``held``'s hashes elsewhere."""
+    obs = root / stamp
+    (obs / "evidence").mkdir(parents=True)
+    (obs / "bom.cdx.json").write_text(json.dumps({"bomFormat": "CycloneDX"}))
+    for name, data in files.items():
+        (obs / "evidence" / name).write_bytes(data)
+    manifest = obsarchive.read_manifest(root)
+    manifest["archives"].append(obsarchive.archive(obs, held or {}))
+    obsarchive.write_manifest(root, manifest)
+    shutil.rmtree(obs)
+
+
+def _all_sound(root: Path, files: dict[str, dict[str, bytes]]) -> None:
+    """Each named archive matches its entry, and a full unpacking of it gives its bytes."""
+    manifest = obsarchive.read_manifest(root)
+    for stamp, want in files.items():
+        entry = obsarchive.entry_for(manifest, stamp)
+        assert entry is not None and obsarchive.archive_matches(root, entry) == [], stamp
+        got = obsarchive.extract(root, stamp, root.parent / "out" / stamp)
+        for name, data in want.items():
+            assert (got / "evidence" / name).read_bytes() == data, f"{stamp}/{name}"
+
+
+def _held_in(root: Path, stamp: str, name: str) -> str | None:
+    entry = obsarchive.entry_for(obsarchive.read_manifest(root), stamp)
+    assert entry is not None
+    return _member(entry, f"evidence/{name}").get("held_in")
+
+
+def test_repack_keeps_a_member_stored_while_a_later_archive_holds_it(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {A: {"x.bin": X}, B: {"x.bin": X}, C: {"x.bin": X}}
+    _packed(root, A, files[A])
+    _packed(root, B, files[B])
+    # Store-once picks only an archive on this machine, so with A's archive
+    # elsewhere for a moment, C holds its copy in B.
+    away = tmp_path / "away"
+    away.mkdir()
+    (root / f"{A}.tgz").rename(away / f"{A}.tgz")
+    _packed(root, C, files[C],
+            obsarchive.stored_index(obsarchive.read_manifest(root), skip=C, root=root))
+    (away / f"{A}.tgz").rename(root / f"{A}.tgz")
+    assert _held_in(root, C, "x.bin") == B
+    assert obsarchive.held_by(obsarchive.read_manifest(root), B) == [C]
+
+    before = (root / f"{B}.tgz").read_bytes()
+    assert obsarchive.repack(root, min_free=0, say=lambda _line: None) == ([], [])
+    assert (root / f"{B}.tgz").read_bytes() == before
+    assert _held_in(root, B, "x.bin") is None and _held_in(root, C, "x.bin") == B
+    _all_sound(root, files)
+    assert obsarchive.repack(root, min_free=0, say=lambda _line: None) == ([], [])
+
+
+def test_repack_follows_a_chain_of_four(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {A: {"x.bin": X}, B: {"x.bin": X, "y.bin": Y},
+             C: {"x.bin": X, "y.bin": Y}, D: {"x.bin": X, "y.bin": Y}}
+    _packed(root, A, files[A])
+    _packed(root, B, files[B])
+    _packed(root, C, files[C], {_sha(X): B})
+    _packed(root, D, files[D], {_sha(Y): C})
+    done, stopped = obsarchive.repack(root, min_free=0, say=lambda _line: None)
+    assert (done, stopped) == ([D], [])
+    assert _held_in(root, B, "x.bin") is None and _held_in(root, C, "y.bin") is None
+    assert _held_in(root, C, "x.bin") == B and _held_in(root, D, "y.bin") == C
+    assert _held_in(root, D, "x.bin") == A
+    _all_sound(root, files)
+    assert obsarchive.repack(root, min_free=0, say=lambda _line: None) == ([], [])
+
+
+def test_repack_keeps_a_member_two_archives_hold_and_holds_the_rest(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {A: {"x.bin": X, "z.bin": Z}, B: {"x.bin": X, "z.bin": Z},
+             C: {"x.bin": X}, D: {"x.bin": X}}
+    _packed(root, A, files[A])
+    _packed(root, B, files[B])
+    _packed(root, C, files[C], {_sha(X): B})
+    _packed(root, D, files[D], {_sha(X): B})
+    assert obsarchive.held_by(obsarchive.read_manifest(root), B) == [C, D]
+    done, stopped = obsarchive.repack(root, min_free=0, say=lambda _line: None)
+    assert (done, stopped) == ([B], [])
+    assert _held_in(root, B, "x.bin") is None and _held_in(root, B, "z.bin") == A
+    assert _held_in(root, C, "x.bin") == B and _held_in(root, D, "x.bin") == B
+    _all_sound(root, files)
+    assert obsarchive.repack(root, min_free=0, say=lambda _line: None) == ([], [])
+
+
+def test_repack_stops_when_a_rewrite_would_break_another_archive(tmp_path, monkeypatch):
+    root = tmp_path / "obs"
+    root.mkdir()
+    _packed(root, A, {"x.bin": X})
+    _packed(root, B, {"x.bin": X})
+    _packed(root, C, {"x.bin": X}, {_sha(X): B})
+    # Forget which members other archives hold, as the rule before this
+    # check did, so the rewrite drops what C reads from B.
+    monkeypatch.setattr(obsarchive, "_held_hashes", lambda _manifest, _stamp: set())
+    before = {p.name: p.read_bytes() for p in root.iterdir()}
+    done, stopped = obsarchive.repack(root, min_free=0, say=lambda _line: None)
+    assert done == []
+    assert stopped == [f"{B}: the rewrite would break another archive: "
+                       f"{C}: evidence/x.bin is held in {B}, which does not store it"]
+    assert {p.name: p.read_bytes() for p in root.iterdir()} == before
+
+
+def test_repack_is_not_stopped_by_a_problem_the_manifest_already_had(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {A: {"z.bin": Z}, B: {"z.bin": Z}}
+    _packed(root, A, files[A])
+    _packed(root, B, files[B])
+    # C claims B holds bytes B never stored.
+    _packed(root, C, {"y.bin": Y}, {_sha(Y): B})
+    done, stopped = obsarchive.repack(root, min_free=0, say=lambda _line: None)
+    assert (done, stopped) == ([B], [])
+    assert _held_in(root, B, "z.bin") == A
+    _all_sound(root, files)
+    third = obsarchive.entry_for(obsarchive.read_manifest(root), C)
+    assert third is not None
+    assert obsarchive.archive_matches(root, third) == [
+        f"held elsewhere but not stored there: evidence/y.bin ({B})"]
