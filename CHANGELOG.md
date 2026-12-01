@@ -45,6 +45,22 @@ command line or a file format, and its entry says how.
   gains `status`, `status_since` and `status_note` columns, and `counts`
   gains `subnets_by_status`. See `docs/IPAM.md` § *Lifecycle states*.
 
+- **The configuration register takes lifecycle states people state.** A
+  profile's new `cmdb.states` (or `states=` from Python) lists statements:
+  the names of the items, a state (`planned`, `live`, `retiring`, `retired`
+  or `disposed`), the day it took effect, why, and who says so. Each named
+  item takes that state, recorded as a declared, decided fact by the person
+  named. The register lists under `state_changes` what the sources show
+  against it: a retiring, retired or disposed item a source still describes
+  on or after the state's date is noisy; a planned item seen, and a stated
+  name no item carries, are notes. `python -m takestock.cmdb` prints each.
+  Items gain `lifecycle_since`, `lifecycle_stated_by` and `lifecycle_note`,
+  and `register` gains `items_by_lifecycle_state`. **The CSV, workbook and
+  Jira Assets import gain three columns after `lifecycle_state`** (in the
+  import, *Lifecycle since*, *Lifecycle stated by* and *Lifecycle note*), so a
+  consumer that reads columns by position must move. See `docs/CMDB.md` §
+  *Lifecycle*.
+
 - **`takestock.stages` builds the architect part and all three parts
   together.** `architect` gathers the estate picture's content and its
   context (`takestock.architecture`), how to read the part, rows per data

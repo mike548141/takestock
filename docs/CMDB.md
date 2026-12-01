@@ -154,6 +154,7 @@ cmdb:
   jira_assets: true
   installed_on_from: [software_inventory]
   item_noun: IT assets
+  states: example-widgets.cmdb-states.yaml
 ```
 
 | Key | Sets |
@@ -165,11 +166,12 @@ cmdb:
 | `branding` | When the profile's `branding:` block sets anything, the workbook takes its light colours and font: headers in `text` on `surface`, the title, headings and contested values in `accent`, absences in `muted`, and the first font named in `font` (a generic family such as `sans-serif` names none). Without it, or with an empty block, the workbook keeps its plain style |
 | `cmdb.item_noun` | What the workbook's Read me sheet calls the items when it counts them, in the plural (default *configuration items*), and `register.item_noun` in the JSON. Non-blank text; anything else is refused |
 | `cmdb.jira_assets` | `true` also writes an import for Jira Assets (see [An import for Jira Assets](#an-import-for-jira-assets)) |
+| `cmdb.states` | Lifecycle states people state for items: a list of entries, or the path of a YAML file, relative to the profile, holding that list (see [Lifecycle](#lifecycle)) |
 | `cmdb.installed_on_from` | The row sources or plug-ins whose lists of hosts draw *installed on*: a row's `source` or its `extra.plugin`. A list of hosts (`extra.installed_on`, or a list in `extra.hosts`) on any other row is left unread, as if the row held none, so it makes no machine and no edge; the row's own product and release are kept, and a row's own host still carries its software. Without the key every row's list is read. When set, the register's JSON records it as `register.installed_on_from`. In a profile it must be a list of non-blank names; `build` and `build_register` take a list or a tuple of them. An empty list reads no row's list. Anything else (a single string, a mapping, a set, a number, a blank or non-text name) is refused |
 
 From Python, the same options are keyword arguments:
 `build_register(..., title=, organisation=, schema_overlay=, how_to_read=,
-installed_on_from=, item_noun=)`
+installed_on_from=, item_noun=, states=)`
 and `write_outputs(register, out_dir, theme=, jira_assets=)`.
 `cmdb.profile_options(target)` reads them from a loaded profile.
 
@@ -522,6 +524,47 @@ instrument saw, `planned` for a Declared Asset Class. It never sets `live`,
 because live means an owner has accepted the item, and a tool cannot. The
 other states (`retiring`, `retired`, `disposed`) are for people to record.
 
+People record them as **stated states** (`cmdb.states`, or `states=` from
+Python), one entry per statement:
+
+```yaml
+- names: [app-01, app-02.example.test]
+  status: retired
+  status_since: 2030-01-10
+  status_note: Decommissioned at the end of its lease.
+  stated_by: Example Widgets operations
+```
+
+| Field | Holds |
+|---|---|
+| `names` | One name or a list. Each is matched against every identifier an item was seen under and its name, without regard to case. A name with no dot also matches a host name by its first label, so `app-01` finds the machine `app-01.example.test`, and not its services |
+| `status` | `planned`, `live`, `retiring`, `retired` or `disposed`. `discovered` is the build's alone and is refused |
+| `status_since` | The day the state took effect, written `YYYY-MM-DD`. Needed for `retiring`, `retired` and `disposed` |
+| `status_note` | Why, in plain words |
+| `stated_by` | Who or what says so. Needed |
+
+Each named item takes the stated state. It is recorded as a fact like any
+other: declared, decided, true from `status_since` (or the build's date),
+asserted by `stated_by` as a person, with the states file as its artefact
+and the note on the cell. The item also carries `lifecycle_since`,
+`lifecycle_stated_by` and `lifecycle_note`, which the CSV, the workbook and
+the Jira Assets import show beside its state.
+
+The build then compares each stated state with what the sources show, and
+lists what it finds under `state_changes`. Only facts dated on or after
+`status_since` count, so an item's history stays quiet. The same words are
+printed by `python -m takestock.cmdb`, as `warning:` when noisy and `note:`
+otherwise (`state_change_lines`).
+
+| Kind | When | Noisy |
+|---|---|---|
+| `seen-while-retiring` | A retiring, retired or disposed item that a source still describes in a fact dated on or after the state's date: one entry per item, naming every such source | yes |
+| `planned-now-seen` | A planned item a source describes. Once an owner accepts it, state it live | no |
+| `not-in-register` | A stated name no item carries: the outcome to expect for an item that is gone | no |
+
+Nothing stops the build. `register.items_by_lifecycle_state` counts the
+items in each state.
+
 ### Relationships
 
 Every relationship is declared in the schema with a direction, a
@@ -613,7 +656,7 @@ To keep keys stable across builds, pass the previous `keys.jsonl` with
 | File | What it holds |
 |---|---|
 | `cmdb.json` | The whole register: the schema first, then the data. Empty values and false contest markers are left out. |
-| `csv/<class>.csv` | One file per declared class, header only when the class is empty. Columns: `key`, `name`, `lifecycle_state`, `identifiers`, `contested`, then every attribute the class carries. |
+| `csv/<class>.csv` | One file per declared class, header only when the class is empty. Columns: `key`, `name`, `lifecycle_state`, `lifecycle_since`, `lifecycle_stated_by`, `lifecycle_note`, `identifiers`, `contested`, then every attribute the class carries. The three stated-state columns read `[not collected]` for an item whose state the build set. |
 | `csv/relationships.csv` | Every drawn edge: from, type, to, both names, count, unit, strength, date, qualifier. |
 | `cmdb.xlsx` | The same register as a workbook (sheets below). |
 | `keys.jsonl` | The key ledger: every key with its aliases, and every redirect. Feed it to the next build. |
@@ -662,7 +705,8 @@ How the register maps onto Assets:
 | Each declared class, empty ones included | One object type, its description the class's question; external id `takestock/<class>` |
 | The key (`CI-000001`) | The *Register key* attribute, marked unique, and the only part of the external id, so an import matches objects on it. Every Assets object has a key of its own, so the register's key takes this name |
 | The item's name | *Name*, the object's label |
-| Lifecycle state, identifiers, contested attributes | *Lifecycle state*, *Identifiers* (a text area), *Contested* |
+| Lifecycle state, and for a stated state its date, who states it and why | *Lifecycle state*, *Lifecycle since*, *Lifecycle stated by*, *Lifecycle note* (a text area) |
+| Identifiers, contested attributes | *Identifiers* (a text area), *Contested* |
 | Each attribute the class declares | A text attribute of the same name, the schema's note as its description. One whose name is the same as a fixed attribute's (such as `name`), compared without regard to case, gets the suffix ` (attribute)` |
 | A missing value | Its reason in brackets, as in the CSV (`[not measured]`), never an empty value |
 | Each kind of drawn relationship from one class to another | A reference attribute on the class it starts from, named `<relationship> <class>` (such as *installed-on Server*), holding every key it points at. It is resolved with the query `"Register key" IN (${<locator>${0}})`, the form Atlassian's knowledge-base article *How to import Assets object types with attributes referencing existing objects* gives for a reference to several objects |

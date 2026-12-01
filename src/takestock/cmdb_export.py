@@ -109,14 +109,22 @@ def _class_columns(register: Mapping[str, Any], name: str) -> list[str]:
     return []
 
 
-_ITEM_FIXED = ["key", "name", "lifecycle_state", "identifiers", "contested"]
+_ITEM_FIXED = ["key", "name", "lifecycle_state", "lifecycle_since", "lifecycle_stated_by",
+               "lifecycle_note", "identifiers", "contested"]
+
+#: What the three stated-state columns hold for an item whose state the build set.
+_NOT_STATED = f"[{absent_words('not-collected')}]"
 
 
 def _item_row(item: Mapping[str, Any], columns: list[str]) -> list[Any]:
     cells = item["attributes"]
     contested = sorted(a for a, c in cells.items() if c.get("contested"))
     identifiers = "; ".join(f"{a['kind']}={a['identifier']}" for a in item["aliases"])
-    return ([item["key"], item["name"], item["lifecycle_state"], identifiers,
+    stated = bool(item.get("lifecycle_stated_by"))
+    since, by, note = ((item.get("lifecycle_since") or "", item["lifecycle_stated_by"],
+                        item.get("lifecycle_note") or "") if stated
+                       else (_NOT_STATED, _NOT_STATED, _NOT_STATED))
+    return ([item["key"], item["name"], item["lifecycle_state"], since, by, note, identifiers,
              ", ".join(contested)] + [cell_text(cells.get(a)) for a in columns])
 
 
@@ -301,7 +309,8 @@ def write_xlsx(register: Mapping[str, Any], path: Path, *, theme: Any = None) ->
         sheet = wb.create_sheet(name[:31])
         members = [i for i in register["items"] if i["class"] == name]
         table(sheet, _ITEM_FIXED + columns, [_item_row(i, columns) for i in members],
-              widths={"key": 12, "name": 34, "identifiers": 40, "contested": 18})
+              widths={"key": 12, "name": 34, "lifecycle_stated_by": 24,
+                      "lifecycle_note": 50, "identifiers": 40, "contested": 18})
         for r, item in enumerate(members, start=2):
             for col, attribute in enumerate(columns, start=len(_ITEM_FIXED) + 1):
                 if item["attributes"].get(attribute, {}).get("contested"):
@@ -401,7 +410,14 @@ _JIRA_FIXED: tuple[tuple[str, str, str, str], ...] = (
     ("register_name", "Name", "text", "The item's name in the register."),
     ("register_lifecycle_state", "Lifecycle state", "text",
      "Set by the build: discovered when an instrument saw it, planned when it exists "
-     "only on paper."),
+     "only on paper; or as a person stated it, with the date, who says so and why in the "
+     "next three attributes."),
+    ("register_lifecycle_since", "Lifecycle since", "text",
+     "The day a stated lifecycle state took effect."),
+    ("register_lifecycle_stated_by", "Lifecycle stated by", "text",
+     "Who or what states the item's lifecycle state."),
+    ("register_lifecycle_note", "Lifecycle note", "textarea",
+     "Why the item is in its stated lifecycle state."),
     ("register_identifiers", "Identifiers", "textarea",
      "Every identifier the item was seen under, written kind=identifier."),
     ("register_contested", "Contested", "text",
@@ -506,8 +522,9 @@ def jira_assets(register: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
             if item["class"] != name:
                 continue
             row = _item_row(item, columns)
-            record: dict[str, Any] = dict(zip(_JIRA_LOCATORS, row[:5], strict=True))
-            record.update({c: _jira_text(v) for c, v in zip(columns, row[5:], strict=True)})
+            fixed = len(_JIRA_FIXED)
+            record: dict[str, Any] = dict(zip(_JIRA_LOCATORS, row[:fixed], strict=True))
+            record.update({c: _jira_text(v) for c, v in zip(columns, row[fixed:], strict=True)})
             record.update(targets.get(item["key"], {}))
             records.append(record)
         data[part] = records

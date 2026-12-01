@@ -125,6 +125,23 @@ ACTOR_KINDS: tuple[str, ...] = (PERSON, COLLECTOR)
 LIFECYCLE_STATES: tuple[str, ...] = (
     "planned", "discovered", "live", "retiring", "retired", "disposed")
 
+#: The states a person may state for an item (:func:`read_states`). ``discovered``
+#: is the build's alone: it says an instrument saw the item and nobody has
+#: reviewed it, which a statement about the item contradicts.
+STATED_STATES: tuple[str, ...] = tuple(s for s in LIFECYCLE_STATES if s != "discovered")
+
+#: Stated states that need the date they took effect, because what the build
+#: reports depends on which sources came after it.
+DATED_STATES = frozenset({"retiring", "retired", "disposed"})
+
+#: What :func:`state_changes` reports, and whether each is noisy (printed as a
+#: warning, and listed until the stated state changes).
+STATE_CHANGE_KINDS: dict[str, bool] = {
+    "seen-while-retiring": True,
+    "planned-now-seen": False,
+    "not-in-register": False,
+}
+
 SCHEMA_FILE = "cmdb-schema.yaml"
 
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}$")
@@ -793,6 +810,9 @@ class ConfigurationItem:
     lifecycle_state: str
     aliases: list[Alias] = field(default_factory=list)
     label: str = ""
+    #: The statement that set :attr:`lifecycle_state`, when a person stated it
+    #: (:func:`read_states`); None when the build set it.
+    stated: StatedState | None = None
 
 
 @dataclass(frozen=True)
@@ -858,6 +878,8 @@ class Cmdb:
     #: each row's data was collected, or for a row that gives no collection
     #: date the observation that read it. Empty when it holds no rows.
     collected: tuple[str, str] = ("", "")
+    #: What the sources show against each stated state (:func:`state_changes`).
+    state_changes: list[dict[str, Any]] = field(default_factory=list)
 
     def resolved(self) -> dict[str, dict[str, Resolution]]:
         """The published value of every asserted attribute, per item."""
@@ -1450,8 +1472,10 @@ def read_dates(summary: Mapping[str, Any], stamp: str,
 class _Builder:
     def __init__(self, observation: Path, ledger: KeyLedger | None, recorded_at: str,
                  ip_plan: Path | None = None, schema: Schema | None = None,
-                 installed_on_from: Sequence[str] | None = None) -> None:
+                 installed_on_from: Sequence[str] | None = None,
+                 states: Sequence[StatedState] = ()) -> None:
         self.dir = Path(observation)
+        self.states = tuple(states)
         self.schema = schema or load_schema()
         self.installed_on_from = _source_names(installed_on_from)
         self.ledger = ledger or KeyLedger(self.schema)
@@ -2195,13 +2219,30 @@ class _Builder:
                 key=key, item_class=item_class, family=str(spec.get("family") or ""),
                 lifecycle_state="planned" if item_class == _DECLARED_CLASS else "discovered",
                 aliases=self.ledger.aliases(key), label=self._label.get(key, ""))
+        changes = state_changes(items, self.assertions, self.states)
+        self._apply_states(items)
         return Cmdb(schema=self.schema, items=items, assertions=self.assertions,
                     edges=self.edges, populations=self.populations, ledger=self.ledger,
                     observation=self.dir.name, recorded_at=self.recorded_at,
                     installed_on_from=self.installed_on_from, read_on=self.read_on,
                     read_again=dict(self.read.reread) if self.read else {},
                     read_again_collected=dict(self.read.collected) if self.read else {},
-                    collected=self._collected_span())
+                    collected=self._collected_span(), state_changes=changes)
+
+    def _apply_states(self, items: Mapping[str, ConfigurationItem]) -> None:
+        """Set each stated item's lifecycle state, recorded as a decided, declared fact."""
+        for key, item in items.items():
+            hit = _stated_for(item, self.states)
+            if hit is None:
+                continue
+            stated = hit[0]
+            item.lifecycle_state, item.stated = stated.status, stated
+            if "lifecycle_state" not in self.schema.class_attributes(item.item_class):
+                continue
+            self.assertions.append(Assertion(
+                item=key, attribute="lifecycle_state", value=stated.status,
+                evidence_strength=DECLARED, valid_at=stated.status_since or self.recorded_at,
+                recorded_at=self.recorded_at, actor=stated.actor(), basis=DECIDED))
 
     def _collected_span(self) -> tuple[str, str]:
         """The earliest and latest dates the rows are dated by (:meth:`_seen_at`)."""
@@ -2218,10 +2259,221 @@ class _Builder:
         return [r for r in rows if r is not None]
 
 
+# ── States a person states ─────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class StatedState:
+    """A lifecycle state a person states for the items carrying some names.
+
+    ``names`` are matched against every identifier an item was seen under and
+    its name, without regard to case; a name with no dot also matches a host
+    name identifier by its first label, so ``mill-04`` finds the machine
+    ``mill-04.example.test`` (and not its services, whose identifiers are not
+    host names).
+    ``status`` is one of :data:`STATED_STATES`; ``status_since`` the day it
+    took effect (needed for :data:`DATED_STATES`); ``status_note`` why, in
+    plain words; ``stated_by`` who or what says so. ``artefact`` and
+    ``artefact_digest`` name the file the statement was read from, if any.
+    """
+
+    names: tuple[str, ...]
+    status: str
+    stated_by: str
+    status_since: str = ""
+    status_note: str = ""
+    artefact: str = ""
+    artefact_digest: str = ""
+
+    def actor(self) -> Actor:
+        return Actor(kind=PERSON, name=self.stated_by, artefact=self.artefact,
+                     artefact_digest=self.artefact_digest, source="stated-state")
+
+
+_STATE_KEYS = frozenset({"names", "status", "status_since", "status_note", "stated_by"})
+
+
+def read_states(source: Path | str | Sequence[Mapping[str, Any]]) -> tuple[StatedState, ...]:
+    """Stated lifecycle states, from a YAML file holding a list or from the list itself.
+
+    Each entry holds ``names`` (a list of names, or one name), ``status``,
+    ``stated_by``, and optionally ``status_since`` (``YYYY-MM-DD``) and
+    ``status_note``. A retiring, retired or disposed entry needs
+    ``status_since``. Anything else is refused with the entry's number.
+    """
+    artefact = digest = ""
+    entries: Any = source
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        raw = path.read_bytes()
+        entries = load_yaml_strict(path)
+        artefact, digest = path.name, "sha256:" + hashlib.sha256(raw).hexdigest()
+        if entries == {}:
+            entries = []
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError("stated states must be a list of entries")
+    out: list[StatedState] = []
+    for n, entry in enumerate(entries, 1):
+        where = f"stated state {n}"
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{where}: must be a mapping")
+        unknown = sorted(set(entry) - _STATE_KEYS)
+        if unknown:
+            raise ValueError(f"{where}: does not take {', '.join(unknown)}; "
+                             f"it takes {', '.join(sorted(_STATE_KEYS))}")
+        raw_names = entry.get("names")
+        names_list = [raw_names] if isinstance(raw_names, str) else raw_names
+        if (not isinstance(names_list, (list, tuple)) or not names_list
+                or not all(isinstance(x, str) and x.strip() for x in names_list)):
+            raise ValueError(f"{where}: `names:` must be a name or a list of non-blank names")
+        status = str(entry.get("status") or "").strip().lower()
+        if status not in STATED_STATES:
+            raise ValueError(f"{where}: status {entry.get('status')!r} is not one of "
+                             f"{', '.join(STATED_STATES)}")
+        since = str(entry.get("status_since") or "").strip()
+        if since:
+            _check_date(since, f"{where}: status_since")
+        elif status in DATED_STATES:
+            raise ValueError(f"{where}: a {status} item needs `status_since:`, the day it "
+                             "took effect")
+        stated_by = entry.get("stated_by")
+        if not isinstance(stated_by, str) or not stated_by.strip():
+            raise ValueError(f"{where}: `stated_by:` must say who or what states it")
+        note = entry.get("status_note") or ""
+        if not isinstance(note, str):
+            raise ValueError(f"{where}: `status_note:` must be text")
+        out.append(StatedState(names=tuple(x.strip() for x in names_list), status=status,
+                               stated_by=stated_by.strip(), status_since=since,
+                               status_note=note.strip(), artefact=artefact,
+                               artefact_digest=digest))
+    return tuple(out)
+
+
+def _as_states(states: Sequence[Any] | Path | str | None) -> tuple[StatedState, ...]:
+    """``states`` as :class:`StatedState` entries: read from a file or a list of mappings."""
+    if states is None:
+        return ()
+    if isinstance(states, (str, Path)):
+        return read_states(states)
+    given = tuple(states)
+    if all(isinstance(s, StatedState) for s in given):
+        return given
+    return read_states(given)
+
+
+def _first_label(name: str) -> str:
+    """A host name's first label, lower case; an address or a name with no dot as given."""
+    n = name.strip().casefold()
+    return n if _is_ip(n) else n.split(".", 1)[0]
+
+
+def _names_match(stated: str, identifier: str, *, host: bool) -> bool:
+    """Whether a stated name names ``identifier``: in full, or, for a host name
+    (``host``), by its first label when the stated name has no dot."""
+    s, i = stated.strip().casefold(), identifier.strip().casefold()
+    if s == i:
+        return True
+    return host and "." not in s and not _is_ip(i) and _first_label(i) == s
+
+
+def _identifiers(item: ConfigurationItem) -> list[tuple[str, bool]]:
+    """Every name ``item`` carries, each with whether it is a host name."""
+    return [(item.label, False)] * bool(item.label) + [
+        (a.identifier, a.kind == "hostname") for a in item.aliases if a.identifier]
+
+
+def _stated_for(item: ConfigurationItem,
+                states: Sequence[StatedState]) -> tuple[StatedState, list[str]] | None:
+    """The last statement naming ``item``, and the names it matched by."""
+    found: tuple[StatedState, list[str]] | None = None
+    identifiers = _identifiers(item)
+    for stated in states:
+        hits = [n for n in stated.names
+                if any(_names_match(n, i, host=h) for i, h in identifiers)]
+        if hits:
+            found = (stated, hits)
+    return found
+
+
+def state_changes(items: Mapping[str, ConfigurationItem], assertions: Sequence[Assertion],
+                  states: Sequence[StatedState]) -> list[dict[str, Any]]:
+    """What the sources show against each stated state, one entry per finding.
+
+    Only facts dated on or after the state's ``status_since`` count, so an
+    item's history stays quiet. Three kinds:
+
+    * ``seen-while-retiring`` (noisy): a retiring, retired or disposed item
+      that a source still describes in a fact dated on or after the state's
+      date. One entry per item, naming every such source.
+    * ``planned-now-seen`` (expected): a planned item a source describes, on
+      or after the state's date when it has one. Once an owner accepts it, its
+      state should move to live.
+    * ``not-in-register`` (expected): a stated name that no item carries.
+      For an item that is gone this is the outcome to expect; for any other
+      state the name may be wrong.
+    """
+    by_item: dict[str, list[Assertion]] = {}
+    for a in assertions:
+        if a.actor.source != "stated-state":
+            by_item.setdefault(a.item, []).append(a)
+    out: list[dict[str, Any]] = []
+    for key, item in sorted(items.items()):
+        hit = _stated_for(item, states)
+        if hit is None:
+            continue
+        stated, _names = hit
+        if stated.status not in DATED_STATES and stated.status != "planned":
+            continue
+        since = stated.status_since
+        later = [a for a in by_item.get(key, []) if not since or a.valid_at >= since]
+        if not later:
+            continue
+        kind = "planned-now-seen" if stated.status == "planned" else "seen-while-retiring"
+        sources = sorted({a.actor.name for a in later})
+        seen = max(a.valid_at for a in later)
+        out.append({"kind": kind, "noisy": STATE_CHANGE_KINDS[kind], "key": key,
+                    "name": item.label, "status": stated.status, "status_since": since,
+                    "stated_by": stated.stated_by, "sources": sources, "seen": seen,
+                    "message": _state_message(kind, key, item.label, stated, sources, seen)})
+    identifiers = [pair for item in items.values() for pair in _identifiers(item)]
+    for stated in states:
+        for name in stated.names:
+            if any(_names_match(name, i, host=h) for i, h in identifiers):
+                continue
+            out.append({"kind": "not-in-register", "noisy": False, "key": "", "name": name,
+                        "status": stated.status, "status_since": stated.status_since,
+                        "stated_by": stated.stated_by, "sources": [], "seen": "",
+                        "message": _state_message("not-in-register", "", name, stated, [], "")})
+    return out
+
+
+def _state_message(kind: str, key: str, name: str, stated: StatedState,
+                   sources: Sequence[str], seen: str) -> str:
+    """One plain sentence for a state change, as the build prints it."""
+    since = f" since {stated.status_since}" if stated.status_since else ""
+    if kind == "not-in-register":
+        return (f"{name} is stated {stated.status}{since}, and no item in this register "
+                "carries that name.")
+    by = ", ".join(sources) or "a source"
+    if kind == "planned-now-seen":
+        return (f"{name} ({key}) is stated planned{since}, and {by} describes it ({seen}). "
+                "Once an owner accepts it, state it live.")
+    word = "being retired" if stated.status == "retiring" else stated.status
+    return (f"{name} ({key}) is still described by {by} ({seen}), and it is {word}{since}. "
+            "Find whether it is still in use, or update its state.")
+
+
+def state_change_lines(register: Mapping[str, Any]) -> list[str]:
+    """The register's state changes as console lines: ``warning:`` when noisy, else ``note:``."""
+    return [("warning: " if c.get("noisy") else "note: ") + str(c.get("message") or "")
+            for c in register.get("state_changes") or []]
+
+
 def build(observation: Path | str, *, ledger: KeyLedger | None = None,
           recorded_at: str = "", ip_plan: Path | str | None = None,
           schema_overlay: Path | str | None = None,
-          installed_on_from: Sequence[str] | None = None) -> Cmdb:
+          installed_on_from: Sequence[str] | None = None,
+          states: Sequence[StatedState] | Path | str | None = None) -> Cmdb:
     """Build the register for one observation directory.
 
     ``recorded_at`` defaults to the observation's own date when its directory
@@ -2239,11 +2491,17 @@ def build(observation: Path | str, *, ledger: KeyLedger | None = None,
     row sources or plug-ins (a row's ``source`` or ``extra.plugin``) whose
     lists of hosts (``extra.installed_on``, or a list in ``extra.hosts``) draw
     installed-on; any other row's list is left unread, as if it held none.
-    None, the default, reads every row's list.
+    None, the default, reads every row's list. ``states`` holds lifecycle
+    states a person states (:class:`StatedState`, or the path of a YAML file
+    :func:`read_states` reads): each named item takes its state, recorded as
+    a decided, declared fact, and the register lists under ``state_changes``
+    what the sources show against it (:func:`state_changes`).
     """
     schema = load_schema(schema_overlay) if schema_overlay else None
+    stated = _as_states(states)
     builder = _Builder(Path(observation), ledger, recorded_at,
-                       Path(ip_plan) if ip_plan else None, schema, installed_on_from)
+                       Path(ip_plan) if ip_plan else None, schema, installed_on_from,
+                       stated)
     builder.classify()
     builder.assert_facts()
     builder.fold()
@@ -2382,9 +2640,12 @@ def register_payload(register: Cmdb, *, title: str = "", organisation: str = "",
     for key, item in sorted(register.items.items()):
         attrs = resolved.get(key, {})
         cells: dict[str, Any] = {}
+        stated = item.stated
         for attribute in schema.class_attributes(item.item_class):
             if attribute in attrs:
                 cells[attribute] = _cell(attrs[attribute])
+                if attribute == "lifecycle_state" and stated is not None and stated.status_note:
+                    cells[attribute]["note"] = stated.status_note
             elif attribute == "lifecycle_state":
                 cells[attribute] = {"value": item.lifecycle_state, "absent": "",
                                     "evidence_strength": INFERRED,
@@ -2396,6 +2657,9 @@ def register_payload(register: Cmdb, *, title: str = "", organisation: str = "",
                 unasserted += 1
         items.append({"key": key, "class": item.item_class, "family": item.family,
                       "name": item.label, "lifecycle_state": item.lifecycle_state,
+                      "lifecycle_since": stated.status_since if stated else "",
+                      "lifecycle_stated_by": stated.stated_by if stated else "",
+                      "lifecycle_note": stated.status_note if stated else "",
                       "aliases": [vars(a) for a in item.aliases], "attributes": cells})
 
     conflicts = [{"item": key, "attribute": attr, **r.payload()}
@@ -2457,6 +2721,8 @@ def register_payload(register: Cmdb, *, title: str = "", organisation: str = "",
                 "classes_declared": len(census),
                 "classes_populated": sum(1 for row in census if row["items"]),
             },
+            "items_by_lifecycle_state": _tally(i.lifecycle_state
+                                               for i in register.items.values()),
             "governance": {**{k: v for k, v in schema.governance.items() if k != "cites"},
                            "unassigned": schema.unassigned_roles()},
             **({"installed_on_from": list(register.installed_on_from)}
@@ -2465,6 +2731,7 @@ def register_payload(register: Cmdb, *, title: str = "", organisation: str = "",
         "how_to_read": notes,
         "schema": _schema_payload(schema),
         "census": census,
+        "state_changes": list(register.state_changes),
         "items": items,
         "relationships": relationships,
         "relationships_not_drawn": [{"relationship": name, "reason": reason}
@@ -2491,19 +2758,21 @@ def build_register(observation_dir: Path | str, *, keys: Path | str | None = Non
                    schema_overlay: Path | str | None = None, organisation: str = "",
                    how_to_read: Sequence[Any] | None = None,
                    installed_on_from: Sequence[str] | None = None,
-                   item_noun: str = "") -> dict[str, Any]:
+                   item_noun: str = "",
+                   states: Sequence[StatedState] | Path | str | None = None) -> dict[str, Any]:
     """Build the register for ``observation_dir`` and return it as one dict.
 
     ``keys`` names an earlier build's ``keys.jsonl`` so items keep their keys;
     ``ip_plan`` an IP address plan's JSON whose named machines become items;
     ``schema_overlay`` a schema overlay (:func:`apply_overlay`). ``title``,
     ``organisation``, ``how_to_read`` and ``item_noun`` are as for
-    :func:`register_payload`; ``installed_on_from`` as for :func:`build`.
+    :func:`register_payload`; ``installed_on_from`` and ``states`` as for
+    :func:`build`.
     """
     ledger = read_keys(keys) if keys else None
     return register_payload(build(observation_dir, ledger=ledger, recorded_at=recorded_at,
                                   ip_plan=ip_plan, schema_overlay=schema_overlay,
-                                  installed_on_from=installed_on_from),
+                                  installed_on_from=installed_on_from, states=states),
                             title=title, organisation=organisation, how_to_read=how_to_read,
                             item_noun=item_noun)
 
@@ -2524,7 +2793,7 @@ def write_outputs(register: Mapping[str, Any], out_dir: Path | str, *,
 
 #: The keys a profile's ``cmdb:`` block may hold.
 PROFILE_KEYS: tuple[str, ...] = ("title", "schema_overlay", "how_to_read", "jira_assets",
-                                 "installed_on_from", "item_noun")
+                                 "installed_on_from", "item_noun", "states")
 
 
 @dataclass(frozen=True)
@@ -2539,12 +2808,14 @@ class ProfileOptions:
     jira_assets: bool = False
     installed_on_from: tuple[str, ...] | None = None
     item_noun: str = ""
+    states: tuple[StatedState, ...] = ()
 
     def build_kwargs(self) -> dict[str, Any]:
         """Keyword arguments for :func:`build_register`."""
         return {"title": self.title, "organisation": self.organisation,
                 "schema_overlay": self.schema_overlay, "how_to_read": self.how_to_read,
-                "installed_on_from": self.installed_on_from, "item_noun": self.item_noun}
+                "installed_on_from": self.installed_on_from, "item_noun": self.item_noun,
+                "states": self.states}
 
     def write_kwargs(self) -> dict[str, Any]:
         """Keyword arguments for :func:`write_outputs`."""
@@ -2555,12 +2826,15 @@ def profile_options(target: Mapping[str, Any]) -> ProfileOptions:
     """The register options a loaded target profile sets.
 
     Read from the profile's ``cmdb:`` block (``title``, ``schema_overlay``,
-    ``how_to_read``, ``jira_assets``, ``installed_on_from``, ``item_noun``), its
+    ``how_to_read``, ``jira_assets``, ``installed_on_from``, ``item_noun``,
+    ``states``), its
     organisation's name, and its
     ``branding:`` block, which styles the workbook only when it sets
     anything. A relative path is read from the directory holding the profile;
     ``how_to_read`` is a list of ``{heading, body}`` entries, or the path of a
-    YAML file holding that list. An unknown key in ``cmdb:`` is refused.
+    YAML file holding that list; ``states`` likewise is a list of stated
+    states (:func:`read_states`) or the path of a YAML file holding it. An
+    unknown key in ``cmdb:`` is refused.
     """
     from . import htmlpage
 
@@ -2606,13 +2880,21 @@ def profile_options(target: Mapping[str, Any]) -> ProfileOptions:
     item_noun = block.get("item_noun", "")
     if "item_noun" in block and not (isinstance(item_noun, str) and item_noun.strip()):
         raise ValueError("cmdb.item_noun must be text: what to call the items, in the plural")
+    raw_states = block.get("states")
+    states: tuple[StatedState, ...] = ()
+    if raw_states is not None:
+        try:
+            states = read_states(path(raw_states, "states") if isinstance(raw_states, str)
+                                 else raw_states)
+        except ValueError as exc:
+            raise ValueError(f"cmdb.states: {exc}") from exc
     has_org = any(target.get(k) for k in ("organisation", "org"))
     theme = htmlpage.theme_from_target(dict(target)) if target.get("branding") else None
     return ProfileOptions(
         title=title,
         organisation=htmlpage.organisation_name(dict(target)) if has_org else "",
         schema_overlay=overlay, how_to_read=notes, theme=theme, jira_assets=jira,
-        installed_on_from=installed_on_from, item_noun=item_noun)
+        installed_on_from=installed_on_from, item_noun=item_noun, states=states)
 
 
 def build_and_write(observation: Path | str, out_dir: Path | str, *,
@@ -2660,6 +2942,8 @@ def _main(argv: Sequence[str] | None) -> int:
                                       ip_plan=args.ip_plan, target=args.target)
     for path in paths:
         print(path)
+    for line in state_change_lines(register):
+        print(line)
     counts = register["register"]["counts"]
     print(f"{counts['configuration_items']} items, {counts['recorded_facts']} facts, "
           f"{counts['relationships']} relationships")
