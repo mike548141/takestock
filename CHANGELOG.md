@@ -118,8 +118,13 @@ command line or a file format, and its entry says how.
   endpoint management), so the per-lens counts overlap on purpose.
   `lenses_of` classifies one fact from its `data_state`, `source` and flags;
   `summarise` returns one row per lens, in a fixed order and including a lens
-  with no facts, with its graded share (every verdict but `unknown` and an
-  empty one counts as graded, `n/a` included) and its count graded `weak`. The
+  with no facts: how many of its facts the control does not apply to
+  (`not_applicable`, verdict `n/a`) and how many it applies to (`applies`),
+  how many of those carry a grade on the baseline's scale (`graded`: `weak`,
+  `acceptable`, `strong` or `pqc`) and how many do not (`unknown`), its
+  graded share taken over the facts the control applies to, and its count
+  graded `weak`. A fact the control does not apply to is counted apart,
+  never as graded. The
   rules are a `Rules` value a caller can widen with readers of its own
   (`Rules.with_sources`), and each lens's label and question come from a
   `Wording` with plain defaults.

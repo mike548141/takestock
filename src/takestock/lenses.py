@@ -34,7 +34,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
-from .model import CryptoAsset
+from .model import GRADED_VERDICTS, NA_VERDICT, CryptoAsset
 
 ENCRYPTION = "encryption"
 ENDPOINT = "endpoint"
@@ -45,10 +45,13 @@ PRIVILEGED = "privileged-access"
 #: does not move down the page.
 ORDER: tuple[str, ...] = (ENCRYPTION, ENDPOINT, PRIVILEGED)
 
-#: Verdicts a summary counts as ungraded: nothing recorded, or ``unknown``.
-#: Every other verdict counts as graded, ``n/a`` included: a fact the baseline
-#: does not apply to was still read and judged.
-UNGRADED_VERDICTS = frozenset({"", "unknown"})
+#: Verdicts a summary counts as graded: the four on the baseline's scale
+#: (``weak``, ``acceptable``, ``strong``, ``pqc``).
+SCALE_VERDICTS = frozenset(GRADED_VERDICTS)
+#: The verdict of a fact the control does not apply to. A summary counts it
+#: apart, never as graded and never as a gap: it answers whether the control
+#: applies, not how well it is met.
+NOT_APPLICABLE = NA_VERDICT
 #: Verdicts that fall below the baseline.
 BELOW_VERDICTS = frozenset({"weak"})
 
@@ -183,27 +186,36 @@ def summarise(assets: Iterable[CryptoAsset], rules: Rules = RULES,
     small count means "nothing found" or "nothing could be graded".
 
     Each row: ``domain`` (the lens identifier), ``label``, ``question``,
-    ``facts``, ``graded`` (facts whose verdict is not in
-    :data:`UNGRADED_VERDICTS`, so ``n/a`` counts as graded), ``unknown``
-    (the rest), ``below_baseline`` (verdict ``weak``) and
-    ``graded_share`` (``graded`` over ``facts``, or ``None`` when there are no
-    facts). The share travels with the count because a count whose facts are
-    mostly ungraded says little about the estate.
+    ``facts``, ``not_applicable`` (facts whose verdict is ``n/a``: the
+    control does not apply to them), ``applies`` (the rest), ``graded``
+    (facts the control applies to whose verdict is on the scale in
+    :data:`SCALE_VERDICTS`), ``unknown`` (facts the control applies to that
+    carry no grade: ``unknown``, an empty verdict, or any other word),
+    ``below_baseline`` (verdict ``weak``) and ``graded_share`` (``graded``
+    over ``applies``, or ``None`` when the control applies to none of the
+    facts). The share is taken over the facts the control applies to, so a
+    lens whose facts are mostly not applicable does not read as well graded;
+    the ``not_applicable`` count travels beside it so a reader can see how
+    many facts were set aside. The share travels with the count because a
+    count whose facts are mostly ungraded says little about the estate.
     """
     population = list(assets)
     rows = []
     for lens in ORDER:
         facts = [a for a in population if lens in lenses_of(a, rules)]
-        graded = [a for a in facts if a.verdict not in UNGRADED_VERDICTS]
+        applies = [a for a in facts if a.verdict != NOT_APPLICABLE]
+        graded = [a for a in applies if a.verdict in SCALE_VERDICTS]
         below = [a for a in graded if a.verdict in BELOW_VERDICTS]
         rows.append({
             "domain": lens,
             "label": wording.label(lens),
             "question": wording.question(lens),
             "facts": len(facts),
+            "not_applicable": len(facts) - len(applies),
+            "applies": len(applies),
             "graded": len(graded),
-            "unknown": len(facts) - len(graded),
+            "unknown": len(applies) - len(graded),
             "below_baseline": len(below),
-            "graded_share": (len(graded) / len(facts)) if facts else None,
+            "graded_share": (len(graded) / len(applies)) if applies else None,
         })
     return rows

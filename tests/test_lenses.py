@@ -90,9 +90,10 @@ def test_a_row_carries_its_graded_share_and_below_baseline_count() -> None:
               _asset(data_state="identity", source="falcon_accounts", verdict="unknown")]
     row = next(r for r in lenses.summarise(assets) if r["domain"] == lenses.PRIVILEGED)
     assert (row["facts"], row["graded"], row["unknown"], row["below_baseline"]) == (4, 3, 1, 2)
+    assert (row["applies"], row["not_applicable"]) == (4, 0)
     assert row["graded_share"] == 0.75
-    assert list(row) == ["domain", "label", "question", "facts", "graded", "unknown",
-                         "below_baseline", "graded_share"]
+    assert list(row) == ["domain", "label", "question", "facts", "not_applicable", "applies",
+                         "graded", "unknown", "below_baseline", "graded_share"]
 
 
 def test_the_wording_is_the_caller_s_and_a_gap_falls_back_to_the_default() -> None:
@@ -110,8 +111,42 @@ def test_the_default_wording_covers_every_lens() -> None:
     assert set(lenses.WORDING.questions) == set(lenses.ORDER)
 
 
-def test_not_applicable_counts_as_graded_and_only_weak_is_below() -> None:
+def test_not_applicable_is_counted_apart_and_only_weak_is_below() -> None:
     assets = [_asset(data_state="identity", source="falcon_accounts", verdict="n/a"),
               _asset(data_state="identity", source="falcon_accounts", verdict="")]
     row = next(r for r in lenses.summarise(assets) if r["domain"] == lenses.PRIVILEGED)
-    assert (row["facts"], row["graded"], row["unknown"], row["below_baseline"]) == (2, 1, 1, 0)
+    assert (row["facts"], row["not_applicable"], row["applies"]) == (2, 1, 1)
+    assert (row["graded"], row["unknown"], row["below_baseline"]) == (0, 1, 0)
+    assert row["graded_share"] == 0.0
+
+
+def test_the_share_is_over_the_facts_the_control_applies_to() -> None:
+    # Ten facts: six the control does not apply to, three on the scale, one
+    # with no grade. The share is three of the four that apply, not nine of ten.
+    assets = ([_asset(data_state="identity", source="falcon_accounts", verdict="n/a")] * 6
+              + [_asset(data_state="identity", source="falcon_accounts", verdict=v)
+                 for v in ("weak", "acceptable", "pqc", "unknown")])
+    row = next(r for r in lenses.summarise(assets) if r["domain"] == lenses.PRIVILEGED)
+    assert (row["facts"], row["not_applicable"], row["applies"]) == (10, 6, 4)
+    assert (row["graded"], row["unknown"], row["below_baseline"]) == (3, 1, 1)
+    assert row["graded_share"] == 0.75
+
+
+def test_a_verdict_off_the_scale_is_not_graded() -> None:
+    a = _asset(data_state="identity", source="falcon_accounts", verdict="something-else")
+    row = next(r for r in lenses.summarise([a]) if r["domain"] == lenses.PRIVILEGED)
+    assert (row["applies"], row["graded"], row["unknown"]) == (1, 0, 1)
+
+
+def test_a_lens_whose_facts_are_all_not_applicable_has_no_share() -> None:
+    assets = [_asset(data_state="identity", source="falcon_accounts", verdict="n/a")] * 3
+    row = next(r for r in lenses.summarise(assets) if r["domain"] == lenses.PRIVILEGED)
+    assert (row["facts"], row["not_applicable"], row["applies"], row["graded"]) == (3, 3, 0, 0)
+    assert row["graded_share"] is None
+
+
+def test_the_scale_is_the_model_s_graded_verdicts() -> None:
+    from takestock.model import GRADED_VERDICTS, NA_VERDICT
+    assert lenses.SCALE_VERDICTS == frozenset(GRADED_VERDICTS)
+    assert lenses.NOT_APPLICABLE == NA_VERDICT
+    assert NA_VERDICT not in lenses.SCALE_VERDICTS and "unknown" not in lenses.SCALE_VERDICTS
