@@ -27,8 +27,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import ctcache, dnsevidence, roles
-from ..digresponse import Response, norm, parse, query
+from .. import ctcache, digresponse, dnsevidence, roles
+from ..digresponse import Response, norm, parse, send
 from ..model import CryptoAsset, register_informational_prefixes
 from ..util import now_date
 from .dnssec import domains as profile_domains
@@ -54,8 +54,13 @@ register_informational_prefixes(
 Reader = Callable[[str, str], str]
 
 
+def dig_command(name: str, resolver: str) -> list[str]:
+    """The ``dig`` command this collector sends to read ``name``'s CAA set from ``resolver``."""
+    return digresponse.command(name, "CAA", resolver)
+
+
 def _live_reader(name: str, resolver: str) -> str:
-    return query(name, "CAA", resolver)
+    return send(dig_command(name, resolver))
 
 
 @dataclass

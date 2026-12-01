@@ -99,12 +99,13 @@ def parse(text: str) -> Response:
     return resp
 
 
-def query(name: str, rtype: str, resolver: str = "", *, dnssec: bool = False,
-          cd: bool = False) -> str:
-    """Ask ``resolver`` (default: the system's) for ``name``/``rtype``; return dig's text.
+def command(name: str, rtype: str, resolver: str = "", *, dnssec: bool = False,
+            cd: bool = False) -> list[str]:
+    """The ``dig`` command :func:`query` sends, as an argument list.
 
-    ``dnssec`` requests signatures (``+dnssec``); ``cd`` sets checking
-    disabled, so a validating resolver returns data it could not validate.
+    ``resolver`` empty asks the system's resolver, so no ``@`` is added. The
+    collectors build the command they show a reader with this, so what is shown
+    is what was sent.
     """
     cmd = ["dig"]
     if dnssec:
@@ -115,4 +116,19 @@ def query(name: str, rtype: str, resolver: str = "", *, dnssec: bool = False,
     cmd += [rtype, name]
     if resolver:
         cmd.append(f"@{resolver}")
+    return cmd
+
+
+def send(cmd: list[str]) -> str:
+    """Run a command :func:`command` built; return dig's text."""
     return run(cmd, timeout=TIME * TRIES + 10)
+
+
+def query(name: str, rtype: str, resolver: str = "", *, dnssec: bool = False,
+          cd: bool = False) -> str:
+    """Ask ``resolver`` (default: the system's) for ``name``/``rtype``; return dig's text.
+
+    ``dnssec`` requests signatures (``+dnssec``); ``cd`` sets checking
+    disabled, so a validating resolver returns data it could not validate.
+    """
+    return send(command(name, rtype, resolver, dnssec=dnssec, cd=cd))

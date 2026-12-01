@@ -52,14 +52,25 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import citations, dispensation, plaintext
-from .collectors import hsts, intel_amt, plaintext_scan, rdp_scan, smb_scan, ssh_audit
+from . import citations, dispensation, dnsevidence, plaintext
+from .collectors import (
+    caa,
+    dane,
+    dns_zones,
+    dnssec,
+    hsts,
+    intel_amt,
+    plaintext_scan,
+    rdp_scan,
+    smb_scan,
+    ssh_audit,
+)
 from .model import CryptoAsset
 
 # ── kinds of row ──────────────────────────────────────────────────────────────
@@ -80,7 +91,7 @@ def _frozen(mapping: Mapping[str, str]) -> Mapping[str, str]:
 PROBE_SOURCES: tuple[str, ...] = (
     "tls_scan", "plaintext_scan", "hsts", "ssh_audit", "ike_scan", "smtp_starttls",
     "implicit_tls", "rdp_scan", "intel_amt", "internal_scan", "ct_dns", "spf_senders",
-    "smb_scan")
+    "smb_scan", "caa", "dane", "dnssec")
 #: The collectors that read a supplied export rather than probing.
 EXPORT_COLLECTORS: tuple[str, ...] = ("netdev", "winrm_config")
 #: The library reader whose rows are derived from a declaration.
@@ -98,9 +109,9 @@ def _library_exports() -> dict[str, str]:
 
 
 #: Which kind of row each of takestock's sources writes. A source missing from
-#: this map (a caller's own reader, or a collector this module builds no
-#: command for, such as the DNS record checks) gets no kind, and its row
-#: carries no kind note; a caller passes a widened map (:func:`with_sources`).
+#: this map (a caller's own reader) gets no kind, and its row carries no kind
+#: note; a caller passes a widened map (:func:`with_sources`). A source whose
+#: rows are of more than one kind is named in :data:`ROW_KIND` instead.
 SOURCE_KIND: Mapping[str, str] = _frozen({
     **_library_exports(),
     **{name: EXPORT for name in EXPORT_COLLECTORS},
@@ -113,6 +124,35 @@ def with_sources(extra: Mapping[str, str], base: Mapping[str, str] = SOURCE_KIND
                  ) -> Mapping[str, str]:
     """``base`` widened with a caller's own sources; ``extra`` wins on a clash."""
     return _frozen({**base, **extra})
+
+
+def zone_row_kind(asset: CryptoAsset) -> str:
+    """The kind of one ``dns_zones`` row, which that collector writes in three ways.
+
+    A row that records resolvers' answers about its own name (a dangling
+    record's target, or an undelegated zone's name) was measured by asking
+    them, so it is a probe. The scope row is neither: it is read from the zone
+    files and also reports what the lookups found across every pointer, so
+    neither note would be true of it and it gets none. Every other row is read
+    from the zone files, an export, alone.
+    """
+    if dns_zones.SCOPE_FLAG in asset.flags:
+        return ""
+    return PROBE if dns_zones.lookups(asset)[1] else EXPORT
+
+
+#: Sources whose rows are not all of one kind, each with the rule that names a
+#: row's kind. A source here is decided by its rule, not by ``SOURCE_KIND``.
+ROW_KIND: Mapping[str, Callable[[CryptoAsset], str]] = MappingProxyType({
+    dns_zones.SOURCE: zone_row_kind,
+})
+
+
+def kind_of(asset: CryptoAsset, source_kinds: Mapping[str, str] = SOURCE_KIND,
+            row_kinds: Mapping[str, Callable[[CryptoAsset], str]] = ROW_KIND) -> str:
+    """One row's kind: its source's rule in ``row_kinds``, else ``source_kinds``, else ``""``."""
+    rule = row_kinds.get(asset.source)
+    return rule(asset) if rule is not None else source_kinds.get(asset.source, "")
 
 
 # ── the four states of a fix record ───────────────────────────────────────────
@@ -191,6 +231,11 @@ class Wording:
     ike_sweep_note: str = ("# one probe per transform offered, within the sweep's budget "
                            "(the TAKESTOCK_IKE_* variables)")
     ikev2_note: str = "# once, with ike-scan's default offer"
+    caa_climb_note: str = ("# for each certificate name under this domain, then each parent "
+                           "in turn until one holds a CAA set")
+    dnssec_control_note: str = ("# the validation control: a resolver that validates "
+                                "answers SERVFAIL")
+    dnssec_denial_note: str = "# a name that does not exist, to read how the zone proves it"
     section_cite: str = "{document} § {heading}"
     port_table_cite: str = "data/port-encryption.csv"
 
@@ -338,10 +383,76 @@ def _openssl_pair(address: str, port: str, starttls: bool) -> list[str]:
 
 #: Shown in a certificate-transparency command where the caller names no search service.
 CT_SEARCH_PLACEHOLDER = "<ct_search_api>"
+#: Shown in a DNS command where neither the row nor the caller names the resolver asked.
+RESOLVER_PLACEHOLDER = "<resolver>"
+#: Shown in the CAA command that stands for one question per certificate name.
+CERTIFICATE_NAME_PLACEHOLDER = "<certificate name>"
+
+
+def _resolver(label: str) -> str:
+    """A resolver as a row records it, back to what ``dig`` is given ("" for the system's)."""
+    return "" if label == dnsevidence.SYSTEM_RESOLVER_LABEL else label
+
+
+def _asked(recorded: Iterable[str], resolvers: Sequence[str]) -> list[str]:
+    """The resolvers to show: ``recorded`` (labels from the row), else ``resolvers``, else
+    a placeholder."""
+    return ([_resolver(label) for label in dict.fromkeys(recorded)] or list(resolvers)
+            or [RESOLVER_PLACEHOLDER])
+
+
+def dns_rerun(asset: CryptoAsset, wording: Wording = WORDING,
+              resolvers: Sequence[str] = ()) -> list[str]:
+    """The ``dig`` commands behind one DNS record row (CAA, DANE, DNSSEC or a zone lookup).
+
+    Each is built by its collector's own command builder, one per question
+    per resolver, so it asks exactly what the collector asked. The resolvers
+    are the ones the row records. DNSSEC and zone-lookup rows record every
+    resolver asked; CAA and DANE rows record only those that answered, so
+    for them ``resolvers`` (the resolvers the observation asked, in order:
+    the ``dns: resolvers`` setting) is used when given. A row that records
+    none and a caller that names none give a placeholder.
+    """
+    extra = asset.extra or {}
+    host = asset.host
+    if asset.source == "caa":
+        asked = list(resolvers) or _asked(extra.get("records_by_resolver") or {}, ())
+        commands = [" ".join(caa.dig_command(host, r)) for r in asked]
+        if extra.get("certificates_checked") or extra.get("names_unreadable"):
+            commands.append(" ".join(caa.dig_command(CERTIFICATE_NAME_PLACEHOLDER, asked[0]))
+                            + f"  {wording.caa_climb_note}")
+        return commands
+    if asset.source == "dane":
+        answered = [label for server in extra.get("servers") or []
+                    for label in server.get("published_by_resolver") or {}]
+        asked = list(resolvers) or _asked(answered, ())
+        return ([" ".join(dane.dig_command(host, "MX", r)) for r in asked]
+                + [" ".join(dane.dig_command(dane.tlsa_name(server), "TLSA", r))
+                   for server in extra.get("mail_servers") or [] for r in asked])
+    if asset.source == "dnssec":
+        asked = _asked(extra.get("resolvers") or {}, resolvers)
+        control = dict(extra.get("validation_control") or {})
+        zone = str(control.pop("zone", "") or "")
+        primary = (_resolver(extra["keys_read_from"]) if extra.get("keys_read_from")
+                   else asked[0])
+        commands = [" ".join(dnssec.dig_command(zone, "SOA", _resolver(label)))
+                    + f"  {wording.dnssec_control_note}" for label in control] if zone else []
+        commands += [" ".join(dnssec.dig_command(host, "SOA", r)) for r in asked]
+        commands += [" ".join(dnssec.dig_command(host, rtype, primary, cd=True))
+                     for rtype in ("SOA", "DS", "DNSKEY")]
+        commands.append(" ".join(dnssec.dig_command(f"{dnssec.DENIAL_LABEL}.{host}", "A",
+                                                    primary, cd=True))
+                        + f"  {wording.dnssec_denial_note}")
+        return commands
+    if asset.source == dns_zones.SOURCE:
+        name, answers = dns_zones.lookups(asset)
+        return [" ".join(dns_zones.dig_command(name, _resolver(label))) for label in answers]
+    return []
 
 
 def rerun_for(asset: CryptoAsset, wording: Wording = WORDING, *,
-              ct_search_api: str = "") -> tuple[list[str], list[str]]:
+              ct_search_api: str = "",
+              resolvers: Sequence[str] = ()) -> tuple[list[str], list[str]]:
     """``(commands, raw file names)`` that re-check one row; either may be empty.
 
     Probes built by a collector's own command builder print that builder's
@@ -352,6 +463,9 @@ def rerun_for(asset: CryptoAsset, wording: Wording = WORDING, *,
     export or a declaration gets nothing. ``ct_search_api`` is the
     certificate-transparency search service the observation used (the
     ``ct_search_api`` setting); without it the command names a placeholder.
+    ``resolvers`` are the DNS resolvers the observation asked, for the DNS
+    record rows that do not record them all (:func:`dns_rerun`). Those rows
+    keep no raw file, so they name none.
     """
     source, port, extra = asset.source, asset.port, asset.extra or {}
     address = scanned_address(asset)
@@ -414,6 +528,8 @@ def rerun_for(asset: CryptoAsset, wording: Wording = WORDING, *,
                  "&expand=dns_names&expand=issuer&expand=pubkey'"], [])
     if source == "spf_senders":
         return [f"dig +short TXT {host}"], []
+    if source in ("caa", "dane", "dnssec", dns_zones.SOURCE):
+        return dns_rerun(asset, wording, resolvers), []
     return [], []
 
 
@@ -594,6 +710,8 @@ def build(assets: Iterable[CryptoAsset], *,
           source_kinds: Mapping[str, str] = SOURCE_KIND,
           rerun: Rerun | None = None,
           ct_search_api: str = "",
+          resolvers: Sequence[str] = (),
+          row_kinds: Mapping[str, Callable[[CryptoAsset], str]] = ROW_KIND,
           wording: Wording = WORDING,
           max_flows: int = MAX_FLOWS) -> dict[str, Any]:
     """The evidence payload for one observation's rows.
@@ -610,8 +728,9 @@ def build(assets: Iterable[CryptoAsset], *,
     ``table`` and ``baseline`` default to takestock's bundled ones. Where
     ``raw_dir`` is a directory, a raw file name that is not in it is dropped
     and ``raw_verified`` is true; otherwise the names stand unchecked.
-    ``rerun`` replaces :func:`rerun_for` (called with the wording and
-    ``ct_search_api``) for a
+    A row's kind is :func:`kind_of` over ``source_kinds`` and ``row_kinds``.
+    ``rerun`` replaces :func:`rerun_for` (called with the wording,
+    ``ct_search_api`` and ``resolvers``) for a
     caller that adjusts the commands, for example to print what an earlier
     version of a collector sent. ``doc_present`` is ``research.present``;
     ``flows_joined`` says whether any flow join was supplied, so "no flows
@@ -625,7 +744,8 @@ def build(assets: Iterable[CryptoAsset], *,
         from .config import load_baseline
         baseline = load_baseline()
     commands_for: Rerun = rerun or (lambda a: rerun_for(a, wording,
-                                                        ct_search_api=ct_search_api))
+                                                        ct_search_api=ct_search_api,
+                                                        resolvers=resolvers))
     riding = flows_for(flows or {}, cap=max_flows)
     kept: set[str] | None = None
     if raw_dir is not None and raw_dir.is_dir():
@@ -645,7 +765,7 @@ def build(assets: Iterable[CryptoAsset], *,
                 fixes[slot]["note"] = plaintext.listener_only_protocol_note(
                     fixes[slot]["protocol"] or token)
         cited.update(asset.citations)
-        rows.append({"k": source_kinds.get(asset.source, ""), "cmd": commands, "raw": raws,
+        rows.append({"k": kind_of(asset, source_kinds, row_kinds), "cmd": commands, "raw": raws,
                      "fix": slot, "fl": riding.get(asset.name)})
     fixes[""] = not_modelled(wording)
     return {

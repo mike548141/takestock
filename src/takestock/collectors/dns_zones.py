@@ -42,10 +42,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import coverage, dnsevidence, roles, zonefile
+from .. import coverage, digresponse, dnsevidence, roles, zonefile
 from ..config import inbox_path, load_vendor_domains
 from ..coverage import Gap
-from ..digresponse import norm, parse, query
+from ..digresponse import norm, parse, send
 from ..dnsnames import declared_vendor_domains, registrable, second_level_labels, suffix_lookup
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
 from ..util import now_date
@@ -82,8 +82,30 @@ RESERVED_TLDS = frozenset({"test", "example", "invalid", "localhost", "local"})
 Reader = Callable[[str, str], str]
 
 
+def dig_command(name: str, resolver: str) -> list[str]:
+    """The ``dig`` command this collector sends to learn whether ``name`` exists: an
+    address question, whose response code (NOERROR or NXDOMAIN) is what is read."""
+    return digresponse.command(name, "A", resolver)
+
+
 def _live_reader(name: str, resolver: str) -> str:
-    return query(name, "A", resolver)
+    return send(dig_command(name, resolver))
+
+
+def lookups(asset: CryptoAsset) -> tuple[str, dict[str, str]]:
+    """The name a row of this collector asked resolvers about, and each one's answer.
+
+    ``(name, {resolver: response code})`` for a dangling record (its target,
+    in ``target_lookups``) or an undelegated zone looked up live (its own
+    name, in ``live_lookups``); ``("", {})`` for a row read from the zone
+    files alone. Both fields hold every resolver asked, answered or not.
+    """
+    extra = asset.extra or {}
+    if extra.get("target_lookups"):
+        return str(extra.get("target") or ""), dict(extra["target_lookups"])
+    if extra.get("live_lookups"):
+        return asset.host, dict(extra["live_lookups"])
+    return "", {}
 
 
 @dataclass

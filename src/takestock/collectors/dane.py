@@ -26,8 +26,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from .. import dnsevidence, roles
-from ..digresponse import Response, norm, parse, query
+from .. import digresponse, dnsevidence, roles
+from ..digresponse import Response, norm, parse, send
 from ..model import CryptoAsset, register_informational_prefixes
 from ..util import now_date
 from .dnssec import domains as profile_domains
@@ -76,8 +76,14 @@ register_informational_prefixes(
 Reader = Callable[[str, str, str], str]
 
 
+def dig_command(name: str, rtype: str, resolver: str) -> list[str]:
+    """The ``dig`` command this collector sends: ``rtype`` (MX or TLSA) for ``name``, with
+    signatures requested, so the resolver's authenticated-data flag can be read."""
+    return digresponse.command(name, rtype, resolver, dnssec=True)
+
+
 def _live_reader(name: str, rtype: str, resolver: str) -> str:
-    return query(name, rtype, resolver, dnssec=True)
+    return send(dig_command(name, rtype, resolver))
 
 
 def tlsa_name(mail_server: str) -> str:
@@ -310,4 +316,4 @@ def collect(target: dict, ref_time: datetime | None = None,
 
 
 __all__ = ["Association", "ServerReading", "associations", "collect", "domains",
-           "evaluate", "mail_servers", "tlsa_name"]
+           "dig_command", "evaluate", "mail_servers", "tlsa_name"]

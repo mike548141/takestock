@@ -9,6 +9,22 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **The DNS record rows carry their re-run commands and a kind.** The CAA,
+  DANE and DNSSEC rows are now probes in `takestock.evidence`, and each
+  shows the `dig` commands its collector sent: one per question per
+  resolver, built by the collector's own `dig_command` (so the command shown
+  is the command sent), with a placeholder line for the CAA questions asked
+  once per certificate name. The DNSSEC and zone-lookup rows name every
+  resolver they asked; the CAA and DANE rows name only the ones that
+  answered, so `rerun_for` and `build` take the observation's `resolvers`
+  to fill them in. The zone-file reader's rows are given a kind each
+  (`ROW_KIND`, `kind_of`): a dangling record or an undelegated zone that
+  resolvers were asked about is a probe with its lookups as commands, a row
+  read from the zone files alone is an export, and the scope row, which
+  reports the lookups' totals beside the zone reading, gets no kind. A
+  caller may pass its own `row_kinds`. `digresponse.command` builds the
+  command `digresponse.query` sends.
+
 - **`takestock view` and `takestock.report_view` write the report view**,
   `report-view.json`: one observation judged again under the readings in
   force, with its staged report, evidence, comparison with an earlier

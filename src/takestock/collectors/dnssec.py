@@ -41,8 +41,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .. import coverage, dnsevidence, roles
-from ..digresponse import RR, Response, norm, parse, query
+from .. import coverage, digresponse, dnsevidence, roles
+from ..digresponse import RR, Response, norm, parse, send
 from ..model import CryptoAsset, register_informational_prefixes
 from ..util import now_date
 
@@ -90,8 +90,14 @@ register_informational_prefixes(
 Reader = Callable[[str, str, str, bool], str]
 
 
+def dig_command(name: str, rtype: str, resolver: str, cd: bool = False) -> list[str]:
+    """The ``dig`` command this collector sends: signatures requested, and with ``cd``
+    checking disabled, so a validating resolver returns what it could not validate."""
+    return digresponse.command(name, rtype, resolver, dnssec=True, cd=cd)
+
+
 def _live_reader(name: str, rtype: str, resolver: str, cd: bool) -> str:
-    return query(name, rtype, resolver, dnssec=True, cd=cd)
+    return send(dig_command(name, rtype, resolver, cd))
 
 
 def domains(target: dict) -> list[str]:
@@ -435,4 +441,4 @@ def collect(target: dict, ref_time: datetime | None = None,
 
 __all__ = ["RR", "collect", "domains", "assess", "classify", "denial", "ds_records",
            "rsa_modulus_bits", "rsa_token", "algorithm_tokens", "validating_resolvers",
-           "not_configured_gap"]
+           "not_configured_gap", "dig_command"]
