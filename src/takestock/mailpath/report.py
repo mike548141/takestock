@@ -6,6 +6,12 @@ domains' published posture, who sends as each domain, the platform's own
 volumes, and last what each source could and could not see. Every number on
 the page comes from the result document; nothing is computed that the
 document cannot show.
+
+A route through a system the catalogue says is no longer used is judged
+against its own last date (:func:`.paths.route_state`): one that ended is
+drawn greyed under *No longer in use*, after the current routes, and is left
+out of the headline counts; one with mail after the end date stays with the
+current routes, marked so.
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 
 from ..htmlpage import esc, page
+from . import paths
 from .paths import TLS_ORDER
 
 _GOOD = {"TLS 1.3", "TLS 1.2"}
@@ -50,6 +57,8 @@ svg .leg-unk { stroke:var(--unmeasured-fg); fill:var(--unmeasured-fg); }
 svg .legtxt-ok { fill:var(--pass-fg); font:600 12px var(--font); }
 svg .legtxt-bad { fill:var(--fail-fg); font:600 12px var(--font); }
 svg .legtxt-unk { fill:var(--unmeasured-fg); font:600 12px var(--font); }
+.mp-route svg.mp-ended { opacity:.55; }
+.mp-state { font-size:.92rem; margin:0 0 .4rem; }
 </style>
 """
 
@@ -108,13 +117,18 @@ def _wrap(name: str, width: int = 19) -> list[str]:
     return out[:2] if len(out) <= 2 else [out[0], out[1][: width - 1] + "…"]
 
 
-def route_svg(route: list[str], legs: list[dict], kinds: dict[str, str], first_note: str = "") -> str:
-    """One route drawn as boxes joined by arrows, each arrow marked with its transport."""
+def route_svg(route: list[str], legs: list[dict], kinds: dict[str, str], first_note: str = "",
+              ended: bool = False) -> str:
+    """One route drawn as boxes joined by arrows, each arrow marked with its transport.
+
+    ``ended`` draws it greyed and says in its label that it is no longer used.
+    """
     w, gap, h, top = 168, 92, 58, 22
     n = len(route)
     width = n * w + (n - 1) * gap + 4
-    label = esc(" then ".join(route))
-    parts = [f'<svg viewBox="0 0 {width} {h + top + 26}" style="max-width:{width}px" role="img" '
+    label = esc(("No longer in use: " if ended else "") + " then ".join(route))
+    cls = ' class="mp-ended"' if ended else ""
+    parts = [f'<svg{cls} viewBox="0 0 {width} {h + top + 26}" style="max-width:{width}px" role="img" '
              f'aria-label="{label}">']
     for i, name in enumerate(route):
         x = 2 + i * (w + gap)
@@ -188,8 +202,53 @@ def _li(label: str, items) -> str:
     return f"<li>{esc(label)}: " + ", ".join(f"{esc(k)} {v}" for k, v in items) + "</li>"
 
 
+def _names(names: list[str]) -> str:
+    return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _state_line(state: dict) -> str:
+    """What a route's state means, for a route that crosses a system no longer in use."""
+    status = state.get("status", paths.CURRENT)
+    if status == paths.CURRENT:
+        return ""
+    crosses, until = _names(state["systems"]), _day(state["until"])
+    then = f", then replaced by {_names(state['replaced_by'])}" if state.get("replaced_by") else ""
+    if status == paths.HISTORICAL:
+        chip, label, text = "unk", "no longer in use", (
+            f"This route crosses {crosses}, in use until {until}{then}. Its last message here is "
+            f"dated {_day(state['last'])}, so it is the route before that change, not a current one.")
+    elif status == paths.USED_AFTER_END:
+        chip, label, text = "bad", "used after its end date", (
+            f"This route crosses {_names(state['late'])}, declared in use only until {until}, but its "
+            f"last message here is dated {_day(state['last'])}. Either the declaration or the route "
+            "is wrong; it is counted as current until a reading settles it.")
+    else:
+        chip, label, text = "unk", "end date not checked", (
+            f"This route crosses {crosses}, declared in use until {until}, but no message on it "
+            "carries a date, so whether it ended is not known.")
+    return f'<p class="mp-state"><span class="chip {chip}">{esc(label)}</span> {esc(text)}</p>'
+
+
+def _state_cell(state: dict | None) -> str:
+    """A short note for a table cell naming a system no longer in use; "" when current."""
+    state = state or {}
+    status = state.get("status", paths.CURRENT)
+    if status == paths.HISTORICAL:
+        return f" · no longer in use: in use until {_day(state['until'])}"
+    if status == paths.USED_AFTER_END:
+        return (f" · declared in use until {_day(state['until'])}, but recorded to "
+                f"{_day(state['last'])}")
+    if status == paths.UNDATED:
+        return f" · declared in use until {_day(state['until'])}; these rows carry no date"
+    return ""
+
+
 def _route_card(f: dict, kinds: dict[str, str], title: str) -> str:
     n = f["messages"]
+    state = f.get("state") or {}
+    ended = state.get("status") == paths.HISTORICAL
+    if ended:
+        title = f"{title}, until {_day(state['until'])}"
     first_note = next(iter(f["submission"]), "") if f.get("submission") else ""
     if first_note in ("not recorded", "handed over by SMTP", "inside the sending platform"):
         first_note = ""
@@ -239,7 +298,8 @@ def _route_card(f: dict, kinds: dict[str, str], title: str) -> str:
                 if leg.get("esmtp_without_tls_claim") else "")
         more.append(f"<li>{esc(leg['from'])} → {esc(leg['to'])}: {mix}{note}</li>")
     return (f'<div class="mp-route"><h4>{esc(title)}</h4>'
-            + route_svg(list(f["route"]), f["legs"], kinds, first_note)
+            + _state_line(state)
+            + route_svg(list(f["route"]), f["legs"], kinds, first_note, ended=ended)
             + f'<p class="facts">{"".join(facts)}</p>'
             + (f'<details class="mp-more"><summary>Detail</summary><ul>{"".join(more)}</ul>'
                "</details>" if more else "")
@@ -328,7 +388,8 @@ def _trace_table(rows: list[dict]) -> str:
     if not rows:
         return ""
     body = "".join(
-        f"<tr><td>{esc(r['direction'])}</td><td>{esc(r['domain'])}</td><td>{esc(r['origin'])}</td>"
+        f"<tr><td>{esc(r['direction'])}</td><td>{esc(r['domain'])}</td>"
+        f"<td>{esc(r['origin'] + _state_cell(r.get('state')))}</td>"
         f"<td>{esc(r['connector'] or '–')}</td><td class='num'>{r['messages']}</td>"
         f"<td class='num'>{r['recipients']}</td>"
         f"<td class='num'>{_mb(r['bytes']) if r.get('sized') else '–'}</td>"
@@ -352,7 +413,8 @@ def _platform_table(rows: list[dict]) -> str:
         return ""
     body = "".join(
         f"<tr><td>{esc(r['source'])}</td><td>{esc(r['direction'])}</td><td>{esc(r['domain'] or '–')}</td>"
-        f"<td>{esc(r['far_system'] or '–')}</td><td>{esc(r['connector'] or '–')}</td>"
+        f"<td>{esc((r['far_system'] or '–') + _state_cell(r.get('state')))}</td>"
+        f"<td>{esc(r['connector'] or '–')}</td>"
         f"<td class='num'>{r['messages']}</td>"
         f"<td class='num'>{_mb(r['bytes']) if r.get('messages_with_size') else '–'}</td>"
         f"<td>{_counts(r['tls'])}</td><td>{_counts(r['dmarc'])}</td><td>{_counts(r['delivery'])}</td>"
@@ -453,20 +515,33 @@ def _ondmarc(rows: list[dict]) -> str:
             "</tbody></table></div>")
 
 
+def _ended(f: dict) -> bool:
+    return (f.get("state") or {}).get("status") == paths.HISTORICAL
+
+
 def _headline(result: dict, merged: dict[str, list[dict]]) -> str:
     stats = []
     for d in ("outbound", "internal", "inbound", "sent copy"):
-        fl = merged.get(d, [])
+        fl = [f for f in merged.get(d, []) if not _ended(f)]
+        old = [f for f in merged.get(d, []) if _ended(f)]
         n = sum(f["messages"] for f in fl)
-        if not n:
+        n_old = sum(f["messages"] for f in old)
+        if not n and not n_old:
             continue
         b = sum(f["bytes"] for f in fl)
         legs = [leg for f in fl for leg in f["legs"]]
         good = sum(sum(v for k, v in leg["tls"].items() if k in _GOOD) for leg in legs)
         total = sum(sum(leg["tls"].values()) for leg in legs)
+        more = (f"; and {n_old} on {len(old)} route{'s' if len(old) != 1 else ''} no longer in use"
+                if old else "")
+        if not n:
+            stats.append(f'<div class="mp-stat"><b>0</b><span>{esc(d)} messages measured on a route '
+                         f"in use; {n_old} on {len(old)} route{'s' if len(old) != 1 else ''} no longer "
+                         "in use</span></div>")
+            continue
         stats.append(f'<div class="mp-stat"><b>{n}</b><span>{esc(d)} messages measured on {len(fl)} '
                      f"route{'s' if len(fl) != 1 else ''}, {_mb(b)}; {good} of {total} "
-                     "crossings recorded TLS 1.2 or 1.3"
+                     f"crossings recorded TLS 1.2 or 1.3{more}"
                      "</span></div>")
     dm = result.get("dmarc_sources") or []
     if dm:
@@ -515,12 +590,34 @@ def _method(result: dict) -> str:
             + (f"<p class='muted'>Cloudflare fetch:</p><ul>{notes}</ul>" if notes else ""))
 
 
-def render(result: dict) -> str:
+def _route_title(direction: str, f: dict) -> str:
+    return f"Into {f['domain']} by this route" if direction == "inbound" else f"From {f['sender_domain']}"
+
+
+def _judged(rows: list[dict], key: str, ended: dict) -> list[dict]:
+    """Trace or platform rows, each with its state judged under ``ended`` by its ``key`` system."""
+    return [{**r, "state": paths.route_state([r.get(key) or ""], r.get("last") or "", ended)}
+            for r in rows]
+
+
+def render(result: dict, ended: dict | None = None) -> str:
+    """The page for a result document.
+
+    ``ended`` (as :meth:`.systems.Catalogue.ended` returns) replaces the
+    result's own ``ended_systems``, so an earlier reading can be drawn again
+    under declarations made since: every route and volume row is judged
+    afresh against its own last date.
+    """
     kinds = result.get("systems", {})
+    if ended is None:
+        ended = result.get("ended_systems") or {}
     merged: dict[str, list[dict]] = {}
     for d in ("outbound", "internal", "inbound", "sent copy"):
         fl = [f for f in result.get("flows", []) if f["direction"] == d]
         merged[d] = _merge(fl, by_sender=(d != "inbound"))
+        # Judged again after merging, on the merged route's own last date.
+        for f in merged[d]:
+            f["state"] = paths.route_state(f["route"], f["last"], ended)
     body = [_CSS, _headline(result, merged)]
     body.append("<h2 id='routes'>Routes measured from message headers</h2>"
                 '<p class="mp-legend">Each box is a mail system; each arrow is a hand-over between two '
@@ -531,21 +628,24 @@ def render(result: dict) -> str:
                 "without TLS but which some servers write regardless: confirm from the sending system's "
                 "own log before treating that leg as unencrypted.</p>")
     for d in ("outbound", "internal", "inbound", "sent copy"):
-        fl = merged[d]
-        if not fl:
+        if not merged[d]:
             continue
         body.append(f"<h3>{esc(DIRECTION_TITLE[d])}</h3>")
+        fl = [f for f in merged[d] if not _ended(f)]
+        old = [f for f in merged[d] if _ended(f)]
         shown = fl[:12] if d == "inbound" else fl
         for f in shown:
-            if d == "inbound":
-                title = f"Into {f['domain']} by this route"
-            else:
-                title = f"From {f['sender_domain']}"
-            body.append(_route_card(f, kinds, title))
+            body.append(_route_card(f, kinds, _route_title(d, f)))
         if len(fl) > len(shown):
             rest = fl[len(shown):]
             body.append(f"<p class='muted'>{len(rest)} further inbound routes carried "
                         f"{sum(f['messages'] for f in rest)} messages.</p>")
+        if old:
+            body.append("<h4>No longer in use</h4><p class='mp-legend'>Routes through a system "
+                        "declared no longer used, whose last message here is dated before that "
+                        "change. They are the record of the earlier path, not counted above.</p>")
+            for f in old:
+                body.append(_route_card(f, kinds, _route_title(d, f)))
     body.append("<h2 id='domains'>What each domain publishes</h2>"
                 + _posture_table(result.get("posture", {})))
     if result.get("probes"):
@@ -559,8 +659,8 @@ def render(result: dict) -> str:
                     f"<th>Expires</th></tr></thead><tbody>{rows}</tbody></table></div>")
     body.append("<h2 id='senders'>Who sends as each domain (DMARC reports)</h2>"
                 + _dmarc_table(result.get("dmarc_sources", [])))
-    body.append(_trace_table(result.get("trace", [])))
-    body.append(_platform_table(result.get("platform_flows", [])))
+    body.append(_trace_table(_judged(result.get("trace", []), "origin", ended)))
+    body.append(_platform_table(_judged(result.get("platform_flows", []), "far_system", ended)))
     body.append(_m365_settings(result.get("m365_settings", [])))
     body.append(_google(result.get("google", {})))
     body.append(_ondmarc(result.get("ondmarc_sources", [])))

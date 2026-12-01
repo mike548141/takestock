@@ -9,6 +9,22 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock mailpath` marks a route that is no longer in use.** A mail
+  system in the catalogue or an overlay may carry `in_use_until`, the last
+  day it carried mail, and `replaced_by`, the system that took over. Each
+  route, trace row and platform row through it is judged against its own
+  last date (`paths.route_state`): `historical` when it ended by then,
+  `used-after-end` when a message is dated later, `undated` when nothing on
+  it carries a date. The page draws historical routes greyed under *No
+  longer in use* and leaves them out of the headline counts, keeps a route
+  used after its end date with the current ones and says so, and notes the
+  state beside a volume row's system. `mailpath.json` gains a `state` on
+  every flow, trace and platform row, and `ended_systems`; the schema name
+  is unchanged because nothing was removed or renamed.
+  `report.render(result, ended=...)` draws an earlier reading again under
+  declarations made since. See `docs/MAILPATH.md` § *Routes no longer in
+  use*.
+
 - **The DNS record rows carry their re-run commands and a kind.** The CAA,
   DANE and DNSSEC rows are now probes in `takestock.evidence`, and each
   shows the `dig` commands its collector sent: one per question per

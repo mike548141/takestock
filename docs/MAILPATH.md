@@ -81,6 +81,8 @@ systems:
     host_regex: ['^mailhost\d+$']
     addresses: [192.0.2.0/28]
     spf_includes: [spf.example.test]
+    in_use_until: 2030-03-14    # optional: the last day it carried mail
+    replaced_by: Example Widgets gateway   # optional, with in_use_until
 ```
 
 A DMARC report names a source by its address. takestock names it by the
@@ -88,6 +90,52 @@ report's reverse DNS (looked up when the report left it out), then a
 declared address range; otherwise it shows the network's owner as
 `network: <owner>`, because a cloud provider's network carries its customers'
 hosts as well as its own mail services.
+
+## Routes no longer in use
+
+A reading can hold a route that has since been replaced: a relay switched
+off, a gateway changed. Without help, a route measured from an earlier
+mailbox read or trace prints like the current path. An overlay entry says a
+system is no longer used with `in_use_until`, the last day it carried mail
+(`YYYY-MM-DD`), and optionally `replaced_by`, the system that took over.
+
+Each route through such a system is then judged against its own last date,
+every time the result is made or drawn (`paths.route_state`):
+
+| State | When | On the page |
+|---|---|---|
+| `current` | the route crosses no system declared no longer in use | as before |
+| `historical` | its last message is dated on or before the end day of every such system it crosses (the end day itself counts as in use) | drawn greyed under *No longer in use*, after the current routes of its direction, titled with the end day and saying what replaced it; left out of the headline counts, which add how many messages and routes are no longer in use |
+| `used-after-end` | a message on it is dated after a system's end day | kept with the current routes, marked *used after its end date*: either the declaration or the route is wrong, and it counts as current until a reading settles it |
+| `undated` | no message on it carries a date | kept with the current routes, marked *end date not checked* |
+
+A route ends with the first of its systems to end. Dates compare by the
+calendar day the source recorded. So the declaration never hides traffic: if
+mail returns to a system after its end day, the next reading says so rather
+than filing that route as history.
+
+`mailpath.json` carries the judgement: every entry of `flows`, `trace` and
+`platform_flows` has a `state` (`status`, and for any state but `current` the
+`systems` it crosses that are no longer in use, `until`, `replaced_by`,
+`last`, and `late` for `used-after-end`), and `ended_systems` lists the
+declarations that applied to anything in the reading. A volume row whose
+origin or far system is no longer in use says so beside the name. The page
+re-judges each route after merging the flows that share it, on the merged
+route's own last date.
+
+An earlier reading can be drawn again under declarations made since: pass
+them to the page, and every route and volume row is judged afresh against
+its own dates.
+
+```python
+import json
+from pathlib import Path
+
+from takestock.mailpath import report, systems
+
+ended = systems.load([Path("example-mail-systems.yaml")]).ended()
+html = report.render(json.loads(Path("mailpath.json").read_text()), ended=ended)
+```
 
 ## Inputs
 

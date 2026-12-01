@@ -10,10 +10,16 @@ owns an address, not which service sent from it.
 A host nobody recognises is named by its registrable domain, so two unknown
 relays in the same domain still read as one system, and an internal host (a
 private address, or a name with no public suffix) is named as internal.
+
+An entry may say the system is no longer used: ``in_use_until`` is the last
+day it carried mail, and ``replaced_by`` optionally names the system that took
+over. Whether a route through it is history is judged against each reading's
+own dates (:func:`takestock.mailpath.paths.route_state`), never assumed.
 """
 
 from __future__ import annotations
 
+import datetime
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -54,6 +60,26 @@ class System:
     received_regex: list[str] = field(default_factory=list)
     asn_orgs: list[str] = field(default_factory=list)
     addresses: list[str] = field(default_factory=list)      # CIDR ranges
+    in_use_until: str = ""      # the last day it carried mail (YYYY-MM-DD); "" while in use
+    replaced_by: str = ""       # the system that took over, when one did
+
+
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _day(name: object, value: object) -> str:
+    """``in_use_until`` as YYYY-MM-DD, whether YAML read it as a date or a string."""
+    if isinstance(value, datetime.date):
+        return value.isoformat()[:10]
+    text = str(value or "").strip()
+    if not _DAY.match(text):
+        raise ValueError(f"mail system {name!r}: in_use_until must be a date (YYYY-MM-DD), "
+                         f"not {value!r}")
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"mail system {name!r}: in_use_until {text!r} is not a calendar date") from None
+    return text
 
 
 def _entry(raw: dict) -> System:
@@ -64,6 +90,14 @@ def _entry(raw: dict) -> System:
     if not raw.get("name"):
         raise ValueError("a mail system entry needs a name")
     fields: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in raw.items()}
+    if raw.get("in_use_until") not in (None, ""):
+        fields["in_use_until"] = _day(raw["name"], raw["in_use_until"])
+    elif raw.get("replaced_by"):
+        raise ValueError(f"mail system {raw['name']!r}: replaced_by needs in_use_until, the day "
+                         "the replaced system last carried mail")
+    else:
+        fields["in_use_until"] = ""
+    fields["replaced_by"] = str(raw.get("replaced_by") or "").strip()
     return System(**fields)
 
 
@@ -129,6 +163,11 @@ class Catalogue:
         self._recv = {s.name: [re.compile(p, re.I) for p in s.received_regex] for s in systems}
         self._nets = {s.name: [ipaddress.ip_network(c, strict=False) for c in s.addresses]
                       for s in systems}
+
+    def ended(self) -> dict[str, dict[str, str]]:
+        """Every system declared no longer in use: name -> its last day and its successor."""
+        return {s.name: {"in_use_until": s.in_use_until, "replaced_by": s.replaced_by}
+                for s in self.systems if s.in_use_until}
 
     def kind_of(self, name: str) -> str:
         for s in self.systems:

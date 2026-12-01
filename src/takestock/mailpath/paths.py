@@ -13,11 +13,22 @@ involves none of its domains is not part of its picture and is left out.
 
 A flow keeps counts and sizes, never an address: who wrote to whom is not
 the finding; which route carried how much, how protected, is.
+
+**In use or history.** A reading can hold a route that has since been
+replaced: a relay switched off, a gateway changed. A system the catalogue
+declares no longer in use (``in_use_until``) makes each route through it
+*historical* when the route's own last message is dated on or before that day,
+so an earlier reading does not print as the current path. A route through it
+with a later message is *used after its end date*, which says the declaration
+or the reading is wrong; one with no dated message is *undated*. The judgement
+is :func:`route_state`, made against each reading's own dates every time.
 """
 
 from __future__ import annotations
 
+import re
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from .headers import TLS_NONE, Message
@@ -202,6 +213,54 @@ def flows(messages: list[Message], owned: set[str]) -> list[Flow]:
             found[key] = Flow(d, mine, author, tuple(route))
         found[key].add(msg, legs)
     return sorted(found.values(), key=lambda f: (DIRECTIONS.index(f.direction), -f.messages))
+
+
+CURRENT = "current"
+HISTORICAL = "historical"
+USED_AFTER_END = "used-after-end"
+UNDATED = "undated"
+
+_ISO_DAY = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def system_name(label: str) -> str:
+    """The system in a label that may carry an address after it: ``Example relay (192.0.2.5)``."""
+    name, sep, rest = label.rpartition(" (")
+    return name if sep and rest.endswith(")") else label
+
+
+def route_state(names: Iterable[str], last: str, ended: Mapping[str, Mapping[str, str]]) -> dict:
+    """Whether a route (or a platform's row) through ``names`` is in use, judged by its ``last`` date.
+
+    ``ended`` is :meth:`Catalogue.ended`: each system declared no longer in
+    use, with its last day. A route crossing none of them is *current*.
+    Otherwise it ended on the earliest of those days, and it is *historical*
+    when its last message is dated on or before every one of them, *used
+    after its end date* when one is later (the ``late`` systems), and
+    *undated* when its last date cannot be read. Dates compare by the
+    calendar day the source recorded, and the end day itself counts as in
+    use.
+    """
+    hit: dict[str, Mapping[str, str]] = {}
+    for n in names:
+        key = n if n in ended else system_name(n)   # a name may itself end in brackets
+        if key in ended:
+            hit[key] = ended[key]
+    if not hit:
+        return {"status": CURRENT}
+    state: dict = {
+        "systems": sorted(hit),
+        "until": min(e["in_use_until"] for e in hit.values()),
+        "replaced_by": sorted({e["replaced_by"] for e in hit.values() if e.get("replaced_by")}),
+        "last": last,
+    }
+    m = _ISO_DAY.match(last or "")
+    if not m:
+        return {"status": UNDATED, **state}
+    late = sorted(n for n, e in hit.items() if m.group(1) > e["in_use_until"])
+    if late:
+        return {"status": USED_AFTER_END, **state, "late": late}
+    return {"status": HISTORICAL, **state}
 
 
 def cleartext_crossings(flow: Flow) -> int:

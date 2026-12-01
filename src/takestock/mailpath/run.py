@@ -219,6 +219,17 @@ def run(inp: Inputs, now: datetime | None = None,
     traces = [t for p in trace_paths for t in trace.read(p, owned)] + bundle_traces
     trace.name_origins(traces, cat)
 
+    # Whether each route and each platform row is still in use, judged by its
+    # own last date against the systems the catalogue says are no longer used.
+    ended = cat.ended()
+    flow_rows = [{**f.as_dict(), "state": paths.route_state(f.route, f.last, ended)} for f in flows]
+    trace_rows = [{**t.as_dict(), "state": paths.route_state([t.origin], t.last, ended)}
+                  for t in traces]
+    platform_rows = [{**f.as_dict(), "state": paths.route_state([f.far_system], f.last, ended)}
+                     for f in platform_flows]
+    named = ({s for f in flows for s in f.route} | {s.system for s in sources}
+             | {paths.system_name(t.origin) for t in traces} | {f.far_system for f in platform_flows})
+
     return {
         "schema": SCHEMA,
         "generated": when.isoformat(),
@@ -227,10 +238,11 @@ def run(inp: Inputs, now: datetime | None = None,
         "owned": sorted(owned),
         "posture": {d: p.as_dict() for d, p in postures.items()},
         "probes": probes,
-        "flows": [f.as_dict() for f in flows],
+        "flows": flow_rows,
         "dmarc_sources": [s.as_dict() for s in sources],
-        "trace": [t.as_dict() for t in traces],
-        "platform_flows": [f.as_dict() for f in platform_flows],
+        "trace": trace_rows,
+        "platform_flows": platform_rows,
+        "ended_systems": {n: e for n, e in sorted(ended.items()) if n in named},
         "m365_settings": m365_settings,
         "google": google,
         "ondmarc_sources": ondmarc_sources,
