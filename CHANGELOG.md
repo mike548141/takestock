@@ -9,6 +9,27 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock view` and `takestock.report_view` write the report view**,
+  `report-view.json`: one observation judged again under the readings in
+  force, with its staged report, evidence, comparison with an earlier
+  observation and the vocabularies a page draws by, as one JSON document in a
+  documented format (`docs/REPORT-VIEW.md`, format version 1) with a bundled
+  JSON Schema (`takestock/data/report-view.schema.json`). A page can be built
+  from it without importing takestock. The view names no path of the machine
+  that wrote it: paths under the inbox, the workspace and the home directory
+  are written relative to them, and a view that still holds one is refused.
+  `build` reads an observation directory; `assemble` joins parts a caller
+  built its own way; `write` writes the file.
+
+- **`takestock.rejudge` judges a stored observation again under the
+  readings in force**, in memory: the listener-only marker, the post-quantum
+  flags, the Windows support band and its gap, the dispositions and their
+  integrity check, the standards reading and citations, the
+  information-sharing join and the evidence rung, in that order. With no
+  profile the dispositions and the join are left as stored. A `voice` hook is
+  told which text fields the dispositions and the standards reading wrote,
+  and a `gap_identity` hook can recognise an earlier wording of an
+  information-sharing gap.
 - **The IP address plan tracks each subnet's lifecycle.** Sites and subnets
   share one vocabulary of states, `planned`, `live`, `retiring` and
   `retired`, and a subnet's state can carry `status_since` and

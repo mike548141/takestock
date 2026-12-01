@@ -1,0 +1,166 @@
+{
+  "title": "takestock report view",
+  "description": "One observation, judged again under the readings in force, as the data a page draws from. Described in docs/REPORT-VIEW.md. Format version 1, written in JSON Schema draft 2020-12.",
+  "type": "object",
+  "required": ["format", "version", "observation", "rows", "summary", "diff", "stages",
+               "evidence", "labels", "markdown"],
+  "properties": {
+    "format": {"const": "takestock-report-view"},
+    "version": {"const": 1},
+    "observation": {
+      "description": "The run record, flat. Never a path of the machine that built it.",
+      "type": "object",
+      "required": ["timestamp", "degraded", "complete"],
+      "not": {"required": ["target_absolute"]},
+      "properties": {
+        "timestamp": {"type": "string"},
+        "org": {"type": "string"},
+        "tool": {"type": "string"},
+        "target": {"type": "string"},
+        "degraded": {"type": "boolean"},
+        "active_scan": {"type": "boolean"},
+        "failed_collectors": {"type": "array", "items": {"type": "string"}},
+        "carried_scan": {"type": "object"},
+        "dispositions_digest": {"type": "string"},
+        "derived_from": {
+          "type": "object",
+          "required": ["observation", "readers", "reread", "rereads"],
+          "properties": {
+            "observation": {"type": "string"},
+            "readers": {"type": "array", "items": {"type": "string"}},
+            "reread": {"type": "string"},
+            "rereads": {"type": "array", "items": {"type": "object"}}
+          }
+        },
+        "complete": {"type": "boolean"},
+        "disposition_set": {
+          "type": "object",
+          "required": ["state"],
+          "properties": {
+            "state": {"enum": ["as-observed", "changed", "not-recorded", "not-re-applied"]},
+            "headline": {"type": "string"},
+            "note": {"type": "string"}
+          }
+        }
+      }
+    },
+    "rows": {
+      "description": "One object per asset: every CryptoAsset field.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "data_state", "source", "verdict", "flags", "extra"],
+        "properties": {
+          "name": {"type": "string"},
+          "data_state": {"type": "string"},
+          "source": {"type": "string"},
+          "verdict": {"enum": ["weak", "acceptable", "strong", "pqc", "unknown", "n/a"]},
+          "flags": {"type": "array", "items": {"type": "string"}},
+          "citations": {"type": "array", "items": {"type": "string"}},
+          "extra": {"type": "object"}
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["total_assets", "by_verdict", "gaps", "flows"],
+      "properties": {
+        "total_assets": {"type": "integer"},
+        "by_verdict": {"type": "object"},
+        "gaps": {"type": "array", "items": {"type": "string"}},
+        "gap_kinds": {"type": "array"},
+        "gap_required": {"type": "array"},
+        "gap_impacts": {"type": "array"},
+        "gap_impact_kinds": {"type": "array"},
+        "gap_harvests": {"type": "array"},
+        "gap_natures": {"type": "array"},
+        "flows": {"type": "object"},
+        "estate": {"type": "object"},
+        "third_party": {"type": "object"},
+        "lifecycle_warnings": {"type": "array"},
+        "disposition_integrity": {"type": "array"}
+      }
+    },
+    "diff": {
+      "description": "The comparison with an earlier observation, or null.",
+      "type": ["object", "null"]
+    },
+    "stages": {
+      "type": "object",
+      "properties": {
+        "executive": {"type": "object"},
+        "architect": {"type": "object"},
+        "engineer": {"type": "object"},
+        "cmdb": {"type": "object"}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "standards": {"type": "object"},
+        "dispensation": {"type": "object"},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["k", "cmd", "raw", "fix", "fl"],
+            "properties": {
+              "k": {"type": "string"},
+              "cmd": {"type": "array", "items": {"type": "string"}},
+              "raw": {"type": "array", "items": {"type": "string"}},
+              "fix": {"type": "string"},
+              "fl": {"type": ["object", "null"]}
+            }
+          }
+        },
+        "kinds": {"type": "object"},
+        "fixes": {"type": "object"},
+        "states": {"type": "object"},
+        "raw_verified": {"type": "boolean"},
+        "doc_present": {"type": "boolean"},
+        "flows_joined": {"type": "boolean"},
+        "flow_cap": {"type": "integer"}
+      }
+    },
+    "labels": {
+      "type": "object",
+      "required": ["verdicts", "tracks", "basis_decided", "sources", "end_conditions",
+                   "same_fact", "gaps"],
+      "properties": {
+        "verdicts": {"type": "array", "items": {"type": "string"}},
+        "tracks": {"type": "object", "additionalProperties": {"type": "string"}},
+        "basis_decided": {"type": "string"},
+        "sources": {"type": "object", "additionalProperties": {"type": "string"}},
+        "end_conditions": {
+          "type": "object",
+          "required": ["until_template", "until_note", "open_text", "open_note",
+                       "acceptance_tracks"],
+          "properties": {
+            "until_template": {"type": "string"},
+            "until_note": {"type": "string"},
+            "open_text": {"type": "string"},
+            "open_note": {"type": "string"},
+            "acceptance_tracks": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "same_fact": {"type": "string"},
+        "gaps": {
+          "type": "object",
+          "required": ["kinds", "impacts", "impact_unwritten", "natures", "nature_unstated"],
+          "properties": {
+            "kinds": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+            "impacts": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+            "impact_unwritten": {"type": "object", "required": ["kind", "text"]},
+            "natures": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+            "nature_unstated": {"type": "object", "required": ["kind", "text"]}
+          }
+        }
+      }
+    },
+    "markdown": {
+      "description": "Field paths whose text may carry Markdown; [] is any list index, * any object key.",
+      "type": "array",
+      "items": {"type": "array", "minItems": 2, "items": {"type": "string"}}
+    }
+  }
+}

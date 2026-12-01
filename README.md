@@ -145,6 +145,19 @@ observation. A collector that produced assets in the earlier observation
 and, in the later one, produced none or failed is named first, and the
 assets it no longer reports are not counted as removed.
 
+**7. Write the report view** a page can be built from:
+
+```console
+$ takestock view observations/latest --target example-widgets
+observations/latest/report-view.json
+```
+
+It judges the observation again under the readings in force and writes it,
+with its staged report, evidence and vocabularies, as one JSON document in a
+documented format ([`docs/REPORT-VIEW.md`](docs/REPORT-VIEW.md)). Paths
+under the inbox, the workspace and the home directory are written relative to
+them, so the view does not name those places on the machine that wrote it.
+
 Run `takestock <command> --help` for every option.
 
 ## What the tool writes, and what a person writes
@@ -240,6 +253,7 @@ Every command follows one contract, so a script can act on the result:
 | [`docs/IPAM.md`](docs/IPAM.md) | The IP address plan |
 | [`docs/SGE-NOTE.md`](docs/SGE-NOTE.md) | The Secure Government Email note |
 | [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) | Requirements derived from the findings |
+| [`docs/REPORT-VIEW.md`](docs/REPORT-VIEW.md) | The report view: one observation as the data a page draws from, and its schema |
 | [`docs/MAILPATH.md`](docs/MAILPATH.md) | The mail path map: its sources, how a route is read, and naming systems |
 | [`docs/STANDARDS.md`](docs/STANDARDS.md) | The standards takestock grades against, and where they disagree |
 | [`docs/SECURE-GOVERNMENT-EMAIL.md`](docs/SECURE-GOVERNMENT-EMAIL.md) | How takestock reads the Secure Government Email framework |

@@ -6,8 +6,8 @@ Python: ``observe`` over :mod:`takestock.observe`, ``rerun`` over
 :mod:`takestock.cmdb`, ``requirements`` over :mod:`takestock.requirements`,
 ``comply`` over the standards registered in :mod:`takestock.comply`, and
 ``ipam`` over :mod:`takestock.ipam` where that module is installed,
-``mailpath`` over :mod:`takestock.mailpath.run`, and ``diff`` over
-:mod:`takestock.diff`.
+``mailpath`` over :mod:`takestock.mailpath.run`, ``diff`` over
+:mod:`takestock.diff`, and ``view`` over :mod:`takestock.report_view`.
 """
 
 from __future__ import annotations
@@ -246,6 +246,25 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--force", action="store_true",
                        help=f"replace an existing {diff.CHANGES_FILE} whose content differs")
 
+    p = sub.add_parser(
+        "view", parents=[common], help="write an observation's report view",
+        description=textwrap.fill(
+            "Judge one observation again under the readings in force (the port table, "
+            "the baseline, the disposition overlay, the channel map) and write it, with "
+            "its staged report, evidence and vocabularies, as one JSON document a page can "
+            "be built from (docs/REPORT-VIEW.md). The observation itself is not changed, "
+            "and paths under the inbox, the workspace and the home directory are "
+            "written relative to them.", 78))
+    p.add_argument("observation", type=Path, help="the observation directory")
+    p.add_argument("--target", required=True,
+                   help="the target profile the observation was taken under (a name or a path)")
+    p.add_argument("--out", type=Path,
+                   help="the file to write (default: report-view.json in the observation)")
+    p.add_argument("--previous", type=Path,
+                   help="an earlier observation of the same target to compare against")
+    p.add_argument("--inbox", metavar="DIR",
+                   help="read supplied exports (the information-sharing register) from DIR")
+
     sub.add_parser("version", help="print the version")
     return parser
 
@@ -400,6 +419,19 @@ def _diff(args: argparse.Namespace) -> int:
     return diff.exit_code(d, regs)
 
 
+def _view(args: argparse.Namespace) -> int:
+    from . import report_view
+    if args.inbox:
+        config.set_inbox(args.inbox)
+    target = config.load_target(args.target)
+    view = report_view.build(args.observation, target, args.previous)
+    out = report_view.write(view, args.out or args.observation / report_view.FILE_NAME)
+    print(config.display_path(out))
+    print(f"{len(view['rows'])} asset(s); disposition basis "
+          f"{view['observation']['disposition_set']['state']}", file=sys.stderr)
+    return EXIT_CLEAN
+
+
 _COMMANDS = {
     "observe": _observe,
     "rerun": _rerun,
@@ -409,6 +441,7 @@ _COMMANDS = {
     "requirements": _requirements,
     "mailpath": _mailpath,
     "diff": _diff,
+    "view": _view,
 }
 
 
