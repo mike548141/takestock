@@ -137,6 +137,31 @@ def test_outside_services_and_the_scope_row(tmp_path):
     assert any("internal DNS zone" in g for g in gaps)
 
 
+def test_without_dig_no_lookup_is_claimed(tmp_path, monkeypatch):
+    _inbox(tmp_path)
+    looked = _collect(tmp_path)[0][0]
+    assert looked.extra["pointers_looked_up"] == 4
+    assert looked.extra["looked_up_at"] == "2030-06-15T00:00:00Z"
+    assert not any(f.startswith(dns_zones.NOT_LOOKED_UP) for f in looked.flags)
+
+    monkeypatch.setattr(dns_zones.shutil, "which", lambda _: None)
+    assets, gaps = dns_zones.collect({}, tmp_path, [], NOW, resolvers=RESOLVERS)
+    scope = assets[0]
+    assert scope.name == "DNS zone files — scope"
+    assert "looked up at" not in scope.notes and "2030-06-15T" not in scope.notes
+    assert ("NOT LOOKED UP: dig is not on PATH, so none of the 4 alias, mail and service "
+            "records was looked up, and whether any of them points at a name that does "
+            "not exist is unknown.") in scope.notes
+    assert f"{dns_zones.NOT_LOOKED_UP}4" in scope.flags
+    assert scope.extra["pointers_looked_up"] == 0
+    assert scope.extra["pointers_not_looked_up"] == 4
+    assert scope.extra["looked_up_at"] == "" and scope.extra["dangling"] is None
+    assert not [a for a in assets if dns_zones.DANGLING in a.flags]
+    # The coverage gap says the same thing the scope row now says.
+    gap = next(g for g in gaps if "dig is not on PATH" in g)
+    assert coverage.kind_of(gap) == coverage.COULD_NOT_TEST
+
+
 def test_no_zone_files_is_a_gap(tmp_path):
     config.set_workspace(tmp_path)
     assets, gaps = dns_zones.collect({}, tmp_path, [], NOW, reader=_reader(), resolvers=RESOLVERS)

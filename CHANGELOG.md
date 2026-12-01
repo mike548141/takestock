@@ -1119,6 +1119,19 @@ command line or a file format, and its entry says how.
 
 ### Fixed
 
+- **The zone-file reader no longer claims lookups it did not run.** Before,
+  with `dig` missing, the `dns_zones` scope row still said its alias, mail
+  and service records "were looked up at" the run's time and that 0 of them
+  pointed at a name that does not exist, and set `looked_up_at` and
+  `pointers_looked_up` as though they had, while the coverage gap of the
+  same run said no target was looked up. Now that row says `NOT LOOKED UP:
+  dig is not on PATH, so none of the <n> alias, mail and service records was
+  looked up, and whether any of them points at a name that does not exist
+  is unknown`, carries the informational flag
+  `dns-zone-targets-not-looked-up:<n>`, and holds `pointers_looked_up` 0,
+  `pointers_not_looked_up` <n>, an empty `looked_up_at` and a null
+  `dangling`. A run with `dig` is unchanged.
+
 - **`obsarchive.repack` keeps a member stored while another archive holds
   it.** Before, when two archives stored the same heavy file and a third
   held its copy in the second, `repack` re-pointed the second's copy to the

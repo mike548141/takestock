@@ -66,13 +66,15 @@ DUPLICATE_SPF = "dns-zone-duplicate-spf"
 UNMEASURED = "dns-zone-names-unmeasured:"
 SERVICES = "dns-zone-third-party-services:"
 UNVERIFIED = "dns-zone-targets-unverified:"
+NOT_LOOKED_UP = "dns-zone-targets-not-looked-up:"
 CAA_DIFFERS = "dns-zone-caa-differs-from-public"
 
 # Statements about the reading or its population, not adverse findings. A
 # dangling target outside the listed namespaces keeps its adverse sibling
 # DANGLING on the same row.
 register_informational_prefixes(
-    SCOPE_FLAG, NOT_LISTED, NOT_DELEGATED, UNMEASURED, SERVICES, UNVERIFIED, CAA_DIFFERS,
+    SCOPE_FLAG, NOT_LISTED, NOT_DELEGATED, UNMEASURED, SERVICES, UNVERIFIED, NOT_LOOKED_UP,
+    CAA_DIFFERS,
 )
 
 #: Top-level labels reserved from the public DNS (RFC 2606, RFC 6761, RFC 6762).
@@ -446,6 +448,20 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
     caa_note, caa_differs = _caa_compare(served, population)
     if caa_differs:
         flags.append(CAA_DIFFERS)
+    # With no lookup run, nothing is claimed of one: no time, no count found.
+    if reader is not None:
+        lookup_note = (f"{len(pointers)} alias, mail and service records were looked up "
+                       f"at {read_at}: {dangling} point at a name that does not exist"
+                       + (f", {len(unverified)} could not be settled" if unverified else ""))
+        lookup_extra: dict = {"pointers_looked_up": len(pointers), "looked_up_at": read_at,
+                              "dangling": dangling}
+    else:
+        flags.append(f"{NOT_LOOKED_UP}{len(pointers)}")
+        lookup_note = (f"NOT LOOKED UP: dig is not on PATH, so none of the {len(pointers)} "
+                       "alias, mail and service records was looked up, and whether any of "
+                       "them points at a name that does not exist is unknown")
+        lookup_extra = {"pointers_looked_up": 0, "pointers_not_looked_up": len(pointers),
+                        "looked_up_at": "", "dangling": None}
     reserved_zones = [z.origin for z in held.zones if reserved(z.origin)]
     sets = {z.origin: len(z.record_sets()) for z in held.zones}
     unparsed = sum(len(z.unparsed) for z in held.zones)
@@ -460,9 +476,7 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
         + (f"{', '.join(reserved_zones)} sits under a name reserved from the public "
            "DNS; " if reserved_zones else "")
         + (f"{', '.join(sorted(undelegated))} is not delegated; " if undelegated else "")
-        + f"{len(pointers)} alias, mail and service records were looked up at "
-          f"{read_at}: {dangling} point at a name that does not exist"
-        + (f", {len(unverified)} could not be settled" if unverified else "")
+        + lookup_note
         + ". "
         + ("No name carries more than one SPF record. " if not duplicate_spf else
            f"{len(duplicate_spf)} name(s) carry more than one SPF record, which "
@@ -484,8 +498,8 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
         extra={"exported_at": held.exported_at, "record_sets": sets,
                "served_zones": [z.origin for z in served],
                "reserved_zones": reserved_zones, "undelegated": undelegated,
-               "pointers_looked_up": len(pointers), "looked_up_at": read_at,
-               "dangling": dangling, "unverified_targets": unverified,
+               **lookup_extra,
+               "unverified_targets": unverified,
                "duplicate_spf": duplicate_spf, "unparsed_lines": unparsed,
                "private_zones": {n: len(s) for n, s, _ in held.private},
                "private_errors": {n: e for n, _, e in held.private if e},

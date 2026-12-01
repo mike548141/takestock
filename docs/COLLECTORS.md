@@ -383,7 +383,10 @@ directly under a country code as part of a public suffix).
 
 **Cannot see.** Zones held only on internal directory DNS servers, which a
 public export never contains; this is always recorded as a gap. Without
-`dig`, dangling targets cannot be checked and the gap says so.
+`dig`, dangling targets cannot be checked and the gap says so. The scope row
+says so too: its note reads `NOT LOOKED UP`, it carries
+`dns-zone-targets-not-looked-up:<n>`, and it records no lookup time and no
+count of dangling records.
 
 ## The active collectors
 
