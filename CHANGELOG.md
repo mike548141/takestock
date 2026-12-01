@@ -9,6 +9,21 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **The IP address plan tracks each subnet's lifecycle.** Sites and subnets
+  share one vocabulary of states, `planned`, `live`, `retiring` and
+  `retired`, and a subnet's state can carry `status_since` and
+  `status_note`. A subnet a source declares is held with its state under the
+  plan file's new `subnet_states`. The build compares each state with the
+  sources dated on or after it and lists what it finds under
+  `state_changes`: an address on a retiring or retired subnet, the gateway
+  included, or the subnet still listed by a source, is noisy; a subnet no
+  plan entry holds is noisy, as an unexpected change; a planned subnet seen
+  in use is reported as now live, as planned. The command line prints each
+  (`warning:` or `note:`), the page shows a subnet's state on its row and
+  detail and lists the changes at the head of the Actions view, the CSV
+  gains `status`, `status_since` and `status_note` columns, and `counts`
+  gains `subnets_by_status`. See `docs/IPAM.md` § *Lifecycle states*.
+
 - **`takestock.stages` builds the architect part and all three parts
   together.** `architect` gathers the estate picture's content and its
   context (`takestock.architecture`), how to read the part, rows per data
@@ -839,6 +854,11 @@ command line or a file format, and its entry says how.
   optional `detail`, which a newer source's `cannot_see` is compared with.
 
 ### Changed
+
+- **An IP plan site's `status` defaults to `live`, not `in use`**, and is one
+  of the lifecycle states. A plan file that writes `in use` is read as
+  `live`; any other word outside the vocabulary is refused, where it was
+  shown as written.
 
 - The command builders of the `hsts`, `plaintext_scan`, `ssh_audit` and
   `smb_scan` collectors are public (`curl_command`, `nmap_command`), as

@@ -57,6 +57,22 @@ ACTION_KINDS: dict[str, tuple[str, str]] = {
     "tidy": ("Tidy up", "is housekeeping the data brought to light"),
 }
 
+#: How each lifecycle state reads on the page, and the tag style it takes. A
+#: live subnet carries no tag; "" is a subnet no entry in the plan file holds.
+STATUS_WORDS: dict[str, tuple[str, str]] = {
+    "planned": ("planned", "status-not-measured"),
+    "retiring": ("being retired", "status-fail"),
+    "retired": ("retired", "status-fail"),
+    "": ("not in the plan file", "status-fail"),
+}
+
+#: A heading for each kind of state change the plan reports.
+STATE_CHANGE_TITLES: dict[str, str] = {
+    "seen-while-retiring": "Still seen on a subnet being retired",
+    "not-in-plan": "A subnet the plan file does not hold",
+    "planned-now-live": "A planned subnet now in use",
+}
+
 #: How the addresses in a subnet are given out, by its ``addressing`` value.
 ADDRESSING_TEXT = {
     "static": (
@@ -766,6 +782,7 @@ class _View:
         self.counts: dict = plan.get("counts") or {}
         self.checks: dict = plan.get("checks") or {}
         self.actions: list[dict] = list(plan.get("actions") or [])
+        self.changes: list[dict] = list(plan.get("state_changes") or [])
         self.built_on = str(plan.get("built_on") or "")
         self.children: dict[str, list[str]] = defaultdict(list)
         for s in self.subnets:
@@ -789,6 +806,23 @@ class _View:
 
     def labels(self, ids: list[str]) -> str:
         return esc(", ".join(self.label(s) for s in ids))
+
+    def status_tag(self, s: dict) -> str:
+        """A tag for a subnet's state, or "" when it is live."""
+        state = str(s.get("status", "live"))
+        if state == "live" or state not in STATUS_WORDS:
+            return ""
+        word, cls = STATUS_WORDS[state]
+        return _tag(word, cls, s.get("status_note") or "")
+
+    def status_text(self, s: dict) -> str:
+        """A subnet's state as a sentence: the state, since when, and its note."""
+        state = str(s.get("status", "live"))
+        word = STATUS_WORDS.get(state, (state,))[0] if state != "live" else "live"
+        text = word[:1].upper() + word[1:]
+        if s.get("status_since"):
+            text += f" since {s['status_since']}"
+        return text + "." + (f" {s['status_note']}" if s.get("status_note") else "")
 
     def check_total(self) -> int:
         return sum(len(v) for v in self.checks.values())
@@ -834,8 +868,9 @@ class _View:
             out.append(("public", "Public ranges", len(public), self.public_section(public)))
         out.append(("checks", "To look at", self.check_total(), self.checks_section()))
         out.append(("set-aside", "Set aside", self.set_aside_total(), self.set_aside_section()))
-        if self.actions:
-            out.append(("actions", "Actions", len(self.actions), self.actions_section()))
+        if self.actions or self.changes:
+            out.append(("actions", "Actions", len(self.actions) + len(self.changes),
+                         self.actions_section()))
         out.append(("sources", "Sources", len(self.sources), self.sources_section()))
         return out
 
@@ -925,8 +960,11 @@ class _View:
                           else f"{dates[0]} to {dates[-1]}"))
         facts.append(("Built", self.built_on))
         dl = "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in facts)
-        look = [f'<li><a href="#check-{esc(k)}">{esc(CHECKS[k][0])}</a>: {len(v):,}</li>'
-                for k, v in self.checks.items() if v and k in CHECKS]
+        look = [f'<li><a href="#state-change-{esc(k)}">{esc(title)}</a>: {n:,}</li>'
+                for k, title in STATE_CHANGE_TITLES.items()
+                if (n := sum(1 for c in self.changes if c.get("kind") == k))]
+        look += [f'<li><a href="#check-{esc(k)}">{esc(CHECKS[k][0])}</a>: {len(v):,}</li>'
+                 for k, v in self.checks.items() if v and k in CHECKS]
         lookup = (
             '<section class="card js-only" hidden><h3>Find an address</h3>'
             '<label class="field" for="lookup">Which subnet holds this address?</label>'
@@ -975,7 +1013,7 @@ class _View:
                      ("Addresses found", str(sum(s["address_count"] for s in subs))),
                      ("Newest evidence", newest)]
             dl = "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in facts if v)
-            status = ("" if site.get("status", "in use") == "in use"
+            status = ("" if site.get("status", "live") in ("live", "in use")
                       else f' <span class="status status-not-measured">{esc(site["status"])}</span>')
             desc = f"<p>{esc(site['description'])}</p>" if site.get("description") else ""
             href = "#filter=site%3A" + quote(str(site["id"]), safe="")
@@ -994,6 +1032,7 @@ class _View:
         bits: list[Any] = [s["cidr"], s["site"], site.get("name"), site.get("location"),
                            s.get("environment"), s.get("purpose"), s.get("notes"),
                            s.get("confidence"), s.get("addressing"), s.get("declared_as"),
+                           s.get("status"), s.get("status_note"),
                            *(s.get("action_ids") or []),
                            *(f"vlan {v.split(':', 1)[1]}" for v in s.get("vlans") or []),
                            *(p.get("name") for p in s.get("segments") or [])]
@@ -1029,7 +1068,9 @@ class _View:
             rows.append(
                 f'<tr data-i="{i}" data-search="{esc(self._search_text(s))}" '
                 f'data-sources="{esc(sources)}"><td>{self.subnet_link(s["cidr"])}</td>'
-                + _td(self.site_name(s["site"])) + _td(s.get("purpose")) + _td(s.get("environment"))
+                + _td(self.site_name(s["site"]))
+                + f'<td>{esc(s.get("purpose") or "")}{" " if self.status_tag(s) else ""}'
+                + f'{self.status_tag(s)}</td>' + _td(s.get("environment"))
                 + _td(", ".join(vlans)) + f'<td class="num">{found}</td>'
                 + f"<td>{_confidence_tag(s.get('confidence'))}</td>" + _td(s.get("newest_evidence"))
                 + "<td>" + " ".join(self.action_link(a) for a in s.get("action_ids") or [])
@@ -1112,6 +1153,9 @@ class _View:
         ]
         if s.get("purpose"):
             kv.append(("Purpose", esc(s["purpose"])))
+        if "status" in s:
+            kv.append(("State", (self.status_tag(s) + " " if self.status_tag(s) else "")
+                       + esc(self.status_text(s))))
         if s.get("notes"):
             kv.append(("Notes", esc(s["notes"])))
         if s.get("confidence"):
@@ -1438,7 +1482,33 @@ class _View:
                 + (f"<p><b>Who:</b> {esc(a['who'])}</p>" if a.get("who") else "")
                 + (f"<p><small>Subnets: {subs}</small></p>" if subs else "") + "</article>")
 
+    def changes_section(self) -> str:
+        """The state changes the sources show, grouped by kind, noisy kinds first."""
+        if not self.changes:
+            return ""
+        out = ["<p>What the sources show against each subnet's state. A change stays listed "
+               "until the plan file's state is updated to match it.</p>"]
+        for k, title in STATE_CHANGE_TITLES.items():
+            group = [c for c in self.changes if c.get("kind") == k]
+            if not group:
+                continue
+            rows = ["<tr>" + f"<td>{self.subnet_link(str(c['subnet']))}</td>"
+                    + _td(c.get("ip") or "the subnet itself", code=bool(c.get("ip")))
+                    + _td(", ".join(c.get("names") or []))
+                    + f"<td>{self.labels(list(c.get('sources') or []))}</td>"
+                    + _td(c.get("seen") or "undated") + "</tr>" for c in group]
+            out.append(f'<h3 id="state-change-{esc(k)}">{esc(title)} '
+                       f'<span class="muted">({len(group):,})</span></h3>'
+                       + _table(["Subnet", "Address", "Names", "Seen by", "Dated"], rows))
+        return "".join(out)
+
     def actions_section(self) -> str:
+        changes = self.changes_section()
+        if not self.actions:
+            return changes
+        return changes + self._actions_list()
+
+    def _actions_list(self) -> str:
         kinds = [str(a.get("kind") or "") for a in self.actions]
         if not any(kinds):
             return "".join(self._action_card(a) for a in self.actions)

@@ -115,7 +115,7 @@ sites:
 | `id` | yes | Unique; subnets and sources refer to it |
 | `name` | no | Shown on the page; defaults to the id |
 | `kind` | no | Any word (`office`, `warehouse`, `internet-facing`); sites are counted by kind |
-| `status` | no | `in use` by default; anything else (such as `planned`) is shown beside the name |
+| `status` | no | A [lifecycle state](#lifecycle-states): `live` by default. `in use` is read as `live`. Any other state (such as `planned`) is shown beside the name |
 | `ranges` | no | The address ranges the site holds. A subnet a source declares is given to the site whose range holds it most specifically, even when the source names another site (see [Which site a declared subnet belongs to](#which-site-a-declared-subnet-belongs-to)) |
 | `description`, `location`, `operator` | no | Shown on the site's card |
 
@@ -141,8 +141,28 @@ subnets:
 | `scope` | no | `public` or `private`; worked out from the address when absent |
 | `evidence` | no | Source ids that vouch for the subnet itself, usually a document |
 | `only_sources` | no | Only these sources may place addresses here; others are set aside |
+| `status` | no | A [lifecycle state](#lifecycle-states): `live` by default |
+| `status_since` | for `retiring` and `retired` | The day the state took effect, `YYYY-MM-DD`. Sources dated before it are history |
+| `status_note` | no | A sentence about the state, shown on the subnet's row and written to the CSV and JSON |
 
 `addresses` is not allowed.
+
+### Subnet states
+
+A subnet the plan file does not describe, because a source declares it, can
+still be held by the plan file with its state, so that the build knows it is
+expected:
+
+```yaml
+subnet_states:
+  - {cidr: 198.51.100.0/26, status: live}
+  - {cidr: 198.51.100.64/26, status: retired, status_since: 2030-02-01,
+     status_note: Replaced by the new storage network.}
+```
+
+Each entry takes `cidr`, `status`, `status_since` and `status_note`, as a
+subnet entry does. A subnet listed under `subnets` carries its state there,
+and the build refuses it here.
 
 ### Sources
 
@@ -514,6 +534,37 @@ which for a platform serving more than one site is not where every network
 it lists lives. The segment row itself keeps the site its source reported,
 so the two can still be compared.
 
+## Lifecycle states
+
+Sites and subnets share one vocabulary of states:
+
+| State | Means |
+|---|---|
+| `planned` | To be built, and not in use yet |
+| `live` | In use. The default |
+| `retiring` | Being taken out of use |
+| `retired` | Out of use |
+
+The build compares each subnet's state with what the sources show on or after
+its `status_since` date, and lists what it finds under `state_changes` in the
+JSON and in the page's Actions view. A change stays listed until the plan
+file's state is updated to match it; none of them stops the build. The command
+line prints each one, `warning:` for a noisy change and `note:` for an expected
+one.
+
+| State | A source dated on or after `status_since` shows it | Reported as |
+|---|---|---|
+| `planned` | An address seen in use | `planned-now-live`, expected: the subnet is now live, as planned, and its state should move to `live` |
+| `live` | Anything | Nothing |
+| `retiring`, `retired` | An address seen in use or named, the gateway included, or the subnet itself listed as a segment or declared network | `seen-while-retiring`, noisy: one entry per address, and one per source still listing the subnet |
+| none | A subnet a source declares that no entry under `subnets` or `subnet_states` holds | `not-in-plan`, noisy: an unexpected change |
+
+A sighting dated before `status_since` is history and is never reported. One
+that is undated, or dated only to the month `status_since` falls in, cannot be
+placed before it, so it counts. A document is not counted against a retiring
+subnet, because a document written about the retirement names the addresses it
+retires.
+
 ## Checks
 
 The plan lists what a reviewer should look at, each found in the data:
@@ -540,8 +591,8 @@ subnet, each of which is set aside with its reason.
 
 | File | Holds |
 |---|---|
-| `<stem>.json` | The whole plan: sources, sites, subnets with their addresses, segments, mirrors, actions, checks, counts and what was set aside |
-| `<stem>.csv` | One row per subnet: site, purpose, VLANs, addresses found against usable, confidence, evidence dates and sources, registry details, action ids |
+| `<stem>.json` | The whole plan: sources, sites, subnets with their addresses and states, segments, mirrors, actions, checks, state changes, counts and what was set aside |
+| `<stem>.csv` | One row per subnet: site, purpose, state with its date and note, VLANs, addresses found against usable, confidence, evidence dates and sources, registry details, action ids |
 | `<stem>.html` | The plan as one self-contained page |
 
 Before anything is written, local input paths are removed, and the build
@@ -567,14 +618,16 @@ named, and the actions. `takestock.ipam_view.headline(plan)` returns the same
 counts for a caller that wants them. Its sections:
 
 - **Overview**: the summary, the date range of the evidence, an address
-  finder, the first actions, links to every check that found something, and
-  how to use the page;
+  finder, the first actions, links to every kind of state change and every
+  check that found something, and how to use the page;
 - **Sites**: each site's kind, ranges, subnets, addresses and newest
   evidence, with a link that filters the subnet table to it;
 - **Subnets**: every address block, with how many of its usable addresses
   were found (or, for a range holding other subnets, how many they hold),
-  its confidence and its actions;
-- **Addresses**: every subnet opens to its detail: where it sits (the subnet
+  its confidence and its actions, and a tag beside its purpose when it is
+  not live;
+- **Addresses**: every subnet opens to its detail: its state with its date
+  and note, where it sits (the subnet
   holding it and the ones it holds), what its confidence word means, how its
   addresses are given out (from its `addressing`; at a site of kind `cloud`,
   by the platform), its internet routing, each source behind it with its date
@@ -588,7 +641,8 @@ counts for a caller that wants them. Its sections:
   from an older source, which source stated it and that source's date. When
   the plan file has `segment_codes`, a table says what each code means.
   Public ranges open with every public address's routing grouped by the
-  autonomous system announcing it. Actions are grouped by `kind` and show
+  autonomous system announcing it. Actions open with the state changes,
+  grouped by kind, then the plan file's actions grouped by `kind` with
   `who`;
 - **To look at**: a card for each check with its count, then every check in
   full, plus the sources read from a system that were a whole calendar month or more old

@@ -466,3 +466,30 @@ def test_the_page_carries_the_special_ranges_and_what_each_kind_says(sample):
     assert len(data["special"]) == len(ipam_view.SPECIAL_RANGES)
     assert data["kinds"] == ipam_view.ADDRESS_KINDS
     assert {r[3] for r in data["special"]} <= set(ipam_view.ADDRESS_KINDS)
+
+
+def test_a_subnets_state_and_the_changes_the_sources_show_are_on_the_page():
+    plan = tiny_plan(state_changes=[
+        {"kind": "seen-while-retiring", "noisy": True, "subnet": "192.0.2.0/25",
+         "status": "retiring", "status_since": "2030-01-01", "ip": "192.0.2.1",
+         "names": ["bench-01"], "sources": ["inv"], "seen": "2030-01-01", "message": "m"}])
+    plan["subnets"][0].update(status="retiring", status_since="2030-01-01",
+                              status_note="Every bench has gone.")
+    page = ipam_view.render(plan)
+    s = sections(page)
+    assert ("actions", "1") in [(i, n) for i, _l, n in s.panels]
+    assert '<span class="tag status-fail" title="Every bench has gone.">being retired</span>' in page
+    assert "Being retired since 2030-01-01. Every bench has gone." in page
+    assert 'href="#state-change-seen-while-retiring"' in page
+    assert "state-change-seen-while-retiring" in s.ids
+    assert "<code>192.0.2.1</code>" in page and "bench-01" in page
+
+
+def test_a_live_subnet_and_site_carry_no_state_tag():
+    plan = tiny_plan()
+    plan["subnets"][0].update(status="live", status_since="", status_note="")
+    plan["sites"][0]["status"] = "live"
+    page = ipam_view.render(plan)
+    assert "being retired" not in page and "not in the plan file" not in page
+    assert '<span class="status status-not-measured">live</span>' not in page
+    assert "<dd>Live.</dd>" in page

@@ -783,3 +783,181 @@ def test_a_subnet_only_a_record_vouches_for_is_documented_only(tmp_path):
     doc["subnets"].append({"cidr": "192.0.2.128/26", "site": "lab", "evidence": ["ticket"]})
     plan = ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host\n"}), tmp_path / "exports")
     assert "192.0.2.128/26" in plan["checks"]["documented_only"]
+
+
+# --- lifecycle states -----------------------------------------------------------
+
+def lifecycle_plan(tmp_path: Path, subnets: list[dict], rows: str, **extra) -> dict:
+    """A plan of one site, ``subnets``, and an inventory export dated 2030-06-01."""
+    doc = minimal(subnets=subnets, **extra)
+    doc["sources"][0]["as_of"] = "2030-06-01"
+    doc["sources"][0]["columns"] = {"ip": "ip", "name": "host", "date": "seen"}
+    return ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host,seen\n" + rows}),
+                           tmp_path / "exports")
+
+
+def changes(plan: dict, kind: str) -> list[dict]:
+    return [c for c in plan["state_changes"] if c["kind"] == kind]
+
+
+def test_sites_and_subnets_share_one_vocabulary_and_default_to_live(tmp_path):
+    doc = minimal(sites=[{"id": "lab", "name": "Lab", "ranges": ["192.0.2.0/24"]},
+                         {"id": "old", "name": "Old", "status": "in use"},
+                         {"id": "new", "name": "New", "status": "Planned"}])
+    plan = ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host\n"}),
+                           tmp_path / "exports")
+    assert [s["status"] for s in plan["sites"]] == ["live", "live", "planned"]
+    sub = subnet(plan, "192.0.2.0/25")
+    assert (sub["status"], sub["status_since"], sub["status_note"]) == ("live", "", "")
+    assert plan["counts"]["subnets_by_status"] == {"live": 1}
+    assert plan["state_changes"] == []
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"status": "decommissioned"}, "is not one of planned, live, retiring, retired"),
+    ({"status": "retiring"}, "needs `status_since:`"),
+    ({"status": "retired", "status_since": "June 2030"}, "is not a date written YYYY-MM-DD"),
+])
+def test_a_state_the_build_cannot_act_on_is_refused(tmp_path, entry, message):
+    doc = minimal(subnets=[{"cidr": "192.0.2.0/25", "site": "lab", **entry}])
+    with pytest.raises(IpamError, match=message):
+        ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host\n"}), tmp_path / "exports")
+
+
+def test_a_retiring_subnet_is_noisy_about_every_address_seen_on_or_after_its_date(tmp_path):
+    retiring = {"cidr": "192.0.2.0/25", "site": "lab", "purpose": "Old benches",
+                "status": "retiring", "status_since": "2030-05-15",
+                "status_note": "Every bench has gone; the gateway goes next."}
+    rows = ("192.0.2.1,gw-01,2030-05-20\n"      # the gateway, after: noisy
+            "192.0.2.20,bench-20,2030-05-15\n"  # on the day: noisy
+            "192.0.2.21,bench-21,2030-04-30\n"  # before: history, quiet
+            "198.51.100.5,other,2030-05-20\n")  # outside the subnet
+    plan = lifecycle_plan(tmp_path, [retiring], rows)
+    seen = changes(plan, "seen-while-retiring")
+    assert [(c["ip"], c["names"], c["seen"], c["noisy"]) for c in seen] == [
+        ("192.0.2.1", ["gw-01"], "2030-05-20", True),
+        ("192.0.2.20", ["bench-20"], "2030-05-15", True)]
+    assert seen[0]["message"] == (
+        "192.0.2.1 on 192.0.2.0/25 is still seen by Inventory (2030-05-20), and 192.0.2.0/25 "
+        "is being retired since 2030-05-15. Find what still uses it, or update its state.")
+    # The history stays in the plan; the row carries its state and note.
+    sub = subnet(plan, "192.0.2.0/25")
+    assert "192.0.2.21" in [a["ip"] for a in sub["addresses"]]
+    assert (sub["status"], sub["status_since"]) == ("retiring", "2030-05-15")
+    assert ipam.state_change_lines(plan)[0].startswith("warning: 192.0.2.1 on 192.0.2.0/25")
+
+
+def test_a_retired_subnet_with_nothing_seen_after_its_date_is_quiet(tmp_path):
+    retired = {"cidr": "192.0.2.0/25", "site": "lab", "status": "retired",
+               "status_since": "2030-05-15"}
+    plan = lifecycle_plan(tmp_path, [retired], "192.0.2.20,bench-20,2030-05-14\n")
+    assert plan["state_changes"] == []
+
+
+def test_a_document_or_a_name_counts_as_the_retirement_rule_says(tmp_path):
+    # DNS still naming an address on a retired subnet is reported; a dated
+    # document written about the retirement is not.
+    retired = {"cidr": "192.0.2.0/25", "site": "lab", "status": "retired",
+               "status_since": "2030-05-15"}
+    zone = "$ORIGIN example.test.\n@ 3600 IN SOA ns hostmaster 1 2 3 4 5\nold 3600 IN A 192.0.2.30\n"
+    doc = minimal(subnets=[retired],
+                  sources=[{"id": "dns", "kind": "dns-zones", "label": "DNS", "path": "z.zone",
+                            "as_of": "2030-06-01"},
+                           {"id": "memo", "kind": "document", "label": "Memo",
+                            "as_of": "2030-06-02"}],
+                  documented_addresses=[{"ip": "192.0.2.31", "name": "bench-31",
+                                         "source": "memo"}])
+    plan = ipam.build_plan(write_plan(tmp_path, doc, {"z.zone": zone}), tmp_path / "exports")
+    assert [c["ip"] for c in changes(plan, "seen-while-retiring")] == ["192.0.2.30"]
+
+
+def test_a_retiring_subnet_a_source_still_lists_is_noisy(tmp_path, clean_registry):
+    def read_switches(src: dict, paths: list[Path], h: Harvest) -> None:
+        h.segments.append(Segment(src["id"], "lab", "old-benches", 30, "192.0.2.0/25", "sw-01"))
+
+    ipam.register_reader("switch-export", read_switches)
+    doc = minimal(subnets=[{"cidr": "192.0.2.0/25", "site": "lab", "status": "retiring",
+                            "status_since": "2030-05-15"}],
+                  sources=[{"id": "sw", "kind": "switch-export", "label": "Switch export",
+                            "path": "sw.txt", "as_of": "2030-06-01"}])
+    plan = ipam.build_plan(write_plan(tmp_path, doc, {"sw.txt": ""}), tmp_path / "exports")
+    [listed] = changes(plan, "seen-while-retiring")
+    assert (listed["ip"], listed["sources"], listed["seen"]) == ("", ["sw"], "2030-06-01")
+    assert listed["message"].startswith("the subnet itself on 192.0.2.0/25 is still seen by "
+                                        "Switch export (2030-06-01)")
+
+
+def test_a_planned_subnet_seen_in_use_is_the_expected_change(tmp_path):
+    planned = {"cidr": "192.0.2.128/25", "site": "lab", "purpose": "New benches",
+               "status": "planned"}
+    plan = lifecycle_plan(tmp_path, [planned], "192.0.2.130,bench-30,2030-05-20\n")
+    [live] = changes(plan, "planned-now-live")
+    assert (live["subnet"], live["noisy"], live["sources"]) == ("192.0.2.128/25", False, ["inv"])
+    assert live["message"] == ("192.0.2.128/25 is now live, as planned: Inventory saw it in use "
+                               "(2030-05-20). Move its state to live.")
+    assert ipam.state_change_lines(plan) == ["note: " + live["message"]]
+
+
+def test_a_planned_subnet_only_named_or_seen_before_its_date_is_quiet(tmp_path):
+    planned = {"cidr": "192.0.2.128/25", "site": "lab", "status": "planned",
+               "status_since": "2030-05-15"}
+    plan = lifecycle_plan(tmp_path, [planned], "192.0.2.130,bench-30,2030-05-01\n")
+    assert plan["state_changes"] == []
+
+
+def test_a_subnet_no_plan_entry_holds_is_an_unexpected_change(tmp_path, clean_registry):
+    def read_platform(src: dict, paths: list[Path], h: Harvest) -> None:
+        h.declared["198.51.100.0/26"] = {"source": src["id"], "name": "known network"}
+        h.declared["198.51.100.64/26"] = {"source": src["id"], "name": "new network"}
+
+    ipam.register_reader("platform-export", read_platform)
+    doc = minimal(sources=[{"id": "pf", "kind": "platform-export", "label": "Platform export",
+                            "path": "pf.txt", "as_of": "2030-06-01"}],
+                  subnet_states=[{"cidr": "198.51.100.0/26", "status": "live",
+                                  "status_note": "Our build network."}])
+    plan = ipam.build_plan(write_plan(tmp_path, doc, {"pf.txt": ""}), tmp_path / "exports")
+    known, new = subnet(plan, "198.51.100.0/26"), subnet(plan, "198.51.100.64/26")
+    assert (known["status"], known["status_note"]) == ("live", "Our build network.")
+    assert new["status"] == ""
+    [unexpected] = changes(plan, "not-in-plan")
+    assert (unexpected["subnet"], unexpected["noisy"]) == ("198.51.100.64/26", True)
+    assert unexpected["message"] == (
+        "198.51.100.64/26 is not in the plan file, and Platform export shows it (2030-06-01): "
+        "an unexpected change. Add it to the plan file with its state.")
+    assert plan["counts"]["subnets_by_status"] == {"live": 2, "": 1}
+
+
+def test_subnet_states_holds_only_subnets_the_plan_file_does_not_describe(tmp_path):
+    doc = minimal(subnet_states=[{"cidr": "192.0.2.0/25", "status": "retired",
+                                  "status_since": "2030-01-01"}])
+    with pytest.raises(IpamError, match="its state goes on its entry under `subnets:`"):
+        ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host\n"}), tmp_path / "exports")
+    doc = minimal(subnet_states=[{"cidr": "198.51.100.0/24", "state": "live"}])
+    with pytest.raises(IpamError, match="unknown keys state"):
+        ipam.build_plan(write_plan(tmp_path, doc, {"inv.csv": "ip,host\n"}), tmp_path / "exports")
+
+
+def test_a_sighting_is_history_only_when_it_is_known_to_come_first():
+    assert ipam._before("2030-05-14", "2030-05-15")
+    assert not ipam._before("2030-05-15", "2030-05-15")
+    assert ipam._before("2030-04", "2030-05-15")
+    assert not ipam._before("2030-05", "2030-05-15")      # same month: cannot tell
+    assert not ipam._before("", "2030-05-15")             # undated: cannot tell
+
+
+def test_each_row_and_the_command_line_carry_the_state(tmp_path, capsys):
+    retiring = {"cidr": "192.0.2.0/25", "site": "lab", "status": "retiring",
+                "status_since": "2030-05-15", "status_note": "Being retired."}
+    doc = minimal(subnets=[retiring])
+    doc["sources"][0]["as_of"] = "2030-06-01"
+    path = write_plan(tmp_path, doc, {"inv.csv": "ip,host\n192.0.2.1,gw-01\n"})
+    assert ipam.main([str(path), str(tmp_path / "out"), "--exports",
+                      str(tmp_path / "exports")]) == 0
+    assert "warning: 192.0.2.1 on 192.0.2.0/25 is still seen by Inventory" in (
+        capsys.readouterr().err)
+    with (tmp_path / "out" / "plan.csv").open(newline="", encoding="utf-8") as f:
+        row = next(csv.DictReader(f))
+    assert (row["status"], row["status_since"], row["status_note"]) == (
+        "retiring", "2030-05-15", "Being retired.")
+    data = json.loads((tmp_path / "out" / "plan.json").read_text(encoding="utf-8"))
+    assert data["state_changes"][0]["ip"] == "192.0.2.1"

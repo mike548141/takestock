@@ -34,6 +34,15 @@ record-set exports, read with :mod:`takestock.zonefile`) and ``asn-lookups``
 add its own reader without changing the package, with :func:`register_reader`
 or through the ``takestock.ipam_readers`` entry-point group.
 
+**Lifecycle.** Every site and subnet has a state from one vocabulary,
+:data:`LIFECYCLE`: ``planned``, ``live``, ``retiring`` or ``retired``. A
+subnet's state can carry the date it took effect and a note. The build
+compares each state with what the sources show on or after that date and
+lists what it finds under ``state_changes`` (see :func:`state_changes`): an
+address on a retiring or retired subnet, and a subnet no entry in the plan
+file holds, are *noisy*; a planned subnet seen in use is the expected change.
+Sources dated before a state's date are history and say nothing.
+
 **What it cannot see.** It knows what the sources saw, on the dates they were
 taken. It holds no DHCP server configuration, so it knows addresses that were
 in use, not ranges that are handed out.
@@ -97,6 +106,26 @@ NO_SITE = "unassigned"
 SEGMENT_MODES = ("access", "trunk")
 
 ENTRY_POINT_GROUP = "takestock.ipam_readers"
+
+#: The states a site or subnet can be in, in the order a network passes
+#: through them: ``planned`` (to be built, not in use yet), ``live``,
+#: ``retiring`` (being taken out of use) and ``retired``.
+LIFECYCLE = ("planned", "live", "retiring", "retired")
+
+#: Older words a plan file may use for a state, and the state each means.
+LIFECYCLE_ALIASES = {"in use": "live"}
+
+#: States that need the date they took effect, because what the build reports
+#: depends on which sources came after it.
+DATED_STATES = frozenset({"retiring", "retired"})
+
+#: What :func:`state_changes` reports, and whether each is noisy (printed as a
+#: warning, and kept in the plan's list until the plan file's state changes).
+STATE_CHANGE_KINDS: dict[str, bool] = {
+    "seen-while-retiring": True,
+    "not-in-plan": True,
+    "planned-now-live": False,
+}
 
 
 class IpamError(ValueError):
@@ -666,6 +695,61 @@ def harvest(cfg: dict, exports_dir: Path) -> Harvest:
 
 # --- building the plan -------------------------------------------------------
 
+def _state(value: Any, where: str) -> str:
+    """A state word from the plan file, checked: ``live`` when none is given."""
+    word = str(value or "live").strip().lower()
+    word = LIFECYCLE_ALIASES.get(word, word)
+    if word not in LIFECYCLE:
+        raise IpamError(f"{where}: status {value!r} is not one of {', '.join(LIFECYCLE)}")
+    return word
+
+
+def _state_fields(entry: dict, where: str) -> dict[str, str]:
+    """A subnet entry's ``status``, ``status_since`` and ``status_note``, checked.
+
+    ``status_since`` is the day the state took effect, written ``YYYY-MM-DD``;
+    a retiring or retired subnet needs one, because the build reports only
+    what sources show on or after it.
+    """
+    state = _state(entry.get("status"), where)
+    since = str(entry.get("status_since") or "").strip()
+    if since:
+        try:
+            date.fromisoformat(since)
+        except ValueError as exc:
+            raise IpamError(f"{where}: status_since {since!r} is not a date written "
+                            "YYYY-MM-DD") from exc
+    elif state in DATED_STATES:
+        raise IpamError(f"{where}: a {state} subnet needs `status_since:`, the day it "
+                        "took effect")
+    return {"status": state, "status_since": since,
+            "status_note": str(entry.get("status_note") or "").strip()}
+
+
+def _subnet_states(cfg: dict, curated: dict[str, dict]) -> dict[str, dict[str, str]]:
+    """The plan file's ``subnet_states``: the state of a subnet a source describes.
+
+    A subnet the plan file does not describe itself (a source declares it)
+    is held by an entry here, so the build knows it is expected. A subnet
+    listed under ``subnets`` carries its state there instead.
+    """
+    out: dict[str, dict[str, str]] = {}
+    for n, entry in enumerate(cfg.get("subnet_states") or [], 1):
+        if not isinstance(entry, dict) or not entry.get("cidr"):
+            raise IpamError(f"subnet_states entry {n}: needs `cidr:`")
+        unknown = sorted(set(entry) - {"cidr", "status", "status_since", "status_note"})
+        if unknown:
+            raise IpamError(f"subnet_states entry {n}: unknown keys {', '.join(map(str, unknown))}")
+        key = str(_net(entry["cidr"]))
+        if key in curated:
+            raise IpamError(f"subnet {key}: its state goes on its entry under `subnets:`, "
+                            "not in subnet_states")
+        if key in out:
+            raise IpamError(f"subnet {key} is listed twice in subnet_states")
+        out[key] = _state_fields(entry, f"subnet {key}")
+    return out
+
+
 def _sites(cfg: dict) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for s in cfg.get("sites") or []:
@@ -673,7 +757,8 @@ def _sites(cfg: dict) -> dict[str, dict]:
         if not sid or sid in out:
             raise IpamError(f"site {sid!r}: every site needs a unique `id:`")
         out[sid] = {**s, "id": sid, "name": str(s.get("name") or sid),
-                    "kind": str(s.get("kind") or ""), "status": str(s.get("status") or "in use"),
+                    "kind": str(s.get("kind") or ""),
+                    "status": _state(s.get("status"), f"site {sid}"),
                     "ranges": [str(_net(r)) for r in s.get("ranges") or []]}
     return out
 
@@ -697,7 +782,8 @@ def _curated_subnets(cfg: dict, sites: dict, sources: dict) -> dict[str, dict]:
         if s.get("vlan") is not None and not isinstance(s["vlan"], int):
             raise IpamError(f"subnet {key}: vlan must be a number")
         subnets[key] = {**s, "cidr": key, "origin": "plan file",
-                        "evidence": list(s.get("evidence") or [])}
+                        "evidence": list(s.get("evidence") or []),
+                        **_state_fields(s, f"subnet {key}")}
     return subnets
 
 
@@ -901,6 +987,7 @@ def build(cfg: dict, h: Harvest, *, plan_sha256: str = "", built_on: str = "",
     sources = _sources(cfg)
     sites = _sites(cfg)
     subnets = _curated_subnets(cfg, sites, sources)
+    held = _subnet_states(cfg, subnets)
     codes = _segment_codes(cfg)
     location_sep, location_names = _segment_location(cfg)
     summary = _summary(cfg)
@@ -1016,6 +1103,12 @@ def build(cfg: dict, h: Harvest, *, plan_sha256: str = "", built_on: str = "",
         if seg.source not in subnets[subnet]["evidence"]:
             subnets[subnet]["evidence"].append(seg.source)
 
+    # A subnet a source declared takes the state the plan file holds for it,
+    # or none: no entry in the plan file holds it.
+    for cidr, sub in subnets.items():
+        if sub["origin"] != "plan file":
+            sub.update(held.get(cidr) or {"status": "", "status_since": "", "status_note": ""})
+
     # Placement: every sighting goes to the most specific subnet holding it, or is set aside.
     nets = sorted(((_net(c), c) for c in subnets), key=lambda x: -x[0].prefixlen)
     authority = {site_id: s["id"] for s in sources.values()
@@ -1121,6 +1214,7 @@ def build(cfg: dict, h: Harvest, *, plan_sha256: str = "", built_on: str = "",
         "segment_codes": codes,
         "actions": list(cfg.get("actions") or []),
         "checks": _checks(subnets, segments, sources),
+        "state_changes": state_changes(subnets, placed, h.declared, segments, sources, classes),
         "counts": _counts(subnets, segments, sites, classes),
         "set_aside": {s: dict(v) for s, v in set_aside.items()},
     }
@@ -1188,6 +1282,119 @@ def _addresses(sightings: list[Sighting], sub: dict, sources: dict, sites: dict,
     return out
 
 
+def _before(day: str, since: str) -> bool:
+    """Whether ``day`` is known to fall before ``since`` (both ``YYYY-MM-DD`` or shorter).
+
+    An undated sighting, or one dated only to the month ``since`` falls in,
+    cannot be placed before it, so it is not history.
+    """
+    return bool(day) and day[:len(since)] < since[:len(day)]
+
+
+def state_changes(subnets: dict[str, dict], placed: dict[str, list[Sighting]],
+                  declared: dict[str, dict[str, Any]], segments: list[dict],
+                  sources: dict, classes: dict[str, str]) -> list[dict]:
+    """What the sources show that each subnet's state does or does not expect.
+
+    Only sightings dated on or after the state's ``status_since`` count, so a
+    subnet's history stays quiet. Three kinds are reported, one entry each:
+
+    * ``seen-while-retiring`` (noisy): an address on a retiring or retired
+      subnet that a source saw in use or named, one entry per address, and a
+      source that still lists the subnet itself (as a segment or a declared
+      network). A document is not counted: one written about the retirement
+      names the addresses it retires.
+    * ``not-in-plan`` (noisy): a subnet a source declares that no entry in
+      the plan file holds, under ``subnets`` or ``subnet_states``.
+    * ``planned-now-live`` (expected): a planned subnet with an address a
+      source saw in use. Its state should move to live.
+    """
+    def label(sid: str) -> str:
+        return str(sources.get(sid, {}).get("label") or sid)
+
+    def dated(sid: str, seen: str = "") -> str:
+        return seen or str(sources.get(sid, {}).get("as_of") or "")
+
+    # Who lists each subnet itself: every listing, and those a newer source
+    # has not replaced (only those can say the subnet is still there).
+    listed_by: dict[str, set[str]] = defaultdict(set)
+    current: dict[str, set[str]] = defaultdict(set)
+    for cidr, d in declared.items():
+        listed_by[str(_net(cidr))].add(str(d["source"]))
+        current[str(_net(cidr))].add(str(d["source"]))
+    for seg in segments:
+        if seg.get("subnet"):
+            listed_by[seg["subnet"]].add(seg["source"])
+            if not seg.get("superseded_by"):
+                current[seg["subnet"]].add(seg["source"])
+
+    out: list[dict] = []
+
+    def add(kind: str, cidr: str, sub: dict, found: list[tuple[str, str]], ip: str = "",
+            names: list[str] | None = None) -> None:
+        when = max((d for _s, d in found), default="")
+        out.append({"kind": kind, "noisy": STATE_CHANGE_KINDS[kind], "subnet": cidr,
+                    "status": sub.get("status", ""), "status_since": sub.get("status_since", ""),
+                    "ip": ip, "names": names or [],
+                    "sources": sorted({s for s, _d in found}), "seen": when,
+                    "message": _state_message(kind, cidr, sub, ip,
+                                              sorted({label(s) for s, _d in found}), when)})
+
+    for cidr, sub in subnets.items():
+        state, since = sub.get("status", ""), sub.get("status_since", "")
+        if not state:
+            found = [(s, dated(s)) for s in sorted(listed_by.get(cidr, ()))]
+            add("not-in-plan", cidr, sub, found)
+            continue
+        if state not in DATED_STATES and state != "planned":
+            continue
+        per_ip: dict[str, list[Sighting]] = defaultdict(list)
+        for sg in placed.get(cidr, []):
+            cls = classes.get(sg.source, "observed")
+            wanted = ("observed",) if state == "planned" else ("observed", "named")
+            if cls in wanted and not _before(dated(sg.source, sg.seen), since):
+                per_ip[sg.ip].append(sg)
+        if state == "planned":
+            if per_ip:
+                found = [(sg.source, dated(sg.source, sg.seen)) for v in per_ip.values() for sg in v]
+                add("planned-now-live", cidr, sub, found)
+            continue
+        for ip in sorted(per_ip, key=ipaddress.ip_address):
+            sgs = per_ip[ip]
+            names = list(dict.fromkeys(sg.name for sg in sgs if sg.name))
+            add("seen-while-retiring", cidr, sub,
+                [(sg.source, dated(sg.source, sg.seen)) for sg in sgs], ip, names)
+        still = [(s, dated(s)) for s in sorted(current.get(cidr, ()))
+                 if not _before(dated(s), since)]
+        if still:
+            add("seen-while-retiring", cidr, sub, still)
+    return out
+
+
+def _state_message(kind: str, cidr: str, sub: dict, ip: str, labels: list[str],
+                   when: str) -> str:
+    """One plain sentence for a state change, as the build prints it."""
+    by = ", ".join(labels) or "a source"
+    on = f" ({when})" if when else " (undated)"
+    if kind == "not-in-plan":
+        return (f"{cidr} is not in the plan file, and {by} shows it{on}: an unexpected "
+                "change. Add it to the plan file with its state.")
+    if kind == "planned-now-live":
+        return (f"{cidr} is now live, as planned: {by} saw it in use{on}. "
+                "Move its state to live.")
+    word = "being retired" if sub.get("status") == "retiring" else "retired"
+    since = sub.get("status_since") or ""
+    what = ip or "the subnet itself"
+    return (f"{what} on {cidr} is still seen by {by}{on}, and {cidr} is {word} since "
+            f"{since}. Find what still uses it, or update its state.")
+
+
+def state_change_lines(plan: dict) -> list[str]:
+    """The plan's state changes as console lines: ``warning:`` when noisy, else ``note:``."""
+    return [("warning: " if c.get("noisy") else "note: ") + str(c.get("message") or "")
+            for c in plan.get("state_changes") or []]
+
+
 def _counts(subnets: dict[str, dict], segments: list[dict], sites: dict,
             classes: dict[str, str]) -> dict:
     single = sum(1 for c in subnets if _net(c).num_addresses == 1)
@@ -1215,6 +1422,8 @@ def _counts(subnets: dict[str, dict], segments: list[dict], sites: dict,
         "vlans": len(vlans),
         "sites": len(sites), "sites_by_kind": dict(sorted(by_kind.items())),
         "sites_planned": sum(1 for x in sites.values() if x["status"] == "planned"),
+        "subnets_by_status": {w: n for w in (*LIFECYCLE, "") if (n := sum(
+            1 for s in subnets.values() if s.get("status", "") == w))},
         "sites_with_subnets": len({s["site"] for s in subnets.values()} & set(sites)),
     }
 
@@ -1258,7 +1467,8 @@ def _checks(subnets: dict[str, dict], segments: list[dict], sources: dict) -> di
 # --- writing -----------------------------------------------------------------
 
 CSV_FIELDS = ["subnet", "parent", "ip_version", "scope", "site", "site_name", "site_kind",
-              "location", "environment", "purpose", "vlans", "segments", "addressing",
+              "location", "environment", "purpose", "status", "status_since", "status_note",
+              "vlans", "segments", "addressing",
               "addresses_found", "usable_addresses", "confidence", "origin",
               "last_observed_in_use", "newest_evidence", "oldest_evidence", "evidence", "asn",
               "as_name", "announced_prefix", "registered_range", "registrant", "action_ids",
@@ -1278,6 +1488,8 @@ def csv_rows(plan: dict) -> list[dict]:
             "scope": s["scope"], "site": s["site"], "site_name": site.get("name", ""),
             "site_kind": site.get("kind", ""), "location": site.get("location", ""),
             "environment": s.get("environment", ""), "purpose": s.get("purpose", ""),
+            "status": s.get("status", ""), "status_since": s.get("status_since", ""),
+            "status_note": s.get("status_note", ""),
             "vlans": "; ".join(s["vlans"]),
             "segments": "; ".join(sorted({p["name"] for p in s["segments"]})),
             "addressing": s.get("addressing", ""),
@@ -1439,6 +1651,8 @@ def _main(argv: list[str] | None) -> int:
         for problem in theme.contrast_failures():
             print(f"warning: branding contrast: {problem}", file=sys.stderr)
         paths = write_outputs(plan, args.out_dir, theme=theme)
+        for line in state_change_lines(plan):
+            print(line, file=sys.stderr)
     except IpamError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
