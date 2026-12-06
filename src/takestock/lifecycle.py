@@ -267,6 +267,27 @@ def _product_band(row: dict, as_of: date) -> tuple[str, str, str]:
     return END_OF_SUPPORT, "", last_free
 
 
+def windows_product_support(dataset: dict, product: str, as_of: date) -> dict | None:
+    """The band on ``as_of`` of the LTSC or Server release named ``product``, or None.
+
+    ``dataset`` is ``data/windows-lifecycle.yaml``; ``product`` must name the
+    release exactly (``Windows Server 2019``), ignoring case and repeated
+    spaces. The result carries ``band``, ``condition`` and ``holds_until``
+    (the last day without a paid extension), and the row's own end dates.
+    """
+    folded = _fold(product)
+    for table in ("windows_server", "windows_ltsc"):
+        for row in dataset.get(table) or []:
+            if folded and _fold(row.get("product")) == folded:
+                band, condition, until = _product_band(row, as_of)
+                return {"band": band, "condition": condition, "holds_until": until,
+                        "product": str(row["product"]),
+                        "mainstream_end": str(row.get("mainstream_end") or ""),
+                        "extended_end": str(row.get("extended_end") or ""),
+                        "esu_end": str(row.get("esu_end") or "")}
+    return None
+
+
 def _ga_table(dataset: dict, build: int, edition: str) -> dict | None:
     """The General Availability table for this build and edition, or None if the edition is not covered."""
     release = "windows_11" if build >= _WINDOWS_11_FIRST_BUILD else "windows_10"

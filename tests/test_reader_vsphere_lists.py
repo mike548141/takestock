@@ -383,3 +383,33 @@ def test_the_declaration():
     p = vsphere_lists.PLUGIN
     assert (p.name, p.kind, p.input, p.gap_prefix) == ("vsphere_lists", "general", "", False)
     assert library()["vsphere_lists"] is p
+
+
+def test_a_guest_type_is_graded_through_the_guest_os_table(result):
+    rows = _by_name(result.records)
+    windows = rows["vSphere guest OS Microsoft Windows Server 2019 (64-bit)"]
+    assert (windows.extra["vendor_support_band"], windows.extra["lifecycle_line"],
+            windows.extra["vendor_support_until"]) == (
+        "end-of-support", "windows-lifecycle: Windows Server 2019", "2029-01-09")
+    guests = config.load_guest_os_products()
+    assert vsphere_lists.guest_display(guests, "Red Hat Enterprise Linux 8 (64-bit)") == "RHEL 8"
+    covers_several = vsphere_lists.guest_os_support(
+        config.load_software_lifecycle(), "Oracle Linux 4/5/6/7 (64-bit)", "2030-01-15", guests)
+    assert covers_several["line"] == ""
+    bundled = config.load_software_lifecycle()
+    # A table whose RHEL 8 line recognises only the product and version, never the guest name.
+    by_version = {**bundled, "lines": [{**ln, "match": [m for m in ln["match"]
+                                                         if "version_pattern" in m]}
+                                       for ln in bundled["lines"] if ln["id"] == "rhel-8"]}
+    by_product = vsphere_lists.guest_os_support(
+        by_version, "Red Hat Enterprise Linux 8 (64-bit)", "2030-01-15", guests)
+    assert by_product["line"] == "rhel-8"
+
+
+def test_read_folder_gives_the_rows_by_site(tmp_path):
+    lists = vsphere_lists.read_folder(_copy(tmp_path))
+    assert sorted(lists["vms"]) == ["SiteA", "SiteB"]
+    assert len(lists["vms"]["SiteA"]) == 5 and len(lists["hosts"]["SiteB"]) == 1
+    assert lists["date"] == "2030-01-15"
+    placeholder = next(r for r in lists["vms"]["SiteB"] if vsphere_lists.is_placeholder(r))
+    assert vsphere_lists.field(placeholder, "Name") == "example-app-01"

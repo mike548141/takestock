@@ -1,0 +1,5 @@
+NAME           CPU   MEMORY   OS
+alpha-cp-01    8     32Gi     linux
+alpha-wk-01    16    64Gi     linux
+alpha-wk-02    16    64Gi     linux
+alpha-inf-01   8     32Gi     linux

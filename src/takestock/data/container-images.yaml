@@ -1,0 +1,85 @@
+# Container image repositories and the software product each one ships.
+#
+# A container's image reference names a registry, a repository, a tag and sometimes a digest
+# ("registry.example.test/team/web:1.4@sha256:..."). For widely used public images the repository
+# says which product is inside and the tag (or, for some vendors' images, the repository name
+# itself) says which version. This table turns a repository into a product name and a version that
+# software-lifecycle.yaml can grade, the same way an installed-software inventory row is graded.
+#
+# Only public images whose maker publishes a lifecycle are listed, and only where the image's
+# version follows the product's own version: an image whose tags count the image's own builds
+# is left out rather than guessed at. Images referenced by digest alone carry no version and are
+# not graded.
+#
+# Shape:
+#   images[]          tried in order; the first whose `match` finds the repository wins
+#     match           regular expression searched in the repository, the part of the reference
+#                     after the registry and before the tag (registry names are never matched)
+#     product         the product name a software-lifecycle.yaml line recognises
+#     kind            the lifecycle row kind: application or os
+#     version         where the version comes from: `tag` (default) reads the leading digits of
+#                     the tag, with any leading "v" dropped ("v1.14.4" gives 1.14.4, "16.4-alpine"
+#                     gives 16.4); `repository` reads the named group `version` of `match`
+#     note            optional: what a reader should know about the mapping
+schema: 1
+images:
+  - match: '(^|/)openshift-release-dev/ocp-release$'
+    product: 'Red Hat OpenShift Container Platform'
+    kind: 'application'
+    version: 'tag'
+    note: 'The release image a cluster is installed or updated from; its tag is the platform release.'
+  - match: '(^|/)openshift4/ose-[a-z0-9-]+$'
+    product: 'Red Hat OpenShift Container Platform'
+    kind: 'application'
+    version: 'tag'
+    note: 'Platform component images, tagged with the platform minor release they ship in.'
+  - match: '(^|/)ubi(?P<version>\d+)(/ubi(-minimal|-micro|-init)?)?$'
+    product: 'Red Hat Enterprise Linux'
+    kind: 'os'
+    version: 'repository'
+    note: 'Universal Base Images follow the Red Hat Enterprise Linux major release in their name.'
+  - match: '(^|/)jetstack/cert-manager-(controller|webhook|cainjector|acmesolver|startupapicheck)$'
+    product: 'cert-manager'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)grafana/grafana(-oss|-enterprise)?$'
+    product: 'Grafana'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)jenkins/jenkins$'
+    product: 'Jenkins'
+    kind: 'application'
+    version: 'tag'
+    note: 'Only long-term support baselines (three-part versions) are graded; weekly releases are not.'
+  - match: '(^|/)(library/)?sonarqube$'
+    product: 'SonarQube Server'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)(library/|bitnami/)?postgres(ql)?$'
+    product: 'PostgreSQL'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)(rhel\d+|rhscl|sclorg)/postgresql-(?P<version>\d+)(-[a-z0-9]+)*$'
+    product: 'PostgreSQL'
+    kind: 'application'
+    version: 'repository'
+  - match: '(^|/)(library/|bitnami/)?redis$'
+    product: 'Redis'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)(library/|bitnami/)?rabbitmq$'
+    product: 'RabbitMQ'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)keycloak/keycloak$'
+    product: 'Keycloak'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)(library/)?python$'
+    product: 'Python'
+    kind: 'application'
+    version: 'tag'
+  - match: '(^|/)(library/)?node$'
+    product: 'Node.js'
+    kind: 'application'
+    version: 'tag'

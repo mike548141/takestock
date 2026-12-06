@@ -47,6 +47,10 @@ hostname-data src/takestock/data/vendor-domains.csv
 openssh.com
 libssh.org
 lysator.liu.se
+# The Kubernetes API group OpenShift's own resource kinds live in. `oc get`
+# prints a resource as <kind>.<group>/<name> (deploymentconfig.apps.openshift.io/web),
+# which the openshift_export reader parses; it names a software project, not a host.
+openshift.io
 # Publisher of the CNSA 2.0 algorithm suite, cited in the baseline policy.
 nsa.gov
 # Host-name endings Microsoft documents for Microsoft 365's own MX records

@@ -1,0 +1,62 @@
+# vSphere guest operating system names, and the product each one names.
+#
+# vCenter records a guest type in each virtual machine's settings and prints it by a fixed name,
+# such as "Microsoft Windows Server 2019 (64-bit)" or "Other 3.x or later Linux (64-bit)". The
+# name is what the machine was configured as, not what runs inside it, and some names cover
+# several releases at once. This table gives each name a short display name and, where the name
+# identifies one release line (one exception, below), the product and version a lifecycle table
+# grades:
+#
+#   - `windows`: the product name of a windows_server row in windows-lifecycle.yaml;
+#   - `product` and `version` (with `kind`, default os): what a software-lifecycle.yaml line
+#     recognises.
+#
+# A name that covers several releases ("Oracle Linux 4/5/6/7", "Windows Server 2016 or later",
+# "Ubuntu Linux") is given a display name and no product, so it is never graded on a guess.
+# One exception: vSphere's "Microsoft Windows Server 2012 (64-bit)" covers 2012 and 2012 R2, and it
+# is graded as Windows Server 2012 because windows-lifecycle.yaml gives the two the same
+# mainstream, extended and extended-security-update end dates, so either reading gives the same
+# answer. Its display name says both.
+# Names are compared ignoring case and repeated spaces. A guest name this table does not list is
+# still looked up in software-lifecycle.yaml by its own name, exactly as vCenter prints it.
+#
+# Source of the names: the guest operating system list vSphere offers when a machine is created,
+# as the vSphere Client prints it.
+schema: 1
+guests:
+  - {name: 'Microsoft Windows Server 2025 (64-bit)', display: 'Windows Server 2025', windows: 'Windows Server 2025'}
+  - {name: 'Microsoft Windows Server 2022 (64-bit)', display: 'Windows Server 2022', windows: 'Windows Server 2022'}
+  - {name: 'Microsoft Windows Server 2019 (64-bit)', display: 'Windows Server 2019', windows: 'Windows Server 2019'}
+  - {name: 'Microsoft Windows Server 2016 (64-bit)', display: 'Windows Server 2016', windows: 'Windows Server 2016'}
+  - {name: 'Microsoft Windows Server 2016 or later (64-bit)', display: 'Windows Server 2016 or later'}
+  - {name: 'Microsoft Windows Server 2012 (64-bit)', display: 'Windows Server 2012 or 2012 R2', windows: 'Windows Server 2012'}
+  - {name: 'Microsoft Windows Server 2008 R2 (64-bit)', display: 'Windows Server 2008 R2', windows: 'Windows Server 2008 R2'}
+  - {name: 'Microsoft Windows Server 2008 (64-bit)', display: 'Windows Server 2008', windows: 'Windows Server 2008'}
+  - {name: 'Microsoft Windows Server 2008 (32-bit)', display: 'Windows Server 2008 (32-bit)', windows: 'Windows Server 2008'}
+  - {name: 'Red Hat Enterprise Linux 10 (64-bit)', display: 'RHEL 10', product: 'Red Hat Enterprise Linux', version: '10'}
+  - {name: 'Red Hat Enterprise Linux 9 (64-bit)', display: 'RHEL 9', product: 'Red Hat Enterprise Linux', version: '9'}
+  - {name: 'Red Hat Enterprise Linux 8 (64-bit)', display: 'RHEL 8', product: 'Red Hat Enterprise Linux', version: '8'}
+  - {name: 'Red Hat Enterprise Linux 7 (64-bit)', display: 'RHEL 7', product: 'Red Hat Enterprise Linux', version: '7'}
+  - {name: 'Red Hat Enterprise Linux 6 (64-bit)', display: 'RHEL 6', product: 'Red Hat Enterprise Linux', version: '6'}
+  - {name: 'Red Hat Enterprise Linux 5 (64-bit)', display: 'RHEL 5', product: 'Red Hat Enterprise Linux', version: '5'}
+  - {name: 'Oracle Linux 9 (64-bit)', display: 'Oracle Linux 9', product: 'Oracle Linux', version: '9'}
+  - {name: 'Oracle Linux 8 (64-bit)', display: 'Oracle Linux 8', product: 'Oracle Linux', version: '8'}
+  - {name: 'Oracle Linux 7 (64-bit)', display: 'Oracle Linux 7', product: 'Oracle Linux', version: '7'}
+  - {name: 'Oracle Linux 4/5/6/7 (64-bit)', display: 'Oracle Linux 4 to 7'}
+  - {name: 'CentOS 8 (64-bit)', display: 'CentOS 8', product: 'CentOS Linux', version: '8'}
+  - {name: 'CentOS 7 (64-bit)', display: 'CentOS 7', product: 'CentOS Linux', version: '7'}
+  - {name: 'CentOS 4/5/6/7 (64-bit)', display: 'CentOS 4 to 7'}
+  - {name: 'Rocky Linux (64-bit)', display: 'Rocky Linux'}
+  - {name: 'AlmaLinux (64-bit)', display: 'AlmaLinux'}
+  - {name: 'Debian GNU/Linux 12 (64-bit)', display: 'Debian 12', product: 'Debian GNU/Linux', version: '12'}
+  - {name: 'Debian GNU/Linux 11 (64-bit)', display: 'Debian 11', product: 'Debian GNU/Linux', version: '11'}
+  - {name: 'Debian GNU/Linux 10 (64-bit)', display: 'Debian 10', product: 'Debian GNU/Linux', version: '10'}
+  - {name: 'Ubuntu Linux (64-bit)', display: 'Ubuntu'}
+  - {name: 'SUSE Linux Enterprise 15 (64-bit)', display: 'SLES 15'}
+  - {name: 'SUSE Linux Enterprise 12 (64-bit)', display: 'SLES 12'}
+  - {name: 'VMware Photon OS (64-bit)', display: 'Photon OS'}
+  - {name: 'Other 5.x or later Linux (64-bit)', display: 'Linux, kernel 5 or later'}
+  - {name: 'Other 4.x or later Linux (64-bit)', display: 'Linux, kernel 4 or later'}
+  - {name: 'Other 3.x or later Linux (64-bit)', display: 'Linux, kernel 3 or later'}
+  - {name: 'Other 2.6.x Linux (64-bit)', display: 'Linux, kernel 2.6'}
+  - {name: 'Other Linux (64-bit)', display: 'Linux, other'}

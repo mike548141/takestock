@@ -1,0 +1,5 @@
+NAME           STATUS   ROLES                  AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                              KERNEL-VERSION        CONTAINER-RUNTIME
+alpha-cp-01    Ready    control-plane,master   40d   v1.29.7   192.0.2.11    <none>        Red Hat Enterprise Linux CoreOS 9.4   5.14.77-1.el9.x86_64  cri-o://1.29.7
+alpha-wk-01    Ready    worker                 40d   v1.29.7   192.0.2.12    <none>        Red Hat Enterprise Linux CoreOS 9.4   5.14.77-1.el9.x86_64  cri-o://1.29.7
+alpha-wk-02    Ready    worker                 40d   v1.29.7   192.0.2.13    <none>        Red Hat Enterprise Linux CoreOS 9.4   5.14.77-1.el9.x86_64  cri-o://1.29.7
+alpha-inf-01   Ready    infra,worker           40d   v1.29.7   192.0.2.14    <none>        Red Hat Enterprise Linux CoreOS 9.4   5.14.77-1.el9.x86_64  cri-o://1.29.7

@@ -1,0 +1,3 @@
+NAMESPACE   POD                    STATUS    NODE                      OWNER            CONTAINERS   IMAGES                                       DIGESTS
+identity    keycloak-5f6a7-eeeee   Running   beta-cp-01.example.test   keycloak-5f6a7   keycloak     quay.example.test/keycloak/keycloak:22.0.5   quay.example.test/keycloak/keycloak@sha256:fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb
+cache       redis-0                Running   beta-cp-01.example.test   redis            redis        redis:7.2.77                                 redis@sha256:adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad

@@ -47,7 +47,12 @@ no templates.
 takestock's ``data/software-lifecycle.yaml``, looked up by the configured
 guest type (kind ``os``) or ``VMware ESXi <version>`` (kind ``hypervisor``),
 exact matches only, on the export's date. The bundled table is used unless
-the declaration's ``settings`` names another with ``lifecycle:``.
+the declaration's ``settings`` names another with ``lifecycle:``. A guest
+type no line matches by its own name is looked up again through
+``data/guest-os-products.yaml``, which names the product a guest type
+identifies exactly (a Windows Server release in ``data/windows-lifecycle.yaml``,
+or a product and version in the software lifecycle table); a guest type that
+covers several releases is never graded (:func:`guest_os_support`).
 
 **Datastores.** A block device's NAA identifier (``naa.6…`` or ``naa.5…``)
 carries its maker's IEEE organisationally unique identifier (OUI). A
@@ -273,13 +278,53 @@ def capacity_gb(text: str) -> float:
     return float(m.group(1).replace(",", "")) * _GB_PER[m.group(2).upper()]
 
 
+def read_folder(folder: Path | None) -> dict:
+    """Every list export in ``folder``, parsed: ``{"vms": {site: rows}, "hosts": {site: rows},
+    "datastores": {site: rows}, "files": [names], "date": oldest file date or ""}``.
+
+    Rows are keyed by folded heading (:func:`heading`), as :func:`read_list`
+    gives them, blank-named rows left out. Placeholders are kept: a caller
+    that draws machines decides what to make of them (:func:`is_placeholder`).
+    An export that cannot be read is listed under ``"unreadable"``.
+    """
+    out: dict = {"vms": {}, "hosts": {}, "datastores": {}, "files": [], "unreadable": []}
+    keys = {VM_LIST: "vms", HOST_LIST: "hosts", DATASTORE_LIST: "datastores"}
+    dates = []
+    for name, key in keys.items():
+        for p in list_files(folder, name):
+            try:
+                rows = [r for r in read_list(p) if field(r, "Name")]
+            except (OSError, UnicodeDecodeError, csv.Error) as exc:
+                out["unreadable"].append(f"{p.name} ({exc})")
+                continue
+            out[key].setdefault(site_of(p, name), []).extend(rows)
+            out["files"].append(p.name)
+            d = file_mtime_date(p)
+            if d:
+                dates.append(d)
+    out["files"].sort()
+    out["date"] = min(dates) if dates else ""
+    return out
+
+
+def is_placeholder(row: dict[str, str]) -> bool:
+    """Whether a virtual-machine list row is a Site Recovery Manager placeholder."""
+    return _placeholder(row)
+
+
+def powered_on(row: dict[str, str]) -> bool:
+    """Whether a virtual-machine list row is powered on."""
+    return _on(row)
+
+
 # ── support status ──
 
-def support(table: dict, kind: str, product: str, on: str) -> dict:
-    """The vendor's support band for ``product`` on ``on``, from ``table``, or why there is none."""
+def support(table: dict, kind: str, product: str, on: str, version: str = "") -> dict:
+    """The vendor's support band for ``product`` (and ``version``, when the
+    name carries none) on ``on``, from ``table``, or why there is none."""
     if not table or not on:
         return {"band": "", "line": "", "why": "no lifecycle table or no export date"}
-    hits = lifecycle.match_lines(table, kind, product, "")
+    hits = lifecycle.match_lines(table, kind, product, version)
     if not hits:
         return {"band": "", "line": "", "why": "no lifecycle line matches this name exactly"}
     if len(hits) > 1:
@@ -291,6 +336,48 @@ def support(table: dict, kind: str, product: str, on: str) -> dict:
                    for v in line.get("variants") or []} - {""})
     return {"band": s["band"], "condition": s["condition"], "until": s["holds_until"],
             "line": str(line["id"]), "why": s["reason"], "urls": " ".join(urls)}
+
+
+def guest_entry(guests: dict, os_name: str) -> dict:
+    """The row of a guest-OS table (``data/guest-os-products.yaml``) naming ``os_name``, or {}."""
+    folded = heading(os_name)
+    return next((dict(g) for g in (guests or {}).get("guests") or []
+                 if heading(g.get("name")) == folded), {})
+
+
+def guest_display(guests: dict, os_name: str) -> str:
+    """A guest type's short display name from the guest-OS table, or the name as vCenter prints it."""
+    return str(guest_entry(guests, os_name).get("display") or os_name)
+
+
+def guest_os_support(table: dict, os_name: str, on: str, guests: dict | None = None,
+                     windows: dict | None = None) -> dict:
+    """The vendor's support band for a configured guest type on ``on``.
+
+    The name as vCenter prints it is looked up in ``table`` first, exactly as
+    :func:`support` does. When no line matches it and the guest-OS table
+    (``guests``) gives the name a product, that product is looked up instead:
+    a ``windows`` product in the Windows lifecycle table (``windows``), any
+    other ``product`` and ``version`` in ``table``. A name the guest-OS table
+    lists with no product (one that covers several releases) keeps the first
+    answer, so it is never graded on a guess.
+    """
+    first = support(table, "os", os_name, on)
+    if first.get("line") or first.get("why", "").startswith("more than one"):
+        return first
+    entry = guest_entry(guests or {}, os_name)
+    if entry.get("windows") and on:
+        found = lifecycle.windows_product_support(windows or {}, str(entry["windows"]),
+                                                  date.fromisoformat(on))
+        if found is None:
+            return {**first, "why": f"no Windows lifecycle row names {entry['windows']}"}
+        return {"band": found["band"], "condition": found["condition"],
+                "until": found["holds_until"], "line": f"windows-lifecycle: {found['product']}",
+                "why": "", "urls": ""}
+    if entry.get("product"):
+        return support(table, str(entry.get("kind") or "os"), str(entry["product"]), on,
+                       str(entry.get("version") or ""))
+    return first
 
 
 def support_sentence(sup: dict, on: str) -> str:
@@ -571,6 +658,8 @@ def _site_rows(site: str, members: Rows, source_name: str, stamp: str,
 
 def _guest_os_rows(machines: dict[str, Rows], source_name: str, stamp: str, dates_text: str,
                    table: dict) -> list[CryptoAsset]:
+    guests = config.load_guest_os_products()
+    windows = config.load_windows_lifecycle()
     total = sum(len(m) for m in machines.values())
     by_os: dict[str, list[tuple[str, dict[str, str]]]] = {}
     for site, entries in machines.items():
@@ -581,7 +670,7 @@ def _guest_os_rows(machines: dict[str, Rows], source_name: str, stamp: str, date
         n = len(members)
         on = sum(_on(r) for _s, r in members)
         sites = Counter(s for s, _r in members)
-        sup = support(table, "os", os_name, stamp)
+        sup = guest_os_support(table, os_name, stamp, guests, windows)
         rows.append(_asset(
             name=f"vSphere guest OS {os_name}", role=roles.virtual_guest_os_population(n),
             data_state="platform-integrity", protocol="firmware", source_name=source_name,

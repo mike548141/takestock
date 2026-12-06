@@ -969,6 +969,7 @@ plugins:
 | `vmware` | `general` | A CSV of vSphere VM Encryption and vSAN encryption state, one row per virtual machine or vSAN cluster, written with PowerCLI | none: name it with `input:` |
 | `rvtools` | `general` | RVTools workbooks: virtual machines' firmware and secure boot, configured guest types and ESXi versions (no encryption data) | none: name a workbook or a folder with `input:` |
 | `vsphere_lists` | `general` | The vSphere Client's exported lists of virtual machines, hosts and datastores: VM encryption, virtual TPM, virtualisation-based security, guest types, ESXi versions, host certificate expiry and what backs each datastore | none: name the folder with `input:` |
+| `openshift_export` | `general` | Plain `oc get` exports of OpenShift clusters: each cluster's release and the products in its running container images, with their support status | none: name the folder with `input:` |
 | `entra_signins` | `general` | Microsoft Entra interactive sign-in logs with the directory role assignments: whether each role was used, single-factor sign-ins, applications outside Conditional Access, legacy flows and clients | none: name it with `input:` |
 | `entra_auth_methods` | `general` | Microsoft Entra sign-in logs' authentication details: the mix of sign-in checks, phishing-resistant or not, and app passwords | none: name it with `input:` |
 | `entra_workload_signins` | `general` | Microsoft Entra application, managed identity and non-interactive sign-in logs: applications signing in with a client secret, legacy clients | none: name it with `input:` |
@@ -1535,7 +1536,13 @@ key provider before you can add a vTPM").
 **Support status** is looked up in a software lifecycle table in the format
 of `data/software-lifecycle.yaml`, by the guest type (kind `os`) or by
 `VMware ESXi <version>` (kind `hypervisor`), exact matches only, on the
-export's date. The bundled table is used unless `settings:` names another:
+export's date. A guest type no line matches by its own name is looked up
+again through `data/guest-os-products.yaml`, which gives each guest type a
+short display name and, where it names exactly one release line, the product:
+a Windows Server release (graded against `data/windows-lifecycle.yaml`) or a
+product and version in the software lifecycle table. A guest type that covers
+several releases ("Oracle Linux 4/5/6/7", "Other 3.x or later Linux") is never
+graded. The bundled table is used unless `settings:` names another:
 
 ```yaml
 plugins:
@@ -1592,6 +1599,85 @@ input, or none of the three lists in the folder, nothing is written.
 **Cannot see.** The key provider setting itself; which datastore holds which
 machine's disks; whether any storage encrypts; anything inside a guest; and a
 host certificate's key, algorithm and issuer.
+
+### `openshift_export`
+
+**Reads** the plain text `oc get` prints, saved to files, for one or more
+OpenShift clusters. Nothing contacts a cluster. The input is a folder holding
+one set of files per cluster, each named `<cluster>-<kind>.txt`; the cluster
+label is the file name's, never anything inside the files.
+
+| File | Holds the output of |
+|---|---|
+| `<cluster>-cluster.txt` | the API server's URL on the first line, then `oc get clusterversion` |
+| `<cluster>-nodes.txt` | `oc get nodes -o wide` |
+| `<cluster>-node-sizes.txt` | `oc get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.capacity.cpu,MEMORY:.status.capacity.memory,OS:.status.nodeInfo.operatingSystem` |
+| `<cluster>-pods.txt` | `oc get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,STATUS:.status.phase,NODE:.spec.nodeName,OWNER:.metadata.ownerReferences[0].name,CONTAINERS:.spec.containers[*].name,IMAGES:.spec.containers[*].image,DIGESTS:.status.containerStatuses[*].imageID,STATUSNAMES:.status.containerStatuses[*].name`; the last column is optional (see *Digests*) |
+| `<cluster>-workloads.txt` | `oc get deployment,deploymentconfig,statefulset,daemonset,cronjob -A -o wide` |
+| `<cluster>-routes.txt` | `oc get route -A` |
+| `<cluster>-services.txt` | `oc get svc -A` |
+| `<cluster>-operators.txt` | `oc get subscriptions -A` |
+
+`oc` prints fixed-width tables, and each is read by its heading: a run of
+words separated by single spaces is one column, and each row is cut where the
+heading's columns start. The workloads file holds one table per kind,
+separated by blank lines. A file that is missing is listed in a coverage gap.
+
+**The reading.** Per cluster: the API URL and release; the nodes, with sizes,
+roles and OS image; every namespace a workload or a pod is in; the workloads,
+with kind, namespace, readiness and images; the pods, each matched to its
+workload (the pod's owner equals the workload's name or starts with
+`<name>-`, the longest name winning; a pod no workload owns stays under its
+namespace); the containers, with each image reference split into registry,
+repository, tag and digest; and the routes, services and operator
+subscriptions as rows. A deploymentconfig's table names no image, so its
+images are read from the running pods of its current revision (owner
+`<name>-<revision>`).
+
+**Digests.** `CONTAINERS` and `IMAGES` follow the pod spec's container order,
+but `DIGESTS` follows the container statuses, which the kubelet lists by
+container name, and a container with no status yet has no entry; the two
+lists cannot be paired by position. A running digest is given to a container
+by name, through the optional `STATUSNAMES` column, or when the pod has
+exactly one container. Any other digest is kept with the pod, unpaired
+(`digests`), rather than guessed onto a container.
+
+`openshift_export.read_folder` returns the reading as
+dicts, `openshift_export.register` gives one row per cluster, workload and
+distinct image, and `python3 -m takestock.readers.openshift_export <folder>`
+prints the reading as JSON.
+
+**Rows.**
+
+| Row | Verdict | Flags |
+|---|---|---|
+| `OpenShift cluster <cluster>`, its release with its support status | `n/a` | `openshift-nodes:<n>` |
+| `Container image <repository>:<tag>`, for each image a *running* pod uses and the image table names, read as a product and version with its support status; an image only stopped, finished or pending pods use gets no row | `n/a` | `container-image-census:<running pods>` |
+| `OpenShift exports scope` | `n/a` | `scope-openshift-export` |
+
+**Images.** `data/container-images.yaml` maps public image repositories
+(cert-manager, Grafana, Jenkins, SonarQube, PostgreSQL, Redis, RabbitMQ,
+Keycloak, Python, Node.js, the Red Hat Universal Base Images and OpenShift's
+own release and component images) to a product, the version taken from the
+tag or from the repository's name. An image it does not name, or one
+referenced by digest alone, is not graded. **Support status** is looked up in
+the software lifecycle table by product and version, exact matches only, on
+the export's date, as `vsphere_lists` does; `settings: {lifecycle: ...}`
+names another table.
+
+**Dates.** The exports carry no date, so every row is dated by the oldest
+file's modification date.
+
+**Coverage gaps.** Files missing for a cluster; a lifecycle table named in
+`settings:` that cannot be read. With no input, or no export files in the
+folder, nothing is written.
+
+**Cannot see.** What runs inside a container, the contents of an image and
+its known vulnerabilities, network policy, secrets, and any cluster no file
+was saved for.
+
+The vSphere lists and this reading can also be drawn as estate-map boxes:
+see [`ESTATE-BOXES.md`](ESTATE-BOXES.md).
 
 ### The Microsoft Entra readers
 

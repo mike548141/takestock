@@ -1,0 +1,2 @@
+NAMESPACE               NAME           PACKAGE        SOURCE              CHANNEL
+cert-manager-operator   cert-manager   cert-manager   example-operators   stable-v1

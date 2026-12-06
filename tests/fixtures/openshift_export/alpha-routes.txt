@@ -1,0 +1,2 @@
+NAMESPACE   NAME   HOST/PORT                      PATH   SERVICES   PORT   TERMINATION     WILDCARD
+shop-web    web    shop.apps.alpha.example.test          web        http   edge/Redirect   None

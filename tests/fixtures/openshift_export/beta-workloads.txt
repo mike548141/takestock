@@ -1,0 +1,5 @@
+NAMESPACE   NAME                       READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                       SELECTOR
+identity    deployment.apps/keycloak   1/1     1            1           90d   keycloak     quay.example.test/keycloak/keycloak:22.0.5   app=keycloak
+
+NAMESPACE   NAME                     READY   AGE   CONTAINERS   IMAGES
+cache       statefulset.apps/redis   1/1     90d   redis        redis:7.2.77

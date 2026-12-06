@@ -371,6 +371,24 @@ def vsphere_lists_scope() -> str:
             "they cannot show")
 
 
+def container_platform_version(nodes: int) -> str:
+    """The release a container platform cluster runs."""
+    return (f"Which release a container platform cluster of {nodes} node(s) runs, the layer "
+            "every application on it depends on")
+
+
+def container_image_population(pods: int) -> str:
+    """The running pods using one container image."""
+    return (f"Which release of a product {pods} running pod(s) ship in their container image, "
+            "read from the image's name and tag")
+
+
+def openshift_export_scope() -> str:
+    """The scope row for a set of OpenShift command-line exports."""
+    return ("What the OpenShift command-line exports cover, when they were made, and what "
+            "they cannot show")
+
+
 def virtual_machine_boot_population(machines: int) -> str:
     """The powered-on virtual machines with one firmware and secure-boot state."""
     return (f"How {machines} virtual machine(s) start: whether their firmware checks what "

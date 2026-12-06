@@ -191,6 +191,16 @@ class SoftwareLifecycleTest(unittest.TestCase):
             ("library", "openssl", "3.0.0", "openssl-3.0"),
             ("hypervisor", "VMware ESXi 8.0 Update 1", "", "esxi-8.0"),
             ("application", "VMware vCenter Server 7.0.0", "", "vcenter-7.0"),
+            ("application", "Red Hat OpenShift Container Platform", "4.16.9", "openshift-4.16"),
+            ("application", "OpenShift 4.12", "", "openshift-4.12"),
+            ("application", "cert-manager", "1.14.4", "cert-manager-1.14"),
+            ("application", "Grafana", "11.3.77", "grafana-11.3"),
+            ("application", "Jenkins", "2.462.3", "jenkins-lts-2.462"),
+            ("application", "SonarQube Server", "2025.1.77", "sonarqube-server-2025.1"),
+            ("application", "SonarQube Server", "9.9.77", "sonarqube-server-9"),
+            ("application", "Redis", "7.2.77", "redis-7.2"),
+            ("application", "RabbitMQ", "3.13.77", "rabbitmq-3.13"),
+            ("application", "Keycloak", "26.0.77", "keycloak-26.0"),
         ]
         for kind, product, version, expected in cases:
             with self.subTest(product=product, version=version):
@@ -202,10 +212,61 @@ class SoftwareLifecycleTest(unittest.TestCase):
             ("application", "Red Hat Enterprise Linux 8", ""),  # wrong kind
             ("application", "Python 3.1", ""),     # 3.1 is not 3.12
             ("application", "nginx 1.26.0", ""),   # no published end date, so not in the table
+            ("application", "Jenkins", "2.462"),   # a weekly release, not an LTS baseline
+            ("application", "SonarQube Server", "25.1.77"),  # a community build, not a server line
         ]
         for kind, product, version in cases:
             with self.subTest(product=product):
                 self.assertEqual(matching_lines(self.data, kind, product, version), [])
+
+
+class ContainerImagesTest(unittest.TestCase):
+    def test_every_product_is_one_the_lifecycle_table_grades(self) -> None:
+        lifecycle = load_yaml("software-lifecycle.yaml")
+        data = load_yaml("container-images.yaml")
+        self.assertEqual(data["schema"], 1)
+        for entry in data["images"]:
+            with self.subTest(match=entry["match"]):
+                rx = re.compile(entry["match"])
+                self.assertIn(entry["kind"], KINDS)
+                self.assertIn(entry.get("version", "tag"), {"tag", "repository"})
+                if entry.get("version") == "repository":
+                    self.assertIn("version", rx.groupindex)
+                self.assertTrue(any(matching_lines(lifecycle, entry["kind"], entry["product"], v)
+                                    for v in ("1", "2", "3", "4", "4.16", "8", "9", "15", "16",
+                                              "20", "1.14", "11.3", "2.462.1", "7.2", "3.13",
+                                              "26.0", "2025.1", "3.12")), entry["product"])
+
+
+class GuestOsProductsTest(unittest.TestCase):
+    def test_each_named_product_grades_to_exactly_one_line(self) -> None:
+        lifecycle = load_yaml("software-lifecycle.yaml")
+        windows = {r["product"] for r in load_yaml("windows-lifecycle.yaml")["windows_server"]}
+        data = load_yaml("guest-os-products.yaml")
+        names = [g["name"] for g in data["guests"]]
+        self.assertEqual(len(names), len(set(names)))
+        for g in data["guests"]:
+            with self.subTest(name=g["name"]):
+                self.assertTrue(g["display"])
+                self.assertFalse("windows" in g and "product" in g)
+                if "windows" in g:
+                    self.assertIn(g["windows"], windows)
+                if "product" in g:
+                    self.assertEqual(len(matching_lines(lifecycle, g.get("kind", "os"), g["product"],
+                                                        g["version"])), 1)
+
+
+class ServerModelsTest(unittest.TestCase):
+    def test_rows_are_well_formed_and_no_date_is_unsourced(self) -> None:
+        data = load_yaml("server-models.yaml")
+        ids = [m["id"] for m in data["models"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        for m in data["models"]:
+            with self.subTest(model=m["model"]):
+                self.assertTrue(m["maker"] and m["name"] and m["note"])
+                if "eos" in m:
+                    date.fromisoformat(m["eos"])
+                    self.assertTrue(m["source"]["url"].startswith("https://"))
 
 
 class DaemonDictionaryTest(unittest.TestCase):

@@ -1,0 +1,6 @@
+﻿"Name","State","Status","Guest OS","Host","Cluster","CPUs","Memory Size","IP Address","DNS Name","Notes","Managed By","SRM-com.vmware.vcDr:::protected"
+"app-prd-01","Powered Off","Normal","Microsoft Windows Server 2019 (64-bit)","esx-b1.example.test","Cluster-C","4","16 GB","","","","VMware Site Recovery Manager",""
+"app-tst-01","Powered Off","Normal","Microsoft Windows Server 2019 (64-bit)","esx-b1.example.test","Cluster-C","4","16 GB","","","","",""
+"web-prd-02","Powered On","Normal","Red Hat Enterprise Linux 9 (64-bit)","esx-b2.example.test","","4","16 GB","","","","",""
+"beta-cp-01","Powered On","Normal","Other 3.x or later Linux (64-bit)","esx-b1.example.test","Cluster-C","8","32 GB","","","","",""
+"alpha-cp-01","Powered Off","Normal","Other 3.x or later Linux (64-bit)","esx-b1.example.test","Cluster-C","8","32 GB","","","","",""

@@ -1,0 +1,3 @@
+NAMESPACE   NAME   TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
+shop-web    web    ClusterIP   192.0.2.50   <none>        80/TCP    30d
+shop-data   db     ClusterIP   None         <none>        54/TCP    30d

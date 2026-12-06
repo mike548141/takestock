@@ -335,6 +335,21 @@ def load_software_lifecycle() -> dict:
     return _optional_yaml("software-lifecycle.yaml")
 
 
+def load_container_images() -> dict:
+    """Container image repositories and the product and version each ships; {} when absent."""
+    return _optional_yaml("container-images.yaml")
+
+
+def load_guest_os_products() -> dict:
+    """vSphere guest operating system names and the product each names; {} when absent."""
+    return _optional_yaml("guest-os-products.yaml")
+
+
+def load_server_models() -> dict:
+    """Server hardware models and what is known of each one's end of support; {} when absent."""
+    return _optional_yaml("server-models.yaml")
+
+
 def _csv_rows(f) -> csv.DictReader:
     """Rows of a data CSV; lines starting with ``#`` are comments and are skipped."""
     return csv.DictReader(line for line in f if not line.lstrip().startswith("#"))

@@ -1,0 +1,17 @@
+NAMESPACE                NAME                           READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                                                    SELECTOR
+shop-web                 deployment.apps/web            2/2     2            2           30d   web,proxy    registry.example.test/shop/web:1.4,registry.example.test/shop/proxy:2.1   app=web
+shop-web                 deployment.apps/web-api        1/1     1            1           30d   api          registry.example.test/shop/web-api:1.4                                    app=web-api
+monitoring               deployment.apps/grafana        1/1     1            1           30d   grafana      grafana/grafana:11.3.77                                                   app=grafana
+openshift-cert-manager   deployment.apps/cert-manager   1/1     1            1           30d   controller   registry.example.test/jetstack/cert-manager-controller:v1.14.4            app=cert-manager
+
+NAMESPACE   NAME                                        REVISION   DESIRED   CURRENT   TRIGGERED BY
+legacy      deploymentconfig.apps.openshift.io/ledger   3          1         1         config,image(ledger:latest)
+
+NAMESPACE   NAME                  READY   AGE   CONTAINERS   IMAGES
+shop-data   statefulset.apps/db   1/1     30d   postgres     postgres:15.6-alpine
+
+NAMESPACE    NAME                   DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE   CONTAINERS   IMAGES                                SELECTOR
+ops-agents   daemonset.apps/agent   2         2         2       2            2           <none>          30d   agent        registry.example.test/ops/agent:3.2   app=agent
+
+NAMESPACE   NAME                    SCHEDULE    TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE   CONTAINERS   IMAGES                                  SELECTOR
+shop-web    cronjob.batch/nightly   0 2 * * *   <none>     False     0        5h              30d   report       registry.example.test/shop/report:1.0   <none>

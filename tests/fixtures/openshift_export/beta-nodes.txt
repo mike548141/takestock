@@ -1,0 +1,2 @@
+NAME                      STATUS   ROLES                         AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                              KERNEL-VERSION        CONTAINER-RUNTIME
+beta-cp-01.example.test   Ready    control-plane,master,worker   90d   v1.25.77  192.0.2.21    <none>        Red Hat Enterprise Linux CoreOS 8.6   4.18.77-3.el8.x86_64  cri-o://1.25.77

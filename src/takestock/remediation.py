@@ -526,6 +526,7 @@ SOURCE_LABEL: dict[str, str] = {
     "m365_bitlocker": "Microsoft 365 BitLocker recovery-key escrow",
     "mail_transport": "Exchange Online per-message transport encryption",
     "netdev": "network and out-of-band equipment configuration",
+    "openshift_export": "OpenShift cluster exports of nodes, workloads and container images",
     "oracle_tde": "Oracle database encryption-at-rest export",
     "plaintext_scan": "unencrypted-port check",
     "rdp_scan": "remote desktop security-layer scan",

@@ -1,0 +1,4 @@
+﻿"Name","State","Status","Cluster","Manufacturer","Model","CPU Cores","Memory Size","Uptime","Version","Certificate Valid To"
+"esx-a1.example.test","Connected","Normal","Cluster-A","Dell Inc.","PowerEdge R650","32","96 GB","40 days","7.0.77","Mar 4, 2031 10:15 AM"
+"esx-a2.example.test","Connected","Normal","Cluster-A","HPE","ProLiant DL360 Gen11","32","96 GB","40 days","7.0.77","Mar 4, 2031 10:15 AM"
+"esx-a3.example.test","Connected","Normal","Cluster-B","Dell Inc.","PowerEdge R760","32","96 GB","12 days","8.0.77","Mar 4, 2031 10:15 AM"

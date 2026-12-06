@@ -1,0 +1,3 @@
+﻿"Name","State","Status","Cluster","CPU Cores","Memory Size","Uptime","Version","Certificate Valid To"
+"esx-b1.example.test","Connected","Normal","Cluster-C","32","96 GB","40 days","8.0.77","Mar 4, 2031 10:15 AM"
+"esx-b2.example.test","Connected","Normal","","16","64 GB","40 days","8.0.77","Mar 4, 2031 10:15 AM"

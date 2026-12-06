@@ -9,6 +9,47 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **The `openshift_export` reader reads plain `oc get` exports.** A folder of
+  `<cluster>-<kind>.txt` files (cluster version, nodes, node sizes, pods,
+  workloads, routes, services, operator subscriptions) is read without
+  contacting a cluster: fixed-width tables cut at their headings, namespaces
+  taken from workloads and pods together, each pod matched to the workload
+  that owns it (longest name wins), a deploymentconfig's images read from its
+  current revision's running pods, and every image reference split into
+  registry, repository, tag and digest. It writes a row per cluster with its
+  release's support status, a row per container image a running pod uses
+  that the new image table names, with the product's support status, and a
+  scope row. A running digest is paired with its container by name (an
+  optional `STATUSNAMES` column), never by position, and is otherwise kept
+  with the pod unpaired.
+  `openshift_export.read_folder` returns the reading as dicts,
+  `register` gives one row per cluster, workload and image, and
+  `python3 -m takestock.readers.openshift_export <folder>` prints it as JSON.
+  See `docs/COLLECTORS.md` § *openshift_export*.
+
+- **`takestock.estate_boxes.compose` turns an inventory into estate-map
+  boxes.** From the vSphere Client's virtual machine and host lists, an
+  optional OpenShift reading and a caller's declaration of every name, label
+  and rule, it returns boxes by place and layer: machines in environment
+  sections and groups (split by zone when a group spans zones), recovery
+  copies, OpenShift clusters with their nodes and, at their home, namespaces,
+  workloads, pods and containers, and a physical view of hosts with each
+  machine and pod linked to its other drawing. With an empty declaration it
+  names nothing that is not in the exports. See `docs/ESTATE-BOXES.md`.
+
+- **Three bundled tables:** `data/container-images.yaml` (public image
+  repositories to a product and version), `data/guest-os-products.yaml`
+  (vSphere guest type names to a display name and, where the name identifies
+  one release or releases with the same support dates, a product) and `data/server-models.yaml` (common server models
+  to an id and display name; no maker's end-of-support date is recorded yet,
+  and each row says so). `config.load_container_images`,
+  `load_guest_os_products` and `load_server_models` read them.
+
+- **The software lifecycle table covers more products:** Red Hat OpenShift
+  Container Platform, cert-manager, Grafana, Jenkins long-term support
+  baselines, SonarQube Server, Redis, RabbitMQ and Keycloak, from
+  endoflife.date.
+
 - **`takestock mailpath` marks a route that is no longer in use.** A mail
   system in the catalogue or an overlay may carry `in_use_until`, the last
   day it carried mail, and `replaced_by`, the system that took over. Each
@@ -928,6 +969,16 @@ command line or a file format, and its entry says how.
   optional `detail`, which a newer source's `cannot_see` is compared with.
 
 ### Changed
+
+- **`vsphere_lists` grades more guest types.** A guest type no lifecycle line
+  matches by its own name is looked up again through
+  `data/guest-os-products.yaml`, so a Windows Server guest type is graded
+  against the Windows lifecycle table. A guest type that covers several
+  releases is still never graded. `vsphere_lists.support` takes an optional
+  version; `guest_os_support`, `guest_display`, `read_folder`,
+  `is_placeholder` and `powered_on` are new, and
+  `lifecycle.windows_product_support` gives a Windows Server or LTSC
+  release's band on a date.
 
 - **An IP plan site's `status` defaults to `live`, not `in use`**, and is one
   of the lifecycle states. A plan file that writes `in use` is read as
