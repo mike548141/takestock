@@ -55,6 +55,14 @@ command line or a file format, and its entry says how.
   namespaces no longer share a box, and a deploymentconfig reads its images
   only from its own namespace's pods. A workload reading carries its `age`.
 
+- **Estate boxes word both sides of a linked pair, and count bare pods.**
+  Each box of an `alt` pair now carries `view`: `physical` on the copy in the
+  physical layer, `logical` on the box it copies, so a renderer can word the
+  link for its direction. A namespace's `workloads` field counts what the
+  namespace box holds, so a running pod no workload owns, drawn on its own,
+  counts as a workload of its own and a namespace of bare pods no longer
+  reads "0 workloads"; the new `bare_pods` field counts those pods alone.
+
 - **Three bundled tables:** `data/container-images.yaml` (public image
   repositories to a product and version), `data/guest-os-products.yaml`
   (vSphere guest type names to a display name and, where the name identifies

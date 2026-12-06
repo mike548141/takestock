@@ -191,22 +191,33 @@ def test_the_physical_view_links_both_ways(out):
     assert ids["host/esx-a2"]["sub"] == "HPE ProLiant DL360 Gen11"
     assert ["Virtual machines", "4"] in host["facts"]
     copy = ids["phys/north/app-prd-01"]
-    assert (copy["alt"], copy["envTag"]) == ("vm/SiteA/app-prd-01", "prod")
-    assert ids["vm/SiteA/app-prd-01"]["alt"] == "phys/north/app-prd-01"
+    assert (copy["alt"], copy["view"], copy["envTag"]) == ("vm/SiteA/app-prd-01", "physical", "prod")
+    vm = ids["vm/SiteA/app-prd-01"]
+    assert (vm["alt"], vm["view"]) == ("phys/north/app-prd-01", "logical")
     group = ids["phys/north/esx-a1/alpha"]
     assert [c["id"] for c in group["children"]] == ["phys/north/alpha-cp-01",
                                                     "phys/north/alpha-inf-01"]
     pod_copy = ids["phys/north/pod/alpha/monitoring/grafana-7b8c9-aaaaa"]
-    assert pod_copy["alt"] == "pod/alpha/monitoring/grafana-7b8c9-aaaaa"
-    assert ids["pod/alpha/monitoring/grafana-7b8c9-aaaaa"]["alt"] == pod_copy["id"]
+    assert (pod_copy["alt"], pod_copy["view"]) == ("pod/alpha/monitoring/grafana-7b8c9-aaaaa",
+                                                   "physical")
+    pod = ids["pod/alpha/monitoring/grafana-7b8c9-aaaaa"]
+    assert (pod["alt"], pod["view"]) == (pod_copy["id"], "logical")
     assert ids["phys/north/alpha-inf-01/openshift-cert-manager"]["label"] == "cert-manager"
     south = ids["host/esx-b1"]
     assert south["sub"] == "HPE ProLiant DL380 Gen11"
     assert ids["hw/south/standalone"]["zone"] == "solo"
     assert "No end-of-support date" in out["software"]["hw-hpe-proliant-dl380-gen11"]["note"]
+    opposite = {"physical": "logical", "logical": "physical"}
+    pairs = 0
     for b in ids.values():
         if b.get("alt"):
             assert b["alt"] in ids, b["id"]
+            assert ids[b["alt"]]["view"] == opposite[b["view"]], b["id"]
+            assert b["id"].startswith("phys/") == (b["view"] == "physical"), b["id"]
+            pairs += 1
+        else:
+            assert "view" not in b, b["id"]
+    assert pairs
 
 
 def test_an_empty_declaration_names_nothing_of_its_own(inputs):
@@ -321,7 +332,8 @@ def test_sub_templates_leave_out_a_part_whose_fields_are_empty(templated):
     assert templated["alpha@north"]["sub"] == "alpha · Release 4 · exported"
     assert templated["beta@south"]["sub"] == "beta · exported"          # declares no release
     assert templated["alpha@north/apps/platform"]["sub"] == "1 namespace"
-    assert templated["alpha/shop-web"]["sub"] == "3 workload(s), 4 running"
+    assert templated["alpha/shop-web"]["sub"] == "4 workload(s), 4 running"
+    assert templated["alpha/scratch"]["sub"] == "1 workload(s), 1 running"
     assert templated["alpha/shop-web/web"]["sub"] == "web:1.4 · 2 pods"
     assert templated["alpha/shop-web/web-api"]["sub"] == "API · web-api:1.4 · 1 pod"
     assert templated["pod/alpha/shop-web/web-6d4f8-abcde"]["sub"] == "2 containers · on alpha-wk-01"
@@ -422,6 +434,29 @@ def test_pods_of_one_name_in_two_namespaces_stay_apart(inputs, tmp_path):
         (pod,) = ids[f"beta/{ns}/redis"]["children"]
         assert pod["id"] == f"pod/beta/{ns}/redis-0"
         assert pod["children"][0]["sub"] == tag
+
+
+def test_pods_no_workload_owns_count_as_workloads_of_their_own(inputs, tmp_path):
+    rows = {
+        "workloads": ["NAMESPACE   NAME                    READY   AGE   CONTAINERS   IMAGES",
+                      "cache       statefulset.apps/kv     1/1     9d    kv           kv:7.1"],
+        "pods": ["NAMESPACE   POD       STATUS      NODE         OWNER    CONTAINERS   IMAGES",
+                 "cache       kv-0      Running     beta-cp-01   kv       kv           kv:7.1",
+                 "tools       shell-a   Running     beta-cp-01   <none>   shell        shell:1.2",
+                 "tools       shell-b   Running     beta-cp-01   <none>   shell        shell:1.2",
+                 "tools       shell-c   Completed   beta-cp-01   <none>   shell        shell:1.2"]}
+    for kind, lines in rows.items():
+        (tmp_path / f"beta-{kind}.txt").write_text("\n".join(lines) + "\n")
+    reading = openshift_export.read_folder(tmp_path)
+    decl = {**DECLARATION, "subs": {
+        "namespace": ["{workloads:workload|workloads}", "{bare_pods} on their own",
+                      "{pods} running"]}}
+    ids = _index(estate_boxes.compose(inputs[0], reading, decl))
+    tools = ids["beta/tools"]
+    assert [c["id"] for c in tools["children"]] == ["pod/beta/tools/shell-a",
+                                                    "pod/beta/tools/shell-b"]
+    assert tools["sub"] == "2 workloads · 2 on their own · 2 running"
+    assert ids["beta/cache"]["sub"] == "1 workload · 0 on their own · 1 running"
 
 
 def test_a_template_naming_an_unknown_field_or_kind_is_refused(inputs):

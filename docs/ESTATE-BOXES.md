@@ -32,7 +32,8 @@ A caller drops each place's layers into the places of its own estate model.
 Every box has an `id` and a `label`, and may carry `sub`, `kindLabel`,
 `facts` (name and value pairs), `sw` (software ids), `src`, `prov`, `off`
 (powered off), `env`, `envTag`, `zone`, `role`, `fate`, `icon`, `alt` (the
-id of the same thing drawn elsewhere) and `children`. An environment section
+id of the same thing drawn elsewhere), `view` (which side of an `alt` pair
+the box is) and `children`. An environment section
 is a box with `kind: "env"`.
 
 ## The declaration
@@ -159,7 +160,7 @@ sources:
 | Namespace group | `<cluster id>@<place>/apps/<group>` | the apps box |
 | Namespace | `<cluster id>/<namespace>` | its group |
 | Workload | `<cluster id>/<namespace>/<workload>` | its namespace |
-| Running pod | `pod/<cluster id>/<namespace>/<pod>` | its workload, or its namespace when no workload owns it |
+| Running pod | `pod/<cluster id>/<namespace>/<pod>` | its workload, or its namespace when no workload owns it (it then counts as a workload of its own) |
 | Container | `ctr/<cluster id>/<namespace>/<pod>/<container>` | its pod |
 | Host cluster | `hw/<place>/<slug of cluster>` | physical |
 | Host | `host/<short name>` | its host cluster |
@@ -177,7 +178,13 @@ put in the recovery environment and tagged with it; its workloads are drawn
 only at its home.
 
 **The two views of one thing.** A machine's box and its copy on a host, and a
-pod's box and its copy on a node, name each other in `alt`.
+pod's box and its copy on a node, name each other in `alt`. Each side also
+says which it is in `view`: `physical` on the copy in the physical layer (where
+the thing runs), `logical` on the box it copies (where it is used). A renderer
+can then word the link for its direction, "show where it runs" from the
+logical side and "show it where it is used" from the physical one. No
+declaration key is needed: the composer knows which side it drew in the
+physical layer.
 
 **Facts.** A machine: hostname, operating system (the guest type's display
 name from `data/guest-os-products.yaml`), power, CPUs and memory, host,
@@ -232,7 +239,7 @@ mistake is never drawn as a blank.
 | `nodes` | those of `cluster`, and `n` (nodes), `off` (`TEXT["all_off"]` when every node is powered off) |
 | `apps` | those of `cluster`, and `cluster` (its label), `pods`, `namespaces` (counts) |
 | `ns_group` | `label`, `n` (namespaces), `pods` |
-| `namespace` | `name`, `label`, `full_name` (the name, when the label strips a prefix), `workloads`, `pods` |
+| `namespace` | `name`, `label`, `full_name` (the name, when the label strips a prefix), `workloads` (the boxes it holds: its workloads, and each running pod no workload owns, which is drawn as a workload of its own), `bare_pods` (those pods alone), `pods` (running) |
 | `workload` | `name`, `label`, `full_name`, `kind`, `kind_label`, `role`, `ready`, `revision`, `age`, `schedule`, `image` (the first), `image_short` (its last path segment without a digest), `images`, `pods` (running), `namespace` |
 | `pod` | `name`, `status`, `node`, `node_short`, `owner`, `namespace`, `workload`, `containers` (count) |
 | `container` | `name`, `image`, `image_short`, `registry`, `repository`, `tag`, `digest`, `pod`, `namespace` |

@@ -93,14 +93,17 @@ to be put into the layers of the places a picture draws:
   (``<cluster id>@<place>/apps/<group>``), namespaces (``<cluster id>/<ns>``),
   workloads (``<cluster id>/<ns>/<workload>``), their running pods
   (``pod/<cluster id>/<ns>/<pod>``) and containers
-  (``ctr/<cluster id>/<ns>/<pod>/<container>``); pods no workload owns sit under
-  their namespace.
+  (``ctr/<cluster id>/<ns>/<pod>/<container>``); a running pod no workload owns
+  sits under its namespace and counts as a workload of its own.
 * *Physical layer*: per vSphere cluster a box (``hw/<place>/<slug>``) of its
   hosts (``host/<short name>``); in each host a copy of every machine on it
   (``phys/<place>/<name>``, its ``alt`` the machine's box and back), the
   OpenShift nodes grouped by cluster (``phys/<place>/<host>/<cluster id>``),
   and on each node of an exported cluster its pods by namespace
   (``phys/<place>/<node>/<ns>``, pods ``phys/<place>/pod/<cluster id>/<ns>/<pod>``).
+  Both sides of each ``alt`` pair carry ``view``: ``physical`` on the copy in
+  this layer, ``logical`` on the box it copies, so a renderer can word each
+  direction of the link.
 * Environment sections are ``env/<place>/<layer>/<env>``.
 
 **Software ids.** A machine cites its guest type's lifecycle line (from
@@ -690,7 +693,7 @@ class _Composer:
         if vm["zone"]:
             box["zone"] = vm["zone"]["id"]
         if vm["phys"]:
-            box["alt"] = vm["phys"]
+            box["alt"], box["view"] = vm["phys"], "logical"
         return self.stamp(self.dress(box, kind, f), "vm")
 
     def sw_for_vm(self, os_name: str) -> list[str]:
@@ -967,14 +970,16 @@ class _Composer:
         t = self.text
         workloads = [w for w in export["workloads"] if w["namespace"] == ns]
         children = [self.workload_box(cid, w, pods) for w in workloads]
-        for name in export["unowned"].get(ns, []):
-            if pods[(ns, name)]["status"] == "Running":
-                children.append(self.pod_box(cid, pods[(ns, name)]))
+        bare = [self.pod_box(cid, pods[(ns, name)]) for name in export["unowned"].get(ns, [])
+                if pods[(ns, name)]["status"] == "Running"]
+        children += bare
         label = self.strip_label(ns)
         box = {"id": f"{cid}/{ns}", "label": label, "kindLabel": t["namespace_kind"],
                "facts": [[t["fact_namespace"], ns]], "children": children}
-        fields = {"name": ns, "label": label, "workloads": len(workloads), "pods": running,
-                  "full_name": ns if label != ns else ""}
+        # A running pod no workload owns is drawn on its own, so it counts as a
+        # workload of its own: the count is what the namespace box holds.
+        fields = {"name": ns, "label": label, "workloads": len(children), "bare_pods": len(bare),
+                  "pods": running, "full_name": ns if label != ns else ""}
         return self.stamp(self.dress(box, "namespace", fields), "namespace")
 
     def workload_box(self, cid: str, w: dict, pods: dict) -> Box:
@@ -1014,7 +1019,7 @@ class _Composer:
                     "children": [self.container_box(cid, p, c) for c in p["containers"]]}
         alt = self._pod_phys.get((cid, p["namespace"], p["name"]))
         if alt:
-            box["alt"] = alt
+            box["alt"], box["view"] = alt, "logical"
         fields = {"name": p["name"], "status": p["status"], "node": p["node"],
                   "node_short": short(p["node"]), "owner": p["owner"], "namespace": p["namespace"],
                   "workload": p.get("workload") or "", "containers": len(p["containers"])}
@@ -1140,7 +1145,7 @@ class _Composer:
 
     def copy_box(self, vm: dict) -> Box:
         box: Box = {"id": vm["phys"], "label": vm["name"], "kindLabel": self.text["copy_kind"],
-                    "alt": vm["id"], "envTag": vm["env"]}
+                    "alt": vm["id"], "view": "physical", "envTag": vm["env"]}
         if not vm["on"]:
             box["off"] = True
         return self._icon(self.stamp(box, "phys"), "node" if vm["os_cluster"] is not None else "vm")
@@ -1157,7 +1162,8 @@ class _Composer:
                 pid = f"phys/{place}/pod/{cid}/{p['namespace']}/{p['name']}"
                 kids.append(self._icon(self.stamp(
                     {"id": pid, "label": p["name"], "kindLabel": self.text["pod_kind"],
-                     "alt": f"pod/{cid}/{p['namespace']}/{p['name']}"}, "phys"), "pod"))
+                     "alt": f"pod/{cid}/{p['namespace']}/{p['name']}", "view": "physical"},
+                    "phys"), "pod"))
             out.append(self._icon(self.stamp(
                 {"id": f"phys/{place}/{node}/{ns}", "label": self.strip_label(ns),
                  "kindLabel": self.text["namespace_kind"],
