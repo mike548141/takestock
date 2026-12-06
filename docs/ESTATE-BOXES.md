@@ -66,10 +66,13 @@ groups:
   rules:                     # the first rule whose regular expression finds the name wins
     - {match: '^db-', group: db, layer: servers}
   defs:
-    db: {label: Databases, icon: database, sub: Order records, role: Keeps the orders}
+    db: {label: Databases, icon: db, sub: Order records, role: Keeps the orders,
+         sw: [widgets-orders], member_sw: [widgets-db-engine]}
   default: {group: other, layer: servers}
 notes:
   db-prd-01: Moves to new hosts next year
+guest_software:              # a guest type's software ids; the first rule that finds it wins
+  - {match: 'Windows Server 2019', sw: widgets-windows}
 openshift:
   clusters:
     - prefix: widgets-       # node machines' names start with this
@@ -82,6 +85,8 @@ openshift:
       role: Runs the shop
       fate: keep
       sw: openshift-4.16
+      node_sw: [widgets-node-os]   # its node machines cite this, not their guest type
+      release: Release 4     # any other scalar is a field its templates may name
   node_roles:
     - {match: '-cp-', role: control plane}
     - {match: '-wk-', role: worker}
@@ -94,16 +99,33 @@ openshift:
       shop: {label: Online shop, order: 1}
     default: apps
   strip_prefixes: [openshift-]
+  strip_min: 4               # strip only when at least 4 characters are left
+  hide_idle_namespaces: true
   component_roles: {web-api: Order API}
+  workload_kinds: {deploymentconfig: deploymentconfig (an older kind)}
   image_software:
     - {match: 'registry\.example\.test/shop/', sw: widgets-shop}
 hosts:
   models:
     - {match: '^esx-b', model: ProLiant DL380 Gen11}
   clusters:
-    Cluster-A: {label: Room A hosts, sub: Four hosts}
+    Cluster-A: {label: Room A hosts, sub: Four hosts, fate: Kept}
+  cluster_defaults: {fate: Replaced with the room}
+icons: {pod: box}
+subs:
+  vm: ["{note:.70}", "{os}"]
+  host: ["{model}", "ESXi {esxi}", "{vms:machine|machines}"]
+  workload: ["{role}", "{image_short}", "{pods:pod running|pods running}"]
+roles:
+  cluster_recovery: "A standby copy of {id}, kept at {site}"
+facts:
+  vm:
+    - [Name, "{name}"]
+    - [Cluster, "{cluster}", none (standalone host)]
+    - [Note, "{note}"]
 text:
   vm_kind: VM
+  running_on: "Running on the {cluster!l}"
 sources:
   vm: {src: [vSphere list export], prov: [vsphere-lists]}
 ```
@@ -114,10 +136,13 @@ sources:
 | `layers` | the layer ids for the `servers`, `software` and `physical` views |
 | `environments` | how a machine's environment is read from its name, the default, the environment recovery copies are drawn in, and labels and order for the sections |
 | `zones` | the zone each vSphere cluster's machines and hosts are drawn in, and the zone for hosts in no cluster |
-| `groups` | ordered rules from a machine's name to a group and a layer, each group's label, icon, sub, role and software ids, and the group for unmatched machines |
+| `groups` | ordered rules from a machine's name to a group and a layer, each group's label, icon, sub, role, software ids (`sw`, on the group's box) and software ids for each of its machines (`member_sw`), and the group for unmatched machines |
 | `notes` | a note per machine, shown in place of the list's `Notes` column |
-| `openshift` | the clusters (by node name prefix), node roles, namespace groups, prefixes stripped from namespace labels (the full name stays in the facts), a short role per workload name, and software ids by image |
-| `hosts` | a model per host name (where the host list has no `Model` column, or to override it), and labels per vSphere cluster |
+| `guest_software` | ordered rules from a machine's guest type (as vCenter prints it) to software ids; a guest type no rule finds is graded by the bundled tables |
+| `openshift` | the clusters (by node name prefix; `node_sw` replaces their nodes' guest-type ids), node roles, namespace groups, prefixes stripped from namespace and workload labels (`strip_min`: only when that many characters are left; the full name stays a field), whether to leave out namespaces with no running pod, a short role per workload name, a display name per workload kind, and software ids by image |
+| `hosts` | a model per host name (where the host list has no `Model` column, or to override it), and per vSphere cluster a label, sub, role, icon and fate, with `cluster_defaults` under them all |
+| `icons` | an icon name per kind of box, over the defaults in `ICONS` |
+| `subs`, `roles`, `facts` | templates per kind of box (below) |
 | `text` | any of the sentences and labels in `TEXT` |
 | `sources` | the `src` strings and `prov` ids stamped on each kind of box: `vm`, `group`, `cluster`, `nodes`, `apps`, `ns_group`, `namespace`, `workload`, `pod`, `container`, `hw`, `host`, `phys` |
 
@@ -134,13 +159,13 @@ sources:
 | Namespace group | `<cluster id>@<place>/apps/<group>` | the apps box |
 | Namespace | `<cluster id>/<namespace>` | its group |
 | Workload | `<cluster id>/<namespace>/<workload>` | its namespace |
-| Running pod | `pod/<cluster id>/<pod>` | its workload, or its namespace when no workload owns it |
-| Container | `ctr/<cluster id>/<pod>/<container>` | its pod |
+| Running pod | `pod/<cluster id>/<namespace>/<pod>` | its workload, or its namespace when no workload owns it |
+| Container | `ctr/<cluster id>/<namespace>/<pod>/<container>` | its pod |
 | Host cluster | `hw/<place>/<slug of cluster>` | physical |
 | Host | `host/<short name>` | its host cluster |
 | Machine on a host | `phys/<place>/<name>` | its host |
 | Nodes on a host, by cluster | `phys/<place>/<host>/<cluster id>` | the host |
-| Pods on a node, by namespace | `phys/<place>/<node>/<namespace>`, pods `phys/<place>/pod/<cluster id>/<pod>` | the node's copy |
+| Pods on a node, by namespace | `phys/<place>/<node>/<namespace>`, pods `phys/<place>/pod/<cluster id>/<namespace>/<pod>` | the node's copy |
 
 **Recovery copies.** A machine powered off at one site while a machine of the
 same name runs powered on at another is drawn in the recovery environment,
@@ -158,9 +183,10 @@ pod's box and its copy on a node, name each other in `alt`.
 name from `data/guest-os-products.yaml`), power, CPUs and memory, host,
 cluster, note, first IP address, Site Recovery Manager status where the list
 has the column, and why it is a recovery copy. A host: model, ESXi version,
-CPUs, memory, machine count, uptime and certificate expiry. A node machine of
-an exported cluster also says how many running pods the export schedules on
-it.
+CPUs, memory (the list's `Memory Size` column, or `Memory Size (MB)` or
+`(GB)`), machine count, uptime and certificate expiry. A node machine of an
+exported cluster also says how many running pods the export schedules on it.
+These are the defaults; a declaration's `facts` replaces them per kind.
 
 **Software.** The ids a box cites from the bundled tables come back under
 `software`: a guest type's line in `data/software-lifecycle.yaml` (or a
@@ -169,8 +195,55 @@ and model (`data/server-models.yaml`, which records no maker's date yet and
 says so in each entry's `note`), and the line a container image grades to
 (`data/container-images.yaml`). `eos` is the end of full support, `eol` the
 end of security fixes, and `ext` with `extNote` a paid extension. Ids a
-declaration names (a group's `sw`, a cluster's `sw`, `image_software`) are the
-caller's to define in its own model.
+declaration names (`guest_software`, a group's `sw` and `member_sw`, a
+cluster's `sw` and `node_sw`, `image_software`) are the caller's to define in
+its own model; a `guest_software` rule that finds a guest type replaces the
+tables' grading for it.
+
+## Templates
+
+`subs`, `roles` and `facts` are keyed by kind: `vm`, `node` (a cluster's node
+machine; it uses `vm`'s entry where it has none of its own), `group`,
+`cluster`, `cluster_recovery` (a cluster drawn away from its home; it uses
+`cluster`'s), `nodes`, `apps`, `ns_group`, `namespace`, `workload`, `pod`,
+`container`, `hw` and `host`. A kind with no entry keeps the default text
+described above. A group's, cluster's or host cluster's own `sub`, `role`
+and `icon` win over its kind's template, except on a recovery copy: where
+`cluster_recovery` declares a sub or role, that replaces the cluster's own.
+
+A template is Python's `str.format` over the box's fields, with two
+additions: `{label!l}` puts the first letter in lower case, and
+`{n:machine|machines}` writes a count and the singular or plural word.
+Field names follow `str.format`, so `{note:.70}` keeps the first 70
+characters and `{col[Memory Size]}` reads any column of the list row
+(heading case and spacing ignored). A template may also be a list of parts,
+joined by `TEXT["join"]` (` · `); a part is left out when every field it
+names is empty. A fact is `[label, template]`, left out when its value is
+empty, or `[label, template, shown when empty]`. A template naming a field
+the kind does not have stops `compose` with `TemplateError`, so a typing
+mistake is never drawn as a blank.
+
+| Kind | Fields |
+|---|---|
+| `vm` | `name`, `hostname`, `os` (display name), `guest` (as vCenter prints it), `power`, `state` (the list's own word), `cpus`, `memory`, `size`, `host`, `cluster`, `note` (on one line), `ip`, `srm`, `recovery`, `site`, `env`, `env_label`, `zone`, `col` |
+| `node` | those of `vm`, and `role`, `pods` (running pods the export schedules on it; empty when not exported), `platform` (its cluster's label), `platform_id` |
+| `group` | `label`, `n` (machines), `env`, `env_label`, `zone` |
+| `cluster`, `cluster_recovery` | every scalar the cluster's declaration gives (empty where another cluster gives it and this one does not), and `id`, `label`, `generation`, `version`, `api`, `home` and `site` (site labels), `pods`, `routes`, `operators` (counts, empty when not exported), `exported` (`TEXT["cluster_exported"]` or `["cluster_not_exported"]`), `recovery` |
+| `nodes` | those of `cluster`, and `n` (nodes), `off` (`TEXT["all_off"]` when every node is powered off) |
+| `apps` | those of `cluster`, and `cluster` (its label), `pods`, `namespaces` (counts) |
+| `ns_group` | `label`, `n` (namespaces), `pods` |
+| `namespace` | `name`, `label`, `full_name` (the name, when the label strips a prefix), `workloads`, `pods` |
+| `workload` | `name`, `label`, `full_name`, `kind`, `kind_label`, `role`, `ready`, `revision`, `age`, `schedule`, `image` (the first), `image_short` (its last path segment without a digest), `images`, `pods` (running), `namespace` |
+| `pod` | `name`, `status`, `node`, `node_short`, `owner`, `namespace`, `workload`, `containers` (count) |
+| `container` | `name`, `image`, `image_short`, `registry`, `repository`, `tag`, `digest`, `pod`, `namespace` |
+| `hw` | `cluster`, `label`, `n` (hosts), `site`, `zone` |
+| `host` | `name`, `model`, `esxi`, `cpus`, `memory`, `vms` (count), `uptime`, `cert`, `cluster`, `site`, `col` |
+
+**Icons.** By default a machine, node and nodes box is `vm`, a host and host
+cluster `host`, a cluster and its apps box `cluster`, a namespace `ns`, and a
+workload, pod and container `container`; a group and a namespace group have
+none unless their own definition or `icons` gives one. The physical view's copies take the
+icon of what they copy. These are generic names a renderer maps to pictures.
 
 **Cannot see.** Anything the exports do not hold: which machine runs which
 service (the declaration's groups say so), the network between them, and the

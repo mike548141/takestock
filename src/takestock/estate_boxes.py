@@ -36,26 +36,40 @@ to be put into the layers of the places a picture draws:
       rules:                  # first match on the machine name wins
         - {match: '^app-', group: app, layer: servers}
       defs:
-        app: {label: Applications, icon: app, sub: Web tier, role: Serves pages, sw: [example-sw]}
+        app: {label: Applications, icon: app, sub: Web tier, role: Serves pages, sw: [example-sw],
+              member_sw: [example-runtime]}   # sw on the group box, member_sw on each machine
       default: {group: other, layer: servers}
     notes: {app-prd-01: Replaced next year}
+    guest_software:           # a guest type's software ids; first match wins, else the tables
+      - {match: 'Windows Server 2019', sw: example-win}
     openshift:
       clusters:
         - {prefix: alpha-, id: alpha, label: Alpha platform, env: prod, home: north,
            generation: current, export: alpha, role: Runs the shop, fate: keep,
-           sw: openshift-4.16}
+           sw: openshift-4.16, node_sw: [example-node-os], release: Release 4}
       node_roles: [{match: '-cp-', role: control plane}, {match: '-wk-', role: worker}]
       namespace_groups:
         rules: [{prefix: openshift-, group: platform}, {match: '^shop-', group: shop}]
         defs: {platform: {label: Platform, icon: gear, role: Runs the cluster, order: 9}}
         default: apps
-      strip_prefixes: [openshift-]
+      strip_prefixes: [openshift-]  # from namespace and workload labels
+      strip_min: 4            # only when at least this many characters are left (default 1)
+      hide_idle_namespaces: true   # leave out a namespace with no running pod
       component_roles: {web-api: API}
+      workload_kinds: {deploymentconfig: deploymentconfig (an older kind)}
       image_software: [{match: 'registry\\.example\\.test/shop/', sw: example-shop}]
     hosts:
       models: [{match: '^esx-b', model: ProLiant DL380 Gen11, sw: example-hw}]
-      clusters: {Cluster-A: {label: Hall A hosts, sub: Four-node cluster}}
-    text: {vm_kind: VM}       # any key of TEXT
+      clusters: {Cluster-A: {label: Hall A hosts, sub: Four-node cluster, fate: Kept}}
+      cluster_defaults: {fate: Replaced with the room}   # under every host cluster's own keys
+    icons: {pod: box}         # per kind; see ICONS
+    subs:                     # per kind: a template, or a list of parts
+      vm: ["{note:.70}", "{os}"]
+      host: ["{model}", "ESXi {esxi}", "{vms:machine|machines}"]
+    roles: {cluster_recovery: "A standby copy of {id}"}
+    facts:                    # per kind: [label, template] or [label, template, if empty]
+      vm: [[Name, "{name}"], [Cluster, "{cluster}", none]]
+    text: {vm_kind: VM, running_on: "Running on the {cluster!l}"}   # any key of TEXT
     sources:                  # src strings and provenance ids, per box kind
       vm: {src: [vSphere list export], prov: [vsphere]}
 
@@ -78,15 +92,15 @@ to be put into the layers of the places a picture draws:
   (``<cluster id>@<place>/apps``) holding namespace groups
   (``<cluster id>@<place>/apps/<group>``), namespaces (``<cluster id>/<ns>``),
   workloads (``<cluster id>/<ns>/<workload>``), their running pods
-  (``pod/<cluster id>/<pod>``) and containers
-  (``ctr/<cluster id>/<pod>/<container>``); pods no workload owns sit under
+  (``pod/<cluster id>/<ns>/<pod>``) and containers
+  (``ctr/<cluster id>/<ns>/<pod>/<container>``); pods no workload owns sit under
   their namespace.
 * *Physical layer*: per vSphere cluster a box (``hw/<place>/<slug>``) of its
   hosts (``host/<short name>``); in each host a copy of every machine on it
   (``phys/<place>/<name>``, its ``alt`` the machine's box and back), the
   OpenShift nodes grouped by cluster (``phys/<place>/<host>/<cluster id>``),
   and on each node of an exported cluster its pods by namespace
-  (``phys/<place>/<node>/<ns>``, pods ``phys/<place>/pod/<cluster id>/<pod>``).
+  (``phys/<place>/<node>/<ns>``, pods ``phys/<place>/pod/<cluster id>/<ns>/<pod>``).
 * Environment sections are ``env/<place>/<layer>/<env>``.
 
 **Software ids.** A machine cites its guest type's lifecycle line (from
@@ -96,11 +110,22 @@ to be put into the layers of the places a picture draws:
 (``data/container-images.yaml``) and any ``image_software`` id. Every id the
 tables supply is returned under ``software`` in the model's lifecycle shape;
 ids a declaration names are the caller's to define.
+
+**Templates.** ``subs``, ``roles`` and ``facts`` fill a box's text from the
+fields its kind has (``docs/ESTATE-BOXES.md`` lists them) with ``str.format``,
+plus ``{name!l}`` (first letter in lower case) and ``{n:one|many}`` (a count
+and its word). A template may be a list of parts, joined by ``TEXT["join"]``,
+where a part is left out when every field it names is empty. A field no box
+of the kind has is refused (:class:`TemplateError`), never drawn blank. A
+group's or cluster's own ``sub``, ``role`` and ``icon`` win over the kind's,
+except that a recovery copy takes ``cluster_recovery``'s sub and role where
+declared.
 """
 
 from __future__ import annotations
 
 import re
+import string
 from collections import Counter
 from typing import Any
 
@@ -171,16 +196,52 @@ TEXT: dict[str, str] = {
     "fact_repository": "Repository",
     "fact_tag": "Tag",
     "fact_digest": "Digest",
+    "node_kind": "Cluster node (virtual machine)",
+    "nodes_kind": "Group of nodes",
+    "apps_kind": "What runs on a cluster",
+    "workload_kind": "Workload",
+    "cluster_exported": "exported",
+    "cluster_not_exported": "not exported",
+    "all_off": "all powered off",
+    "join": " · ",
 }
 
 #: The box kinds a declaration's ``sources`` may stamp.
 SOURCE_KINDS = ("vm", "group", "cluster", "nodes", "apps", "ns_group", "namespace", "workload",
                 "pod", "container", "hw", "host", "phys")
 
+#: The kinds a declaration's ``icons``, ``subs``, ``roles`` and ``facts`` may name:
+#: ``node`` is a cluster's node machine (its subs, roles and facts fall back to
+#: ``vm``'s; its icon is its own, ``ICONS["node"]`` by default) and
+#: ``cluster_recovery`` a cluster drawn away from its home (it falls back to
+#: ``cluster``).
+TEMPLATE_KINDS = ("vm", "node", "group", "cluster", "cluster_recovery", "nodes", "apps",
+                  "ns_group", "namespace", "workload", "pod", "container", "hw", "host")
+
+#: Each kind's icon name, unless a declaration's ``icons`` (or a group's or
+#: cluster's own ``icon``) says otherwise. Generic names a renderer maps to
+#: pictures; a kind not listed gets none.
+ICONS: dict[str, str] = {
+    "vm": "vm", "node": "vm", "nodes": "vm", "cluster": "cluster", "apps": "cluster",
+    "namespace": "ns", "workload": "container", "pod": "container", "container": "container",
+    "hw": "host", "host": "host",
+}
+
+#: The fallback kind a template kind borrows from when the declaration names
+#: nothing for it.
+_FALLBACK = {"node": "vm", "cluster_recovery": "cluster"}
+
 _SLUG = re.compile(r"[^a-z0-9]+")
 _NAME_PARTS = re.compile(r"[-_.\s\d]+")
 
 Box = dict[str, Any]
+
+
+def _ids(value: Any) -> list[str]:
+    """A declared software id or list of ids, as a list."""
+    if value is None or value == "":
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else [str(value)]
 
 
 def slug(text: str) -> str:
@@ -199,6 +260,66 @@ def _f(row: dict[str, str], *names: str) -> str:
         if v:
             return v
     return ""
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _image_short(image: str) -> str:
+    """An image reference's last path segment, without its digest: ``web:1.4``."""
+    return image.rsplit("/", 1)[-1].split("@", 1)[0]
+
+
+class _Columns(dict):
+    """A list row's columns for templates: ``{col[Memory Size]}``, heading case and spacing ignored."""
+
+    def __missing__(self, key: str) -> str:
+        return dict.get(self, vsphere_lists.heading(key), "")
+
+
+class TemplateError(ValueError):
+    """A declaration's template names a field its kind of box does not have."""
+
+
+class _Formatter(string.Formatter):
+    """``str.format`` with two additions a template may use.
+
+    * ``{label!l}``: the value with its first letter in lower case.
+    * ``{n:item|items}``: a whole number and the singular or plural word.
+    """
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+    def get_value(self, key: Any, args: Any, kwargs: Any) -> Any:
+        if isinstance(key, str) and key not in kwargs:
+            raise TemplateError(f"a {self.kind} template names {{{key}}}, which a {self.kind} box "
+                                f"does not have; it has {', '.join(sorted(kwargs))}")
+        return super().get_value(key, args, kwargs)
+
+    def convert_field(self, value: Any, conversion: str | None) -> Any:
+        if conversion == "l":
+            text = str(value)
+            return text[:1].lower() + text[1:]
+        return super().convert_field(value, conversion)
+
+    def format_field(self, value: Any, format_spec: str) -> str:
+        if "|" in format_spec:
+            if value is None or value == "":
+                return ""
+            one, _, many = format_spec.partition("|")
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                raise TemplateError(f"a {self.kind} template counts {value!r} with "
+                                    f"{{:{format_spec}}}, but it is not a number") from None
+            return f"{n} {one if n == 1 else many}"
+        return super().format_field(value, format_spec)
+
+
+def _empty(value: Any) -> bool:
+    return value is None or value == ""
 
 
 class _Composer:
@@ -239,8 +360,78 @@ class _Composer:
         self.component_roles = {str(k): str(v) for k, v in (os_.get("component_roles") or {}).items()}
         self.image_sw = [(re.compile(str(r["match"])), str(r["sw"]))
                          for r in os_.get("image_software") or []]
+        self.workload_kinds = {str(k): str(v) for k, v in (os_.get("workload_kinds") or {}).items()}
+        self.strip_min = int(os_.get("strip_min") or 1)
+        self.hide_idle = bool(os_.get("hide_idle_namespaces"))
         self.exported = {c["cluster"]: c for c in self.reading.get("clusters") or []}
-        self._pod_phys: dict[tuple[str, str], str] = {}
+        self._pod_phys: dict[tuple[str, str, str], str] = {}
+        self.guest_sw = [(re.compile(str(r["match"])), _ids(r.get("sw")))
+                         for r in self.d.get("guest_software") or []]
+        self.icons = {**ICONS, **{str(k): str(v) for k, v in (self.d.get("icons") or {}).items()}}
+        self.subs = dict(self.d.get("subs") or {})
+        self.roles = dict(self.d.get("roles") or {})
+        self.fact_rows = dict(self.d.get("facts") or {})
+        for key in ("icons", "subs", "roles", "facts"):
+            unknown = sorted(set(self.d.get(key) or {}) - set(TEMPLATE_KINDS))
+            if unknown:
+                raise TemplateError(f"the declaration's {key} names {', '.join(unknown)}, which is "
+                                    f"no kind of box; the kinds are {', '.join(TEMPLATE_KINDS)}")
+        # Every scalar a cluster declares is a template field; one cluster's
+        # missing key reads as empty rather than as a mistake.
+        self.cluster_keys = sorted({str(k) for c in self.os_clusters for k, v in c.items()
+                                    if isinstance(v, str | int | float)})
+
+    # ── templates ──
+
+    def _declared(self, table: dict, kind: str) -> Any:
+        """A kind's entry in ``subs``, ``roles``, ``facts`` or ``icons``, or its fallback kind's."""
+        if kind in table:
+            return table[kind]
+        return table.get(_FALLBACK.get(kind, ""))
+
+    def render(self, kind: str, template: Any, fields: dict) -> str:
+        """A template filled from ``fields``: a string, or a list of parts joined by
+        ``TEXT["join"]``, each part left out when every field it names is empty."""
+        fmt = _Formatter(kind)
+        parts = template if isinstance(template, list) else [template]
+        out = []
+        for part in parts:
+            part = str(part)
+            names = [f for _lit, f, _spec, _conv in fmt.parse(part) if f is not None]
+            if names and all(_empty(fmt.get_field(n, (), fields)[0]) for n in names):
+                continue
+            text = fmt.vformat(part, (), fields).strip()
+            if text:
+                out.append(text)
+        return self.text["join"].join(out)
+
+    def dress(self, box: Box, kind: str, fields: dict, own: dict | None = None) -> Box:
+        """Set a box's icon, sub, role and facts from the declaration's templates for
+        ``kind``; what a group's or cluster's own declaration gives (``own``) wins."""
+        own = own or {}
+        icon = own.get("icon") or self._declared(self.icons, kind)
+        if icon:
+            box["icon"] = str(icon)
+        for key, table in (("sub", self.subs), ("role", self.roles)):
+            template = self._declared(table, kind)
+            if own.get(key):
+                box[key] = str(own[key])
+            elif template is not None:
+                value = self.render(kind, template, fields)
+                if value:
+                    box[key] = value
+                else:
+                    box.pop(key, None)
+        rows = self._declared(self.fact_rows, kind)
+        if rows is not None:
+            facts = []
+            for row in rows:
+                label, template = str(row[0]), row[1]
+                value = self.render(kind, template, fields) or (str(row[2]) if len(row) > 2 else "")
+                if value:
+                    facts.append([label, value])
+            box["facts"] = facts
+        return box
 
     # ── declaration helpers ──
 
@@ -262,6 +453,10 @@ class _Composer:
 
     def site_label(self, site: str) -> str:
         return self.sites.get(site, {"label": site})["label"]
+
+    def place_label(self, place: str) -> str:
+        """The label of the site drawn into ``place``, or the place id."""
+        return next((s["label"] for s in self.sites.values() if s["place"] == place), place)
 
     def stamp(self, box: Box, kind: str) -> Box:
         src = (self.d.get("sources") or {}).get(kind) or {}
@@ -443,47 +638,69 @@ class _Composer:
                           if (vm["site"], vm["host"].casefold()) in listed else "")
         return out
 
-    def vm_box(self, vm: dict) -> Box:
+    def vm_fields(self, vm: dict) -> dict:
+        """What a machine's templates may name."""
         r, t = vm["row"], self.text
         os_name = _f(r, "Guest OS")
-        facts: list[list[str]] = []
-
-        def fact(key: str, value: str) -> None:
-            if value:
-                facts.append([t[key], value])
-
-        fact("fact_hostname", _f(r, "DNS Name", "Host Name"))
-        fact("fact_os", vsphere_lists.guest_display(self.guests, os_name) if os_name else "")
-        fact("fact_power", t["power_on"] if vm["on"] else t["power_off"])
         cpus, memory = _f(r, "CPUs", "CPU"), _f(r, "Memory Size", "Memory")
-        if cpus or memory:
-            fact("fact_size", t["size"].format(cpus=cpus or "?", memory=memory or "?"))
-        fact("fact_host", vm["host"])
-        fact("fact_cluster", vm["cluster"])
-        note = str((self.d.get("notes") or {}).get(vm["name"]) or _f(r, "Notes"))
-        fact("fact_note", note)
         ips = [i for i in re.split(r"[,\s]+", _f(r, "IP Address", "IP Addresses")) if i]
-        fact("fact_ip", ips[0] if ips else "")
         srm_cols = [k for k in r if "vcdr" in k]
-        if vm["placeholder"]:
-            fact("fact_srm", t["srm_placeholder"])
-        elif srm_cols:
-            fact("fact_srm", t["srm_protected"] if any(r[k] for k in srm_cols) else "")
-        fact("fact_recovery", vm["recovery"])
-        box: Box = {"id": vm["id"], "label": vm["name"], "kindLabel": t["vm_kind"],
-                    "facts": facts}
-        if os_name:
-            box["sub"] = vsphere_lists.guest_display(self.guests, os_name)
-            sid = self.sw_for_guest(os_name)
-            if sid:
-                box["sw"] = [sid]
+        srm = (t["srm_placeholder"] if vm["placeholder"]
+               else (t["srm_protected"] if any(r[k] for k in srm_cols) else "") if srm_cols else "")
+        size = t["size"].format(cpus=cpus or "?", memory=memory or "?") if cpus or memory else ""
+        return {"name": vm["name"], "hostname": _f(r, "DNS Name", "Host Name"),
+                "os": vsphere_lists.guest_display(self.guests, os_name) if os_name else "",
+                "guest": os_name, "power": t["power_on"] if vm["on"] else t["power_off"],
+                "state": _f(r, "State"), "cpus": cpus, "memory": memory, "size": size,
+                "host": vm["host"], "cluster": vm["cluster"],
+                "note": _one_line((self.d.get("notes") or {}).get(vm["name"]) or _f(r, "Notes")),
+                "ip": ips[0] if ips else "", "srm": srm, "recovery": vm["recovery"],
+                "site": self.site_label(vm["site"]), "env": vm["env"],
+                "env_label": self.env_labels.get(vm["env"], vm["env"]),
+                "zone": (vm["zone"] or {}).get("label", ""), "col": _Columns(r)}
+
+    def vm_box(self, vm: dict, kind: str = "vm", extra: dict | None = None,
+               member_sw: list[str] | None = None, sw: list[str] | None = None) -> Box:
+        """A machine's box. ``kind`` is ``node`` for a cluster's node machine, whose
+        ``extra`` fields the templates may name too; ``sw``, when given, replaces the
+        guest type's software ids, and ``member_sw`` is added after them."""
+        t = self.text
+        f = {**self.vm_fields(vm), **(extra or {})}
+        facts = [[t[k], f[v]] for k, v in (
+            ("fact_hostname", "hostname"), ("fact_os", "os"), ("fact_power", "power"),
+            ("fact_size", "size"), ("fact_host", "host"), ("fact_cluster", "cluster"),
+            ("fact_note", "note"), ("fact_ip", "ip"), ("fact_srm", "srm"),
+            ("fact_recovery", "recovery")) if f[v]]
+        box: Box = {"id": vm["id"], "label": vm["name"],
+                    "kindLabel": t["node_kind" if kind == "node" else "vm_kind"], "facts": facts}
+        if f["os"]:
+            box["sub"] = f["os"]
+        if kind == "node":
+            if f["role"]:
+                box["role"] = f["role"]
+            if f["pods"] != "":
+                facts.append([t["fact_pods"], str(f["pods"])])
+                box["sub"] = t["node_sub"].format(pods=f["pods"])
+        ids = list(sw) if sw is not None else self.sw_for_vm(f["guest"])
+        ids += [s for s in member_sw or [] if s not in ids]
+        if ids:
+            box["sw"] = ids
         if not vm["on"]:
             box["off"] = True
         if vm["zone"]:
             box["zone"] = vm["zone"]["id"]
         if vm["phys"]:
             box["alt"] = vm["phys"]
-        return self.stamp(box, "vm")
+        return self.stamp(self.dress(box, kind, f), "vm")
+
+    def sw_for_vm(self, os_name: str) -> list[str]:
+        """A guest type's software ids: the declaration's first ``guest_software`` rule
+        that finds it, else the line the bundled tables grade it to."""
+        for rx, ids in self.guest_sw:
+            if os_name and rx.search(os_name):
+                return list(ids)
+        sid = self.sw_for_guest(os_name)
+        return [sid] if sid else []
 
     # ── the composition ──
 
@@ -576,18 +793,21 @@ class _Composer:
         defs = ((self.d.get("groups") or {}).get("defs") or {}).get(group) or {}
         default = str(((self.d.get("groups") or {}).get("default") or {}).get("group") or "other")
         label = str(defs.get("label") or (self.text["default_group"] if group == default else group))
+        member_sw = _ids(defs.get("member_sw"))
         box: Box = {"id": gid, "label": label, "kindLabel": self.text["group_kind"], "env": env,
-                    "children": [self.vm_box(m) for m in sorted(members, key=lambda m: m["name"])]}
-        for key in ("sub", "icon", "role"):
-            if defs.get(key):
-                box[key] = str(defs[key])
+                    "children": [self.vm_box(m, member_sw=member_sw)
+                                 for m in sorted(members, key=lambda m: m["name"])]}
         if defs.get("sw"):
-            box["sw"] = [str(s) for s in defs["sw"]]
+            box["sw"] = _ids(defs["sw"])
         if zone:
             box["zone"] = zone
         if all(not m["on"] for m in members):
             box["off"] = True
-        return self.stamp(box, "group")
+        fields = {"label": label, "n": len(members), "env": env,
+                  "env_label": self.env_labels.get(env, env),
+                  "zone": next(((m["zone"] or {}).get("label", "") for m in members), "")}
+        own = {k: defs[k] for k in ("sub", "icon", "role") if defs.get(k)}
+        return self.stamp(self.dress(box, "group", fields, own), "group")
 
     def pods_by_node(self) -> dict[tuple[str, str], list[dict]]:
         """Pods of each exported cluster by (export label, short node name, folded)."""
@@ -613,14 +833,34 @@ class _Composer:
                 continue
             for p in pods_on.get((export["cluster"], short(vm["name"]).casefold()), []):
                 if p["status"] == "Running":
-                    self._pod_phys[(str(c["id"]), p["name"])] = \
-                        f"phys/{vm['place']}/pod/{c['id']}/{p['name']}"
+                    self._pod_phys[(str(c["id"]), p["namespace"], p["name"])] = \
+                        f"phys/{vm['place']}/pod/{c['id']}/{p['namespace']}/{p['name']}"
 
     def node_role(self, name: str, export_roles: list[str]) -> str:
         for rx, role in self.node_roles:
             if rx.search(name):
                 return role
         return ", ".join(export_roles)
+
+    def cluster_fields(self, c: dict, place: str, export: dict | None) -> dict:
+        """What a cluster's templates (and those of its nodes and apps box) may name:
+        every scalar the cluster's declaration gives, then what the export says."""
+        t, home = self.text, str(c.get("home") or place)
+        running = sum(1 for p in (export or {}).get("pods") or [] if p["status"] == "Running")
+        label = str(c.get("label") or c["id"])
+        return {**{k: "" for k in self.cluster_keys},
+                **{str(k): v for k, v in c.items() if isinstance(v, str | int | float)},
+                "id": str(c["id"]), "label": label, "platform": label, "platform_id": str(c["id"]),
+                "generation": str(c.get("generation") or ""),
+                "version": (export or {}).get("version") or "", "api": (export or {}).get("api") or "",
+                "home": self.place_label(home), "site": self.place_label(place),
+                "pods": running if export else "",
+                "routes": len(export.get("routes") or []) if export else "",
+                "operators": len(export.get("operators") or []) if export else "",
+                "exported": t["cluster_exported"] if export else t["cluster_not_exported"],
+                "recovery": (t["cluster_recovery"].format(site=self.place_label(place),
+                                                          home=self.place_label(home))
+                             if place != home else "")}
 
     def cluster_boxes(self, c: dict, place: str, members: list[dict],
                       pods_on: dict) -> tuple[Box, Box | None]:
@@ -630,49 +870,55 @@ class _Composer:
         env = self.recovery_env if recovery else str(c.get("env") or self.default_env)
         export = self.exported.get(str(c.get("export") or "")) if c.get("export") else None
         export_nodes = {short(n["name"]).casefold(): n for n in (export or {}).get("nodes") or []}
+        cf = self.cluster_fields(c, place, export)
+        node_sw = _ids(c["node_sw"]) if "node_sw" in c else None
         node_boxes = []
         for vm in sorted(members, key=lambda m: m["name"]):
-            b = self.vm_box(vm)
             exported_node = export_nodes.get(short(vm["name"]).casefold())
-            role = self.node_role(vm["name"], (exported_node or {}).get("roles") or [])
-            if role:
-                b["role"] = role
+            pods: int | str = ""
             if export is not None and not recovery:
-                pods = [p for p in pods_on.get((export["cluster"], short(vm["name"]).casefold()), [])
-                        if p["status"] == "Running"]
-                b["facts"].append([t["fact_pods"], str(len(pods))])
-                b["sub"] = t["node_sub"].format(pods=len(pods))
-            node_boxes.append(b)
-        label = str(c.get("label") or cid)
-        facts = [[t["fact_version"], export["version"]]] if export and export.get("version") else []
-        if export and export.get("api"):
-            facts.append([t["fact_api"], export["api"]])
-        if c.get("generation"):
-            facts.append([t["fact_generation"], str(c["generation"])])
+                pods = sum(1 for p in pods_on.get((export["cluster"], short(vm["name"]).casefold()),
+                                                  []) if p["status"] == "Running")
+            extra = {"role": self.node_role(vm["name"], (exported_node or {}).get("roles") or []),
+                     "pods": pods, "platform": cf["label"], "platform_id": cid}
+            node_boxes.append(self.vm_box(vm, "node", extra, sw=node_sw))
+        label = cf["label"]
+        facts = [[t["fact_version"], cf["version"]]] if cf["version"] else []
+        if cf["api"]:
+            facts.append([t["fact_api"], cf["api"]])
+        if cf["generation"]:
+            facts.append([t["fact_generation"], cf["generation"]])
         if recovery:
-            facts.append([t["fact_recovery"], t["cluster_recovery"].format(
-                site=place, home=home)])
-        nodes_box = self.stamp({"id": f"{cid}@{place}/nodes", "label": t["nodes_label"],
-                                "sub": t["nodes_sub"].format(n=len(node_boxes)),
-                                "children": node_boxes}, "nodes")
+            facts.append([t["fact_recovery"], cf["recovery"]])
+        all_off = all(not m["on"] for m in members)
+        nodes_box = self.stamp(self.dress(
+            {"id": f"{cid}@{place}/nodes", "label": t["nodes_label"], "kindLabel": t["nodes_kind"],
+             "sub": t["nodes_sub"].format(n=len(node_boxes)), "children": node_boxes},
+            "nodes", {**cf, "n": len(node_boxes), "off": t["all_off"] if all_off else ""}), "nodes")
         box: Box = {"id": f"{cid}@{place}", "kindLabel": t["cluster_kind"], "env": env,
                     "label": t["recovery_copy_label"].format(label=label) if recovery else label,
                     "facts": facts, "children": [nodes_box]}
-        for key in ("role", "fate", "icon"):
-            if c.get(key):
-                box[key] = str(c[key])
+        if c.get("fate"):
+            box["fate"] = str(c["fate"])
         if c.get("generation"):
             box["sub"] = str(c["generation"])
         if c.get("sw"):
-            box["sw"] = [str(c["sw"])]
+            box["sw"] = _ids(c["sw"])
         if recovery:
             box["envTag"] = self.recovery_env
-        if all(not m["on"] for m in members):
+        if all_off:
             box["off"] = True
-        self.stamp(box, "cluster")
+        own = {k: c[k] for k in ("sub", "icon", "role") if c.get(k)}
+        kind = "cluster_recovery" if recovery else "cluster"
+        if recovery:
+            # A recovery copy's sub and role are the recovery templates' where declared.
+            for key, table in (("sub", self.subs), ("role", self.roles)):
+                if kind in table:
+                    own.pop(key, None)
+        self.stamp(self.dress(box, kind, cf, own), "cluster")
         if export is None or recovery:
             return box, None
-        return box, self.apps_box(cid, place, label, env, export)
+        return box, self.apps_box(cid, place, cf, env, export)
 
     def ns_group_of(self, ns: str) -> str:
         for rule in self.ns_rules:
@@ -682,89 +928,114 @@ class _Composer:
                 return str(rule["group"])
         return self.ns_default
 
-    def ns_label(self, ns: str) -> str:
+    def strip_label(self, name: str) -> str:
+        """A namespace's or workload's label: its name without the first declared
+        prefix it starts with, when at least ``strip_min`` characters are left."""
         for p in self.strip:
-            if ns.startswith(p) and ns[len(p):]:
-                return ns[len(p):]
-        return ns
+            if name.startswith(p) and len(name) - len(p) >= self.strip_min:
+                return name[len(p):]
+        return name
 
-    def apps_box(self, cid: str, place: str, label: str, env: str, export: dict) -> Box:
+    def apps_box(self, cid: str, place: str, cf: dict, env: str, export: dict) -> Box:
         t = self.text
+        pods = {(p["namespace"], p["name"]): p for p in export["pods"]}
+        running_in = Counter(p["namespace"] for p in export["pods"] if p["status"] == "Running")
         by_group: dict[str, list[str]] = {}
         for ns in export["namespaces"]:
+            if self.hide_idle and not running_in[ns]:
+                continue
             by_group.setdefault(self.ns_group_of(ns), []).append(ns)
-        pods = {p["name"]: p for p in export["pods"]}
         groups = []
         for g in sorted(by_group, key=lambda g: (self.ns_defs.get(g, {}).get("order", 0), g)):
             defs = self.ns_defs.get(g, {})
+            label = str(defs.get("label") or (t["default_ns_group"] if g == self.ns_default else g))
             gbox: Box = {"id": f"{cid}@{place}/apps/{g}", "kindLabel": t["ns_group_kind"],
-                         "label": str(defs.get("label") or (t["default_ns_group"]
-                                                             if g == self.ns_default else g)),
-                         "children": [self.namespace_box(cid, ns, export, pods)
+                         "label": label,
+                         "children": [self.namespace_box(cid, ns, export, pods, running_in[ns])
                                       for ns in by_group[g]]}
-            for key in ("icon", "role"):
-                if defs.get(key):
-                    gbox[key] = str(defs[key])
-            groups.append(self.stamp(gbox, "ns_group"))
-        return self.stamp({"id": f"{cid}@{place}/apps", "env": env,
-                           "label": t["running_on"].format(cluster=label),
-                           "children": groups}, "apps")
+            own = {k: defs[k] for k in ("icon", "role", "sub") if defs.get(k)}
+            fields = {"label": label, "n": len(by_group[g]),
+                      "pods": sum(running_in[ns] for ns in by_group[g])}
+            groups.append(self.stamp(self.dress(gbox, "ns_group", fields, own), "ns_group"))
+        fields = {**cf, "cluster": cf["label"], "pods": sum(running_in.values()),
+                  "namespaces": sum(len(v) for v in by_group.values())}
+        box = {"id": f"{cid}@{place}/apps", "env": env, "kindLabel": t["apps_kind"],
+               "label": self.render("apps", t["running_on"], fields), "children": groups}
+        return self.stamp(self.dress(box, "apps", fields), "apps")
 
-    def namespace_box(self, cid: str, ns: str, export: dict, pods: dict) -> Box:
+    def namespace_box(self, cid: str, ns: str, export: dict, pods: dict, running: int) -> Box:
         t = self.text
-        children = []
-        for w in (w for w in export["workloads"] if w["namespace"] == ns):
-            children.append(self.workload_box(cid, w, pods))
+        workloads = [w for w in export["workloads"] if w["namespace"] == ns]
+        children = [self.workload_box(cid, w, pods) for w in workloads]
         for name in export["unowned"].get(ns, []):
-            if pods[name]["status"] == "Running":
-                children.append(self.pod_box(cid, pods[name]))
-        return self.stamp({"id": f"{cid}/{ns}", "label": self.ns_label(ns),
-                           "kindLabel": t["namespace_kind"],
-                           "facts": [[t["fact_namespace"], ns]], "children": children}, "namespace")
+            if pods[(ns, name)]["status"] == "Running":
+                children.append(self.pod_box(cid, pods[(ns, name)]))
+        label = self.strip_label(ns)
+        box = {"id": f"{cid}/{ns}", "label": label, "kindLabel": t["namespace_kind"],
+               "facts": [[t["fact_namespace"], ns]], "children": children}
+        fields = {"name": ns, "label": label, "workloads": len(workloads), "pods": running,
+                  "full_name": ns if label != ns else ""}
+        return self.stamp(self.dress(box, "namespace", fields), "namespace")
 
     def workload_box(self, cid: str, w: dict, pods: dict) -> Box:
         t = self.text
         role = self.component_roles.get(w["name"], "")
-        running = [pods[n] for n in w["pods"] if pods[n]["status"] == "Running"]
+        owned = [pods[(w["namespace"], n)] for n in w["pods"]]
+        running = [p for p in owned if p["status"] == "Running"]
         sw: list[str] = []
         for p in running:
             for ctr in p["containers"]:
                 sw += [s for s in self.sw_for_image(ctr) if s not in sw]
-        box: Box = {"id": f"{cid}/{w['namespace']}/{w['name']}", "label": w["name"],
-                    "kindLabel": w["kind"],
+        label = self.strip_label(w["name"])
+        first = w["images"][0] if w["images"] else ""
+        fields = {"name": w["name"], "label": label, "full_name": w["name"] if label != w["name"] else "",
+                  "kind": w["kind"], "kind_label": self.workload_kinds.get(w["kind"], w["kind"]),
+                  "role": role, "ready": w["ready"], "revision": w.get("revision") or "",
+                  "age": w.get("age") or "", "schedule": w.get("schedule") or "",
+                  "image": first, "image_short": _image_short(first) if first else "",
+                  "images": ", ".join(w["images"]), "pods": len(running), "namespace": w["namespace"]}
+        box: Box = {"id": f"{cid}/{w['namespace']}/{w['name']}", "label": label,
+                    "kindLabel": t["workload_kind"],
                     "sub": " · ".join(x for x in (role, w["ready"]) if x),
-                    "facts": [[t["fact_kind"], w["kind"]], [t["fact_ready"], w["ready"]]]
-                    + ([[t["fact_images"], ", ".join(w["images"])]] if w["images"] else []),
+                    "facts": [[t["fact_kind"], fields["kind_label"]], [t["fact_ready"], w["ready"]]]
+                    + ([[t["fact_images"], fields["images"]]] if w["images"] else []),
                     "children": [self.pod_box(cid, p) for p in running]}
         if role:
             box["role"] = role
         if sw:
             box["sw"] = sw
-        return self.stamp(box, "workload")
+        return self.stamp(self.dress(box, "workload", fields), "workload")
 
     def pod_box(self, cid: str, p: dict) -> Box:
         t = self.text
-        box: Box = {"id": f"pod/{cid}/{p['name']}", "label": p["name"], "kindLabel": t["pod_kind"],
-                    "sub": p["status"],
+        box: Box = {"id": f"pod/{cid}/{p['namespace']}/{p['name']}", "label": p["name"],
+                    "kindLabel": t["pod_kind"], "sub": p["status"],
                     "facts": [[t["fact_status"], p["status"]], [t["fact_node"], p["node"]]],
-                    "children": [self.container_box(cid, p["name"], c) for c in p["containers"]]}
-        alt = self._pod_phys.get((cid, p["name"]))
+                    "children": [self.container_box(cid, p, c) for c in p["containers"]]}
+        alt = self._pod_phys.get((cid, p["namespace"], p["name"]))
         if alt:
             box["alt"] = alt
-        return self.stamp(box, "pod")
+        fields = {"name": p["name"], "status": p["status"], "node": p["node"],
+                  "node_short": short(p["node"]), "owner": p["owner"], "namespace": p["namespace"],
+                  "workload": p.get("workload") or "", "containers": len(p["containers"])}
+        return self.stamp(self.dress(box, "pod", fields), "pod")
 
-    def container_box(self, cid: str, pod: str, c: dict) -> Box:
+    def container_box(self, cid: str, pod: dict, c: dict) -> Box:
         t = self.text
         facts = [[t[k], c[v]] for k, v in (("fact_image", "image"), ("fact_registry", "registry"),
                                            ("fact_repository", "repository"), ("fact_tag", "tag"),
                                            ("fact_digest", "digest")) if c[v]]
-        box: Box = {"id": f"ctr/{cid}/{pod}/{c['name']}", "label": c["name"] or c["repository"],
+        box: Box = {"id": f"ctr/{cid}/{pod['namespace']}/{pod['name']}/{c['name']}",
+                    "label": c["name"] or c["repository"],
                     "kindLabel": t["container_kind"], "sub": c["tag"] or c["repository"],
                     "facts": facts}
         sw = self.sw_for_image(c)
         if sw:
             box["sw"] = sw
-        return self.stamp(box, "container")
+        fields = {"name": c["name"], "image": c["image"], "image_short": _image_short(c["image"]),
+                  "registry": c["registry"], "repository": c["repository"], "tag": c["tag"],
+                  "digest": c["digest"], "pod": pod["name"], "namespace": pod["namespace"]}
+        return self.stamp(self.dress(box, "container", fields), "container")
 
     # ── the physical view ──
 
@@ -785,16 +1056,21 @@ class _Composer:
                 self.host_box(r, host, place, on_host.get(host.casefold(), []), pods_on, hosts_decl))
         out = []
         for cluster, boxes in sorted(by_cluster.items()):
-            decl = (hosts_decl.get("clusters") or {}).get(cluster) or {}
+            decl = {**(hosts_decl.get("cluster_defaults") or {}),
+                    **((hosts_decl.get("clusters") or {}).get(cluster) or {})}
             zone = self.zone_of(cluster, not cluster)
+            label = str(decl.get("label") or cluster or t["standalone_cluster"])
             box: Box = {"id": f"hw/{place}/{slug(cluster) or 'standalone'}", "_cluster": cluster,
-                        "label": str(decl.get("label") or cluster or t["standalone_cluster"]),
-                        "kindLabel": t["hw_kind"],
-                        "sub": str(decl.get("sub") or t["hw_sub"].format(n=len(boxes))),
-                        "children": boxes}
+                        "label": label, "kindLabel": t["hw_kind"],
+                        "sub": t["hw_sub"].format(n=len(boxes)), "children": boxes}
             if zone:
                 box["zone"] = zone["id"]
-            out.append(self.stamp(box, "hw"))
+            if decl.get("fate"):
+                box["fate"] = str(decl["fate"])
+            own = {k: decl[k] for k in ("sub", "icon", "role") if decl.get(k)}
+            fields = {"cluster": cluster, "label": label, "n": len(boxes),
+                      "site": self.site_label(site), "zone": (zone or {}).get("label", "")}
+            out.append(self.stamp(self.dress(box, "hw", fields, own), "hw"))
         return out
 
     def host_box(self, r: dict, host: str, place: str, vms: list[dict], pods_on: dict,
@@ -816,12 +1092,17 @@ class _Composer:
             sid = self.sw_for_line("hypervisor", f"VMware ESXi {version}", "", "VMware ESXi")
             if sid:
                 sw.append(sid)
-        facts = [[t[k], v] for k, v in (
-            ("fact_model", model_name), ("fact_esxi", version),
-            ("fact_cpus", _f(r, "CPU Cores", "CPUs", "Cores")),
-            ("fact_memory", _f(r, "Memory Size", "Memory", "Memory Capacity")),
-            ("fact_vms", str(len(vms))), ("fact_uptime", _f(r, "Uptime")),
-            ("fact_cert", _f(r, "Certificate Valid To"))) if v]
+        fields = {"name": host, "model": model_name, "esxi": version,
+                  "cpus": _f(r, "CPU Cores", "CPUs", "Cores"),
+                  "memory": _f(r, "Memory Size", "Memory Size (MB)", "Memory Size (GB)", "Memory",
+                               "Memory Capacity"),
+                  "vms": len(vms), "uptime": _f(r, "Uptime"), "cert": _f(r, "Certificate Valid To"),
+                  "cluster": vsphere_lists.field(r, "Cluster"), "site": self.place_label(place),
+                  "col": _Columns(r)}
+        facts = [[t[k], str(fields[v])] for k, v in (
+            ("fact_model", "model"), ("fact_esxi", "esxi"), ("fact_cpus", "cpus"),
+            ("fact_memory", "memory"), ("fact_vms", "vms"), ("fact_uptime", "uptime"),
+            ("fact_cert", "cert")) if fields[v] != ""]
         children: list[Box] = []
         by_os: dict[str, list[dict]] = {}
         for vm in sorted(vms, key=lambda v: v["name"]):
@@ -838,23 +1119,31 @@ class _Composer:
                 if export is not None:
                     copy["children"] = self.node_pods(cid, place, vm["name"], export, pods_on)
                 copies.append(copy)
-            children.append(self.stamp({"id": f"phys/{place}/{host}/{cid}",
-                                        "label": str(c.get("label") or cid),
-                                        "kindLabel": t["cluster_kind"], "children": copies}, "phys"))
+            children.append(self._icon(self.stamp({"id": f"phys/{place}/{host}/{cid}",
+                                                   "label": str(c.get("label") or cid),
+                                                   "kindLabel": t["cluster_kind"],
+                                                   "children": copies}, "phys"), "cluster"))
         box: Box = {"id": f"host/{host}", "label": host, "kindLabel": t["host_kind"],
                     "facts": facts, "children": children}
         if model_name:
             box["sub"] = model_name
         if sw:
             box["sw"] = sw
-        return self.stamp(box, "host")
+        return self.stamp(self.dress(box, "host", fields), "host")
+
+    def _icon(self, box: Box, kind: str) -> Box:
+        """A physical-view copy drawn with the icon of the kind it copies."""
+        icon = self._declared(self.icons, kind)
+        if icon:
+            box["icon"] = str(icon)
+        return box
 
     def copy_box(self, vm: dict) -> Box:
         box: Box = {"id": vm["phys"], "label": vm["name"], "kindLabel": self.text["copy_kind"],
                     "alt": vm["id"], "envTag": vm["env"]}
         if not vm["on"]:
             box["off"] = True
-        return self.stamp(box, "phys")
+        return self._icon(self.stamp(box, "phys"), "node" if vm["os_cluster"] is not None else "vm")
 
     def node_pods(self, cid: str, place: str, node: str, export: dict, pods_on: dict) -> list[Box]:
         by_ns: dict[str, list[dict]] = {}
@@ -865,13 +1154,15 @@ class _Composer:
         for ns, pods in sorted(by_ns.items()):
             kids = []
             for p in pods:
-                pid = f"phys/{place}/pod/{cid}/{p['name']}"
-                kids.append(self.stamp({"id": pid, "label": p["name"], "kindLabel": self.text["pod_kind"],
-                                        "alt": f"pod/{cid}/{p['name']}"}, "phys"))
-            out.append(self.stamp({"id": f"phys/{place}/{node}/{ns}", "label": self.ns_label(ns),
-                                   "kindLabel": self.text["namespace_kind"],
-                                   "facts": [[self.text["fact_namespace"], ns]], "children": kids},
-                                  "phys"))
+                pid = f"phys/{place}/pod/{cid}/{p['namespace']}/{p['name']}"
+                kids.append(self._icon(self.stamp(
+                    {"id": pid, "label": p["name"], "kindLabel": self.text["pod_kind"],
+                     "alt": f"pod/{cid}/{p['namespace']}/{p['name']}"}, "phys"), "pod"))
+            out.append(self._icon(self.stamp(
+                {"id": f"phys/{place}/{node}/{ns}", "label": self.strip_label(ns),
+                 "kindLabel": self.text["namespace_kind"],
+                 "facts": [[self.text["fact_namespace"], ns]], "children": kids}, "phys"),
+                "namespace"))
         return out
 
 

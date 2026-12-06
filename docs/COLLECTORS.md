@@ -1625,14 +1625,14 @@ separated by blank lines. A file that is missing is listed in a coverage gap.
 
 **The reading.** Per cluster: the API URL and release; the nodes, with sizes,
 roles and OS image; every namespace a workload or a pod is in; the workloads,
-with kind, namespace, readiness and images; the pods, each matched to its
+with kind, namespace, readiness, age and images; the pods, each matched to its
 workload (the pod's owner equals the workload's name or starts with
 `<name>-`, the longest name winning; a pod no workload owns stays under its
 namespace); the containers, with each image reference split into registry,
 repository, tag and digest; and the routes, services and operator
 subscriptions as rows. A deploymentconfig's table names no image, so its
-images are read from the running pods of its current revision (owner
-`<name>-<revision>`).
+images are read from the running pods of its current revision in its own
+namespace (owner `<name>-<revision>`).
 
 **Digests.** `CONTAINERS` and `IMAGES` follow the pod spec's container order,
 but `DIGESTS` follows the container statuses, which the kubelet lists by

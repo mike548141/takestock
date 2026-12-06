@@ -259,3 +259,20 @@ def test_main_prints_the_reading(tmp_path, capsys):
     printed = json.loads(capsys.readouterr().out)
     assert [c["cluster"] for c in printed["clusters"]] == ["alpha", "beta"]
     assert openshift_export.main([]) == 2
+
+
+def test_a_deploymentconfig_reads_only_its_own_namespaces_pods(tmp_path):
+    """Two namespaces each run a deploymentconfig and a pod of the same names."""
+    (tmp_path / "delta-workloads.txt").write_text(
+        "NAMESPACE   NAME                                        REVISION   DESIRED   CURRENT\n"
+        "blue        deploymentconfig.apps.openshift.io/ledger   2          1         1\n"
+        "green       deploymentconfig.apps.openshift.io/ledger   2          1         1\n")
+    (tmp_path / "delta-pods.txt").write_text(
+        "NAMESPACE   POD            STATUS    NODE   OWNER      CONTAINERS   IMAGES\n"
+        "blue        ledger-2-abc   Running   n1     ledger-2   ledger       r.example.test/ledger:1\n"
+        "green       ledger-2-abc   Running   n1     ledger-2   ledger       r.example.test/ledger:2\n")
+    c = openshift_export.read_cluster("delta", {k: tmp_path / f"delta-{k}.txt"
+                                                for k in ("workloads", "pods")})
+    images = {w["namespace"]: w["images"] for w in c["workloads"]}
+    assert images == {"blue": ["r.example.test/ledger:1"], "green": ["r.example.test/ledger:2"]}
+    assert [w.get("age") for w in c["workloads"]] == ["", ""]

@@ -306,6 +306,7 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
                 continue
             workloads.append({"kind": kind, "name": name, "namespace": r.get("NAMESPACE", ""),
                               "ready": _ready(kind, r), "revision": r.get("REVISION", ""),
+                              "age": r.get("AGE", ""),
                               "schedule": r.get("SCHEDULE", ""),
                               "containers": _list(r.get("CONTAINERS", "")),
                               "images": _list(r.get("IMAGES", "")), "pods": []})
@@ -332,12 +333,12 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
             pod["workload"] = f"{owner['kind']}/{owner['name']}"
             owner["pods"].append(pod["name"])
         pods.append(pod)
-    by_name = {p["name"]: p for p in pods}
+    by_name = {(p["namespace"], p["name"]): p for p in pods}
     for w in workloads:
         if w["kind"] == "deploymentconfig" and not w["images"] and w["revision"]:
             current = f"{w['name']}-{w['revision']}"
             seen: list[str] = []
-            for p in (by_name[n] for n in w["pods"]):
+            for p in (by_name[(w["namespace"], n)] for n in w["pods"]):
                 if p["owner"] == current and p["status"] == "Running":
                     seen += [c["image"] for c in p["containers"] if c["image"] not in seen]
             w["images"] = seen

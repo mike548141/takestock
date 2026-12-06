@@ -11,6 +11,7 @@ also present, powered off, at the other site) and the OpenShift exports in
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -82,8 +83,8 @@ def _index(out: dict) -> dict[str, dict]:
 def test_ids_are_unique_and_follow_the_scheme(out):
     ids = _index(out)
     for expected in ("vm/SiteA/app-prd-01", "host/esx-a1", "alpha@north", "alpha@north/nodes",
-                     "alpha@north/apps", "alpha/shop-web/web", "pod/alpha/web-6d4f8-abcde",
-                     "ctr/alpha/web-6d4f8-abcde/proxy", "phys/north/app-prd-01",
+                     "alpha@north/apps", "alpha/shop-web/web", "pod/alpha/shop-web/web-6d4f8-abcde",
+                     "ctr/alpha/shop-web/web-6d4f8-abcde/proxy", "phys/north/app-prd-01",
                      "grp/north/prod/db", "grp/north/prod/db@zb", "hw/north/cluster-a",
                      "alpha@south", "beta@south/apps", "env/north/servers/prod"):
         assert expected in ids, expected
@@ -168,16 +169,16 @@ def test_the_software_tree(out):
     shop_web = ids["alpha/shop-web"]
     assert [c["id"] for c in shop_web["children"]] == [
         "alpha/shop-web/web", "alpha/shop-web/web-api", "alpha/shop-web/nightly",
-        "pod/alpha/oneoff-x1"]
+        "pod/alpha/shop-web/oneoff-x1"]
     api = ids["alpha/shop-web/web-api"]
     assert (api["sub"], api["role"], api["sw"]) == ("API · 1/1", "API", ["example-shop"])
     assert ids["alpha/shop-web/nightly"]["children"] == []
-    proxy = ids["ctr/alpha/web-6d4f8-abcde/proxy"]
+    proxy = ids["ctr/alpha/shop-web/web-6d4f8-abcde/proxy"]
     assert ["Digest", "sha256:" + "b" * 64] in proxy["facts"]
-    db = ids["ctr/alpha/db-0/postgres"]
+    db = ids["ctr/alpha/shop-data/db-0/postgres"]
     assert db["sw"] == ["postgresql-15"]
     assert out["software"]["postgresql-15"]["name"] == "PostgreSQL"
-    assert [c["id"] for c in ids["alpha/scratch"]["children"]] == ["pod/alpha/debug-pod"]
+    assert [c["id"] for c in ids["alpha/scratch"]["children"]] == ["pod/alpha/scratch/debug-pod"]
 
 
 def test_the_physical_view_links_both_ways(out):
@@ -195,9 +196,9 @@ def test_the_physical_view_links_both_ways(out):
     group = ids["phys/north/esx-a1/alpha"]
     assert [c["id"] for c in group["children"]] == ["phys/north/alpha-cp-01",
                                                     "phys/north/alpha-inf-01"]
-    pod_copy = ids["phys/north/pod/alpha/grafana-7b8c9-aaaaa"]
-    assert pod_copy["alt"] == "pod/alpha/grafana-7b8c9-aaaaa"
-    assert ids["pod/alpha/grafana-7b8c9-aaaaa"]["alt"] == pod_copy["id"]
+    pod_copy = ids["phys/north/pod/alpha/monitoring/grafana-7b8c9-aaaaa"]
+    assert pod_copy["alt"] == "pod/alpha/monitoring/grafana-7b8c9-aaaaa"
+    assert ids["pod/alpha/monitoring/grafana-7b8c9-aaaaa"]["alt"] == pod_copy["id"]
     assert ids["phys/north/alpha-inf-01/openshift-cert-manager"]["label"] == "cert-manager"
     south = ids["host/esx-b1"]
     assert south["sub"] == "HPE ProLiant DL380 Gen11"
@@ -247,3 +248,189 @@ def test_warnings_name_what_the_picture_could_not_identify(inputs, out):
     again = estate_boxes.compose(*inputs, extra)["warnings"]
     assert ("OpenShift cluster gamma names export 'gamma', but no export with that label was "
             "read, so its namespaces and pods are not drawn.") in again
+
+
+TEMPLATED = {
+    **DECLARATION,
+    "guest_software": [{"match": "Windows Server 2019", "sw": "example-win"},
+                       {"match": "Linux", "sw": ["example-linux"]}],
+    "icons": {"pod": "box", "group": "folder"},
+    "subs": {"vm": ["{note:.5}", "{os}"],
+             "node": ["{role}", "{pods:pod|pods} on {platform}"],
+             "host": ["{model}", "ESXi {esxi}", "{vms:machine|machines}"],
+             "cluster": ["{id}", "{release}", "{exported}"],
+             "cluster_recovery": ["{id}", "standby copy"],
+             "ns_group": "{n:namespace|namespaces}",
+             "namespace": "{workloads} workload(s), {pods} running",
+             "workload": ["{role}", "{image_short}", "{pods:pod|pods}"],
+             "pod": ["{containers:container|containers}", "on {node_short}"],
+             "container": "{image_short}"},
+    "roles": {"cluster_recovery": "A standby copy of {id}, kept at {site}.",
+              "nodes": "The machines {label} runs on.",
+              "apps": "What runs on {id}."},
+    "facts": {"vm": [["Name", "{name}"], ["State", "{state}"],
+                     ["Cluster", "{cluster}", "none"],
+                     ["Protection", "{col[SRM-com.vmware.vcDr:::protected]}"]],
+              "workload": [["Full name", "{full_name}"], ["Type", "{kind_label}"],
+                           ["Ready", ["{ready}", "revision {revision}"]], ["Age", "{age}"]],
+              "pod": [["Namespace", "{namespace}"], ["Owner", "{owner}", "none"]]},
+    "groups": {**DECLARATION["groups"],
+               "defs": {"db": {"label": "Databases", "icon": "db", "sw": ["example-db"],
+                               "member_sw": ["example-engine"]}}},
+    "openshift": {**DECLARATION["openshift"],
+                  "clusters": [{**DECLARATION["openshift"]["clusters"][0], "release": "Release 4",
+                                "node_sw": ["example-node-os"]},
+                               DECLARATION["openshift"]["clusters"][1]],
+                  "strip_prefixes": ["openshift-", "web-"], "strip_min": 4,
+                  "workload_kinds": {"deploymentconfig": "deploymentconfig (an older kind)"}},
+    "hosts": {**DECLARATION["hosts"],
+              "cluster_defaults": {"fate": "Replaced with the room"},
+              "clusters": {"Cluster-A": {"label": "Hall A hosts", "fate": "Kept"}}},
+    "text": {"node_kind": "Platform node", "running_on": "Running on the {cluster!l}"},
+}
+
+
+@pytest.fixture(scope="module")
+def templated(inputs) -> dict[str, dict]:
+    return _index(estate_boxes.compose(*inputs, TEMPLATED))
+
+
+def test_every_kind_has_an_icon_unless_the_declaration_says_otherwise(out, templated):
+    ids = _index(out)
+    assert [ids[i].get("icon") for i in ("vm/SiteA/app-prd-01", "vm/SiteA/alpha-wk-01",
+                                         "host/esx-a1", "hw/north/cluster-a", "alpha@north/nodes",
+                                         "alpha@north/apps", "alpha/shop-web",
+                                         "alpha/shop-web/web", "pod/alpha/shop-web/web-6d4f8-abcde",
+                                         "ctr/alpha/shop-web/web-6d4f8-abcde/proxy",
+                                         "phys/north/app-prd-01")] == [
+        "vm", "vm", "host", "host", "vm", "cluster", "ns", "container", "container", "container",
+        "vm"]
+    assert ids["grp/north/prod/db"]["icon"] == "db"            # the group's own wins
+    assert "icon" not in ids["grp/north/prod/app"]
+    assert templated["pod/alpha/shop-web/web-6d4f8-abcde"]["icon"] == "box"
+    assert templated["phys/north/pod/alpha/shop-web/web-6d4f8-abcde"]["icon"] == "box"
+    assert templated["grp/north/prod/app"]["icon"] == "folder"
+    assert templated["grp/north/prod/db"]["icon"] == "db"
+
+
+def test_sub_templates_leave_out_a_part_whose_fields_are_empty(templated):
+    assert templated["vm/SiteA/app-prd-01"]["sub"] == "Front · Windows Server 2019"
+    assert templated["vm/SiteA/db-prd-02"]["sub"] == "RHEL 8"           # no note: one part
+    assert templated["host/esx-a1"]["sub"] == "Dell PowerEdge R650 · ESXi 7.0.77 · 4 machines"
+    assert templated["host/esx-b2"]["sub"] == "HPE ProLiant DL380 Gen11 · ESXi 8.0.77 · 1 machine"
+    assert templated["alpha@north"]["sub"] == "alpha · Release 4 · exported"
+    assert templated["beta@south"]["sub"] == "beta · exported"          # declares no release
+    assert templated["alpha@north/apps/platform"]["sub"] == "1 namespace"
+    assert templated["alpha/shop-web"]["sub"] == "3 workload(s), 4 running"
+    assert templated["alpha/shop-web/web"]["sub"] == "web:1.4 · 2 pods"
+    assert templated["alpha/shop-web/web-api"]["sub"] == "API · web-api:1.4 · 1 pod"
+    assert templated["pod/alpha/shop-web/web-6d4f8-abcde"]["sub"] == "2 containers · on alpha-wk-01"
+    assert templated["ctr/alpha/shop-web/web-6d4f8-abcde/proxy"]["sub"] == "proxy:2.1"
+
+
+def test_fact_templates_replace_the_defaults(templated):
+    assert templated["vm/SiteA/app-prd-01"]["facts"] == [
+        ["Name", "app-prd-01"], ["State", "Powered On"], ["Cluster", "Cluster-A"],
+        ["Protection", "vm-1"]]
+    assert templated["vm/SiteB/web-prd-02"]["facts"] == [
+        ["Name", "web-prd-02"], ["State", "Powered On"], ["Cluster", "none"]]
+    ledger = templated["alpha/legacy/ledger"]
+    assert ledger["facts"] == [["Type", "deploymentconfig (an older kind)"],
+                               ["Ready", "1/1 · revision 3"]]
+    assert ["Age", "30d"] in templated["alpha/shop-web/web"]["facts"]
+    assert templated["pod/alpha/scratch/debug-pod"]["facts"] == [["Namespace", "scratch"],
+                                                                 ["Owner", "none"]]
+
+
+def test_nodes_have_their_own_kind_label_role_sub_and_software(templated):
+    wk = templated["vm/SiteA/alpha-wk-01"]
+    assert (wk["kindLabel"], wk["role"], wk["sub"], wk["sw"]) == (
+        "Platform node", "worker", "worker · 6 pods on Alpha", ["example-node-os"])
+    assert wk["facts"][0] == ["Name", "alpha-wk-01"]            # a node borrows the vm facts
+    beta = templated["vm/SiteB/beta-cp-01"]
+    assert beta["sw"] == ["example-linux"]                      # declares no node_sw
+    assert templated["alpha@north/nodes"]["role"] == "The machines Alpha runs on."
+
+
+def test_guest_software_rules_and_group_member_software(templated, out):
+    assert templated["vm/SiteA/app-prd-01"]["sw"] == ["example-win"]
+    assert templated["vm/SiteA/db-prd-01"]["sw"] == ["example-linux", "example-engine"]
+    assert templated["grp/north/prod/db"]["sw"] == ["example-db"]
+    assert _index(out)["vm/SiteA/db-prd-01"]["sw"] == ["rhel-8"]   # no rule: the tables grade it
+
+
+def test_recovery_copies_have_their_own_sub_and_role(templated):
+    copy = templated["alpha@south"]
+    assert (copy["sub"], copy["role"]) == ("alpha · standby copy", "A standby copy of alpha, kept at South.")
+    assert templated["alpha@north"].get("role") is None
+
+
+def test_the_recovery_fact_names_sites_by_label(out):
+    copy = _index(out)["alpha@south"]
+    assert ["Recovery copy", "A copy of the cluster at South; its home is SiteA"] in copy["facts"]
+
+
+def test_host_cluster_fate_and_the_memory_column(templated, out):
+    assert templated["hw/north/cluster-a"]["fate"] == "Kept"
+    assert templated["hw/north/cluster-b"]["fate"] == "Replaced with the room"
+    assert "fate" not in _index(out)["hw/north/cluster-a"]
+    assert ["Memory", "96 MB"] in _index(out)["host/esx-b1"]["facts"]
+
+
+def test_labels_strip_prefixes_when_enough_is_left(templated):
+    assert templated["alpha/openshift-cert-manager"]["label"] == "cert-manager"
+    assert templated["alpha/shop-web/web-api"]["label"] == "web-api"   # "api" is under strip_min
+    decl = {**TEMPLATED, "openshift": {**TEMPLATED["openshift"], "strip_min": 1}}
+    stripped = _index(estate_boxes.compose(*_inputs(), decl))["alpha/shop-web/web-api"]
+    assert stripped["label"] == "api"
+    assert ["Full name", "web-api"] in stripped["facts"]
+
+
+def test_running_on_can_lower_the_first_letter(templated, out):
+    assert templated["alpha@north/apps"]["label"] == "Running on the alpha"
+    assert templated["alpha@north/apps"]["role"] == "What runs on alpha."
+    assert _index(out)["alpha@north/apps"]["label"] == "Running on Alpha"
+
+
+def test_idle_namespaces_can_be_left_out(inputs):
+    lists, reading = inputs
+    idle = copy.deepcopy(reading)
+    alpha = idle["clusters"][0]
+    alpha["namespaces"] = sorted([*alpha["namespaces"], "quiet"])
+    alpha["workloads"].append({"kind": "deployment", "name": "sleeper", "namespace": "quiet",
+                               "ready": "0/0", "images": [], "pods": []})
+    drawn = _index(estate_boxes.compose(lists, idle, DECLARATION))
+    assert "alpha/quiet" in drawn
+    hide = {**DECLARATION, "openshift": {**DECLARATION["openshift"], "hide_idle_namespaces": True}}
+    hidden = _index(estate_boxes.compose(lists, idle, hide))
+    assert "alpha/quiet" not in hidden and "alpha/shop-web" in hidden
+
+
+def test_pods_of_one_name_in_two_namespaces_stay_apart(inputs, tmp_path):
+    rows = {
+        "workloads": ["NAMESPACE   NAME                     READY   AGE   CONTAINERS   IMAGES",
+                      "cache       statefulset.apps/redis   1/1     9d    redis        redis:7.1",
+                      "sessions    statefulset.apps/redis   1/1     9d    redis        redis:7.2"],
+        "pods": ["NAMESPACE   POD       STATUS    NODE         OWNER   CONTAINERS   IMAGES",
+                 "cache       redis-0   Running   beta-cp-01   redis   redis        redis:7.1",
+                 "sessions    redis-0   Running   beta-cp-01   redis   redis        redis:7.2"]}
+    for kind, lines in rows.items():
+        (tmp_path / f"beta-{kind}.txt").write_text("\n".join(lines) + "\n")
+    reading = openshift_export.read_folder(tmp_path)
+    ids = _index(estate_boxes.compose(inputs[0], reading, DECLARATION))
+    for ns, tag in (("cache", "7.1"), ("sessions", "7.2")):
+        (pod,) = ids[f"beta/{ns}/redis"]["children"]
+        assert pod["id"] == f"pod/beta/{ns}/redis-0"
+        assert pod["children"][0]["sub"] == tag
+
+
+def test_a_template_naming_an_unknown_field_or_kind_is_refused(inputs):
+    with pytest.raises(estate_boxes.TemplateError, match=r"\{nmae\}"):
+        estate_boxes.compose(*inputs, {**DECLARATION, "subs": {"vm": "{nmae}"}})
+    with pytest.raises(estate_boxes.TemplateError, match="machine"):
+        estate_boxes.compose(*inputs, {**DECLARATION, "facts": {"machine": []}})
+
+
+def _inputs() -> tuple[dict, dict]:
+    return (vsphere_lists.read_folder(HERE / "estate_boxes"),
+            openshift_export.read_folder(HERE / "openshift_export"))

@@ -37,6 +37,24 @@ command line or a file format, and its entry says how.
   machine and pod linked to its other drawing. With an empty declaration it
   names nothing that is not in the exports. See `docs/ESTATE-BOXES.md`.
 
+- **The estate-box declaration takes templates and icons per kind of box.**
+  `subs`, `roles` and `facts` fill each kind's text from its fields
+  (`str.format`, plus `{label!l}` for a lower-case first letter and
+  `{n:one|many}` for a count and its word; a list of parts drops any part
+  whose fields are empty; an unknown field is refused, never drawn blank),
+  and `icons` names each kind's icon over generic defaults. Also new:
+  `guest_software` rules from a guest type to software ids, a group's
+  `member_sw` for its machines, a cluster's `node_sw` and any scalar it
+  declares as a template field, a sub and role for recovery copies, a fate,
+  role and icon per host cluster with `cluster_defaults`, prefixes stripped
+  from workload labels too (`strip_min`), `hide_idle_namespaces`,
+  `workload_kinds`, the host list's `Memory Size (MB)` column, and its own
+  kind labels for nodes, the nodes box, the apps box and workloads. A pod's
+  and a container's ids now carry the namespace
+  (`pod/<cluster>/<namespace>/<pod>`), so pods of one name in two
+  namespaces no longer share a box, and a deploymentconfig reads its images
+  only from its own namespace's pods. A workload reading carries its `age`.
+
 - **Three bundled tables:** `data/container-images.yaml` (public image
   repositories to a product and version), `data/guest-os-products.yaml`
   (vSphere guest type names to a display name and, where the name identifies
