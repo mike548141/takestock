@@ -970,6 +970,7 @@ plugins:
 | `rvtools` | `general` | RVTools workbooks: virtual machines' firmware and secure boot, configured guest types and ESXi versions (no encryption data) | none: name a workbook or a folder with `input:` |
 | `vsphere_lists` | `general` | The vSphere Client's exported lists of virtual machines, hosts and datastores: VM encryption, virtual TPM, virtualisation-based security, guest types, ESXi versions, host certificate expiry and what backs each datastore | none: name the folder with `input:` |
 | `openshift_export` | `general` | Plain `oc get` exports of OpenShift clusters: each cluster's release and the products in its running container images, with their support status | none: name the folder with `input:` |
+| `prtg_sensors` | `general` | PRTG Network Monitor's sensor table: what its certificate and TLS protocol checks read, which checks and devices are paused or unwatched, and how many devices it reaches over SNMP, SSH, WMI, VMware and SQL | none: name it with `input:` |
 | `entra_signins` | `general` | Microsoft Entra interactive sign-in logs with the directory role assignments: whether each role was used, single-factor sign-ins, applications outside Conditional Access, legacy flows and clients | none: name it with `input:` |
 | `entra_auth_methods` | `general` | Microsoft Entra sign-in logs' authentication details: the mix of sign-in checks, phishing-resistant or not, and app passwords | none: name it with `input:` |
 | `entra_workload_signins` | `general` | Microsoft Entra application, managed identity and non-interactive sign-in logs: applications signing in with a client secret, legacy clients | none: name it with `input:` |
@@ -1708,6 +1709,89 @@ was saved for.
 
 The vSphere lists and this reading can also be drawn as estate-map boxes:
 see [`ESTATE-BOXES.md`](ESTATE-BOXES.md).
+
+### `prtg_sensors`
+
+**Reads** the sensor table of PRTG Network Monitor (Paessler), saved from its
+HTTP API. A sensor is one check on one device. Two kinds read transport
+security from where PRTG sits, which can be inside the network: *SSL
+Security Check*, which tries each protocol version, and *SSL Certificate*.
+Nothing contacts PRTG. The one table that holds everything is:
+
+```text
+/api/table.xml?content=sensors&columns=objid,sensor,device,parentid,type,status,lastcheck,lastvalue,message&count=50000
+```
+
+| Column | Needed | Used for |
+|---|---|---|
+| `objid`, `type`, `status` | yes | the sensor, what it checks and its state |
+| `parentid` or `device` | one of them | the device it is on |
+| `lastvalue`, `message` | for the certificate and protocol rows | the reading, and the channels in alert |
+| `lastcheck` | no | each reading's date; the file's date without it |
+| `sensor` or `name` | no | the sensor's name |
+
+`/api/table.csv` is read too, with English headings. XML is the better
+choice: it carries the table's total, so a short file shows. The columns,
+status numbers and limits are from Paessler's manual,
+[*Live Multiple Object Property or Status*](https://www.paessler.com/manuals/prtg/live_multiple_object_property_status).
+
+```yaml
+plugins:
+  - name: prtg_sensors
+    input: inbox/prtg/sensors.xml
+    settings:
+      readings: inbox/prtg/sensor-values.xml   # only if input lacks lastvalue and message
+      devices: inbox/prtg/devices.csv          # content=devices, columns=objid,name,host
+```
+
+`readings:` is a second sensor table, joined on `objid`. `devices:` gives each
+check the address it watches and shows devices with no sensor. Without it, a
+device's name stands for its address.
+
+**Rows.**
+
+| Row | Verdict | Flags |
+|---|---|---|
+| `PRTG TLS protocol check <address> (sensor <id>)`, for a running SSL Security Check | `weak` when an old version is accepted, else `unknown` | `deprecated-protocol:<version>` for each version the message names, or `tls-old-protocol-accepted` when it names none; `prtg-tls-rating:strong-only` or `prtg-tls-rating:none-accepted` (facts) |
+| `PRTG certificate check <address> (sensor <id>)`, for a running SSL Certificate sensor | `unknown` | `expired` or `expiry-soon` from the days left at the last check; `cert-name-mismatch`, `cert-root-not-trusted`, `cert-revoked`, `cert-key-length-in-alert` from the channels in alert; `not-assessed:certificate-key-and-signature` |
+| `PRTG certificate and TLS checks` | `n/a` | `prtg-tls-checks:<n>`, `prtg-tls-checks-paused:<n>` |
+| `PRTG monitoring over <method>` (SNMP, SSH, WMI, VMware, SQL), told from the sensor type's name | `n/a` | `prtg-method-devices:<n>` |
+| `PRTG sensor coverage`: sensors by state, devices with none running and devices with none | `n/a` | `prtg-sensors:<n>`, `prtg-sensors-paused:<n>` |
+
+A sensor that is Up, Warning, Down or Unusual is *running*: it is checking,
+whatever it found. The same counts are in `summary.json` under
+`prtg_sensors`, so two observations can be compared.
+
+**What a good rating does not say.** *Only Strong Protocols Available* names
+no version. Paessler's knowledge base rates TLS 1.1 as strong while the
+sensor's channel is labelled weak, and a sensor can be set to accept TLS 1.0
+without a warning
+([how the ratings are decided](https://helpdesk.paessler.com/en/support/solutions/articles/76000063558)).
+So that rating is recorded and not graded. *No Secure Protocol Available* can
+come from a firewall or a wrong port, so it is not graded either. The version
+list is left empty on every row, because the message names only the versions
+in alert.
+
+**Coverage gaps.** No table read, or one without a needed column; an XML
+table holding fewer objects than its own total; a CSV holding exactly 500 or
+50,000 rows, the API's default and documented most; rows cut short, with no
+ID or repeating one; a status number PRTG does not document; a table named in
+`settings:` that could not be used; two tables that do not hold the same
+sensors or devices; a running certificate or protocol check with no value the
+reader knows; an old version accepted and not named; addresses whose checks
+are all paused; and the SNMP version, which the table does not carry.
+
+**Not read, on purpose.** PRTG's alarm list is the sensor table filtered to
+the states in alert, so it adds no sensor. Its log (`content=messages`) is a
+history of state changes, and no row here needs one.
+
+**Cannot see.** The port a check connects to, and the ciphers; a
+certificate's key, algorithm and issuer; the accounts PRTG signs in with;
+which of several services at one address a paused check was for; devices
+nobody added to PRTG or the exporting account cannot see; and whether a table
+was saved from a filtered page. From a message, only the channels in alert and
+the certificate's name and thumbprint reach a row, because a pause note can
+name a person.
 
 ### The Microsoft Entra readers
 

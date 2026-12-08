@@ -131,3 +131,10 @@ def test_virtual_estate_roles():
     for fn in (roles.hypervisor_host_certificate, roles.vsphere_lists_scope,
                roles.virtual_estate_scope):
         assert fn()
+
+
+def test_monitoring_platform_roles():
+    assert "7 " in roles.monitoring_method(7)
+    for fn in (roles.monitored_tls_service, roles.monitored_certificate,
+               roles.monitoring_tls_checks, roles.monitoring_coverage):
+        assert "monitoring platform" in fn()

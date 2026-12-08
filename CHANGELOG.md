@@ -30,6 +30,17 @@ command line or a file format, and its entry says how.
   `python3 -m takestock.readers.openshift_export <folder>` prints it as JSON.
   See `docs/COLLECTORS.md` § *openshift_export*.
 
+- **The `prtg_sensors` reader reads PRTG Network Monitor's sensor table.**
+  From the XML or CSV its HTTP API writes, with an optional second table of
+  readings and an optional device table, it writes a row for each running SSL
+  Security Check (old protocol versions accepted) and SSL Certificate sensor
+  (days left, common name, thumbprint), and counts every sensor by state,
+  the checks that are paused, the devices nothing is watching, and the
+  devices reached over SNMP, SSH, WMI, VMware and SQL. A table that is short
+  of its own total, stops at one of the API's item limits, lacks a needed
+  column or has rows cut short is a coverage gap. See `docs/COLLECTORS.md`
+  § *prtg_sensors*.
+
 - **`takestock.estate_boxes.compose` turns an inventory into estate-map
   boxes.** From the vSphere Client's virtual machine and host lists, an
   optional OpenShift reading and a caller's declaration of every name, label

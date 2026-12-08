@@ -33,6 +33,7 @@ openssl-library.org
 adoptium.net
 endoflife.date
 techdocs.broadcom.com
+paessler.com
 # Microsoft's Exchange Team blog, where Microsoft announces Exchange Online
 # retirement timelines, cited by the exo_client_access reader.
 techcommunity.microsoft.com

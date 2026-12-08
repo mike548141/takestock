@@ -529,6 +529,7 @@ SOURCE_LABEL: dict[str, str] = {
     "openshift_export": "OpenShift cluster exports of nodes, workloads and container images",
     "oracle_tde": "Oracle database encryption-at-rest export",
     "plaintext_scan": "unencrypted-port check",
+    "prtg_sensors": "PRTG monitoring sensor table",
     "rdp_scan": "remote desktop security-layer scan",
     "rvtools": "RVTools virtualisation inventory",
     "sbom": "application software bill of materials",

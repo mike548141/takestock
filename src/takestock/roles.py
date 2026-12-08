@@ -389,6 +389,35 @@ def openshift_export_scope() -> str:
             "they cannot show")
 
 
+def monitored_tls_service() -> str:
+    """A service whose SSL and TLS versions the monitoring platform checks."""
+    return ("A service the monitoring platform connects to, to see which encryption protocol "
+            "versions it still accepts")
+
+
+def monitored_certificate() -> str:
+    """A certificate the monitoring platform watches for expiry."""
+    return "A certificate the monitoring platform watches, so it can warn before it expires"
+
+
+def monitoring_tls_checks() -> str:
+    """How many certificate and TLS checks the monitoring platform has, and runs."""
+    return ("How many services the monitoring platform checks for expiring certificates and "
+            "old protocols, and where those checks are switched off")
+
+
+def monitoring_method(devices: int) -> str:
+    """The devices the monitoring platform signs in to or queries one way."""
+    return (f"How the monitoring platform reaches {devices} device(s), each of which it signs "
+            "in to or queries with details it holds")
+
+
+def monitoring_coverage() -> str:
+    """What the monitoring platform watches, and what it has stopped watching."""
+    return ("What the monitoring platform is watching, what is paused, and which devices "
+            "nothing is watching")
+
+
 def virtual_machine_boot_population(machines: int) -> str:
     """The powered-on virtual machines with one firmware and secure-boot state."""
     return (f"How {machines} virtual machine(s) start: whether their firmware checks what "

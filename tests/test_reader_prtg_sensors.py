@@ -1,0 +1,376 @@
+"""The PRTG sensor table reader in takestock's readers library.
+
+Every table is composed in its test, in the two formats PRTG's HTTP API
+writes (``/api/table.csv`` and ``/api/table.xml``), for a made-up monitoring
+set-up. Names are ``example.test``, addresses are documentation addresses and
+dates are in 2030. Nothing here was captured from a real export.
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+from datetime import date
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+import pytest
+from entra_helpers import by_name, ctx
+
+from takestock import config, coverage, model
+from takestock.policy import Policy
+from takestock.readers import library
+from takestock.readers import prtg_sensors as reader
+
+#: 2030-03-17 in PRTG's raw date form: days since 30 December 1899, with a fraction.
+CHECKED = f"{(date(2030, 3, 17) - date(1899, 12, 30)).days}.2500000000"
+PRINT_A = "AB" * 20
+PRINT_B = "CD" * 20
+
+#: The CSV table's heading for each API column.
+HEADINGS = {"objid": "ID", "name": "Object", "device": "Device", "parentid": "Parent ID",
+            "type": "Type", "status": "Status", "lastcheck": "Last Check", "host": "Host"}
+SENSOR_COLUMNS = ("type", "name", "objid", "status", "lastcheck", "parentid", "device")
+DEVICE_COLUMNS = ("name", "status", "host", "objid")
+
+STATUS_TEXT = {"1": "Unknown", "3": "Up", "4": "Warning", "5": "Down", "7": "Paused (paused)",
+               "9": "Paused", "13": "Down (Acknowledged)"}
+TYPE_TEXT = {"ssl": "SSL Security Check", "sslcertificate": "SSL Certificate", "ping": "Ping",
+             "snmpuptime": "SNMP System Uptime", "sshdiskfree": "SSH Disk Free",
+             "udptrap": "SNMP Trap Receiver", "wmiservice": "WMI Service"}
+
+DEVICES = {"11": ("Shop front", "shop.example.test"), "12": ("Packing line", "192.0.2.20"),
+           "13": ("Label printer", "192.0.2.30"), "14": ("Spare rack", "192.0.2.40")}
+
+
+def _sensor(objid: str, parent: str, kind: str, status: str = "3", **over: str) -> dict:
+    return {"objid": objid, "name": over.pop("name", TYPE_TEXT[kind]),
+            "device": DEVICES[parent][0], "parentid": parent, "type": TYPE_TEXT[kind],
+            "type_raw": kind, "status": STATUS_TEXT[status], "status_raw": status,
+            "lastcheck": "", "lastcheck_raw": CHECKED, **over}
+
+
+def _csv(path: Path, rows: list[dict], columns=SENSOR_COLUMNS) -> Path:
+    """A table as ``/api/table.csv`` writes it: every column twice, the second one raw."""
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, quoting=csv.QUOTE_ALL)
+        w.writerow([h for c in columns for h in (HEADINGS[c], f"{HEADINGS[c]}(RAW)")])
+        for r in rows:
+            w.writerow([v for c in columns for v in (r[c], r.get(f"{c}_raw", r[c]))])
+    os.utime(path, (1_900_000_000, 1_900_000_000))  # 2030-03-17
+    return path
+
+
+def _xml(path: Path, rows: list[dict], content: str = "sensors", total: int | None = None,
+         listend: str = "1") -> Path:
+    """A table as ``/api/table.xml`` writes it: one ``item`` per object, with the table's total."""
+    items = "".join("   <item>\n" + "".join(f"    <{k}>{escape(v)}</{k}>\n" for k, v in r.items())
+                    + "   </item>\n" for r in rows)
+    path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'  <{content} totalcount="{len(rows) if total is None else total}" listend="{listend}">\n'
+        f"   <prtg-version>0.0</prtg-version>\n{items}  </{content}>", encoding="utf-8")
+    os.utime(path, (1_900_000_000, 1_900_000_000))
+    return path
+
+
+def _reading(objid: str, value: str, message: str = "OK", raw: str = "") -> dict:
+    return {"objid": objid, "lastvalue": value, "lastvalue_raw": raw or value,
+            "message": f'<div class="status">{message}</div>', "message_raw": message}
+
+
+def _cert_message(name: str, thumbprint: str) -> str:
+    return f"OK. Certificate Common Name: {name} - Certificate Thumbprint: {thumbprint}"
+
+
+def _device_rows(*ids: str) -> list[dict]:
+    return [{"objid": i, "name": DEVICES[i][0], "host": DEVICES[i][1], "status": "Up",
+             "status_raw": "3"} for i in ids]
+
+
+def _devices(tmp_path: Path, *ids: str) -> str:
+    return str(_csv(tmp_path / "devices.csv", _device_rows(*(ids or DEVICES)), DEVICE_COLUMNS))
+
+
+def _run(path: Path | None, **settings: str):
+    return reader.step(ctx(reader.PLUGIN, path, settings))
+
+
+def _texts(out) -> str:
+    return "\n".join(str(g) for g in out.gaps)
+
+
+def _graded(row):
+    return Policy(config.load_baseline()).apply(row)
+
+
+# ── what is monitored ───────────────────────────────────────────────────────
+
+def test_the_reader_is_in_the_library():
+    assert library()["prtg_sensors"] is reader.PLUGIN
+    assert reader.PLUGIN.kind == "general" and reader.PLUGIN.input == ""
+
+
+def test_no_table_named_gives_one_gap_and_no_rows():
+    out = _run(None)
+    assert out.records == [] and len(out.gaps) == 1
+    assert coverage.kind_of(out.gaps[0]) == coverage.NOT_COLLECTED
+
+
+def test_sensors_are_counted_by_whether_they_are_watching(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "11", "ping"), _sensor("22", "11", "wmiservice", "5"),
+        _sensor("23", "12", "ping", "7"), _sensor("24", "12", "wmiservice", "9"),
+        _sensor("25", "13", "ping", "1"), _sensor("26", "13", "ping", "13"),
+    ])
+    out = _run(path, devices=_devices(tmp_path))
+    row = by_name(out.records)["PRTG sensor coverage"]
+    assert row.verdict == "n/a" and row.hosts_count == 4
+    assert (row.extra["sensors"], row.extra["running"], row.extra["paused"],
+            row.extra["no_state"]) == ("6", "3", "2", "1")
+    assert row.extra["devices_with_sensors"] == "3"
+    assert row.extra["devices_not_watched"] == "Packing line"
+    assert row.extra["devices_without_sensors"] == "Spare rack"
+    assert {"prtg-sensors:6", "prtg-sensors-paused:2"} <= set(row.flags)
+    assert all(model.is_informational_flag(f) for f in row.flags)
+    assert row.collected_at == "2030-03-17" and out.gaps == []
+    assert out.summary["sensors"] == 6 and out.summary["paused"] == 2
+
+
+def test_each_sign_in_or_query_method_is_counted_by_device(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "11", "snmpuptime"), _sensor("22", "11", "snmpuptime", "7"),
+        _sensor("23", "12", "snmpuptime", "7"), _sensor("24", "12", "sshdiskfree"),
+        _sensor("25", "13", "udptrap"),
+    ])
+    out = _run(path, devices=_devices(tmp_path))
+    rows = by_name(out.records)
+    snmp = rows["PRTG monitoring over SNMP"]
+    assert (snmp.hosts_count, snmp.extra["sensors"], snmp.extra["devices_running"]) == (2, "3", "1")
+    assert rows["PRTG monitoring over SSH"].hosts_count == 1
+    assert "PRTG monitoring over WMI" not in rows
+    # Which SNMP version is in use is a device setting the table does not carry.
+    assert [coverage.kind_of(g) for g in out.gaps] == [coverage.NOT_MEASURED]
+    assert "SNMP version" in _texts(out)
+
+
+# ── certificate and protocol checks ─────────────────────────────────────────
+
+def test_a_certificate_sensor_gives_the_days_left_and_the_certificate(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "sslcertificate", "4"),
+                                     _sensor("22", "12", "sslcertificate")])
+    readings = _xml(tmp_path / "r.xml", [
+        _reading("21", "12 #", "12 (Days to Expiration) is below the warning limit of 28 "
+                 f"({_cert_message('shop.example.test', PRINT_A)})", "12.0000"),
+        _reading("22", "1,200 #", _cert_message("packing", PRINT_B), "1200.0000")])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path))
+    rows = by_name(out.records)
+    shop = rows["PRTG certificate check shop.example.test (sensor 21)"]
+    assert (shop.data_state, shop.protocol, shop.host, shop.verdict) == (
+        "certificate", "tls", "shop.example.test", "unknown")
+    assert shop.flags == ["expiry-soon", "not-assessed:certificate-key-and-signature"]
+    assert shop.extra["days_to_expiration"] == "12"
+    assert shop.extra["expires_about"] == "2030-03-29"
+    assert shop.extra["certificate_common_name"] == "shop.example.test"
+    assert shop.extra["certificate_thumbprint"] == PRINT_A
+    assert shop.collected_at == "2030-03-17"
+    packing = rows["PRTG certificate check 192.0.2.20 (sensor 22)"]
+    assert packing.flags == ["not-assessed:certificate-key-and-signature"]
+    assert packing.extra["days_to_expiration"] == "1200"
+    assert packing.extra["device"] == "Packing line" and out.gaps == []
+
+
+def test_certificate_channels_in_alert_become_flags(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "sslcertificate", "5")])
+    message = ("Error caused by lookup value 'Does Not Match Device Address' in channel "
+               "'Common Name Check' — Error caused by lookup value 'Yes' in channel 'Revoked' — "
+               "Error caused by lookup value 'Unsecure' in channel 'Public Key Length' "
+               f"({_cert_message('old', PRINT_A)})")
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "-3 #", message, "-3.0000")])
+    row = _run(path, readings=str(readings)).records[0]
+    assert row.flags == ["cert-key-length-in-alert", "cert-name-mismatch", "cert-revoked",
+                         "expired", "not-assessed:certificate-key-and-signature"]
+    assert "Public Key Length: Unsecure" in row.extra["channels_in_alert"]
+    # With no device table, the device's name stands for its address.
+    assert row.host == "Shop front"
+
+
+@pytest.mark.parametrize("channel, value, flags", [
+    ("Common Name Check", "Matches Device Address", set()),
+    ("Root Authority Trusted", "Yes", set()),
+    ("Root Authority Trusted", "No", {"cert-root-not-trusted"}),
+    ("Revoked", "No", set()),
+    ("Revoked", "Unable To Check Revocation Status", set()),
+    ("Revoked", "Yes", {"cert-revoked"}),
+    ("Public Key Length", "Unknown", set()),
+])
+def test_each_value_the_manual_lists_gives_its_flag_or_none(channel, value, flags):
+    assert reader.certificate_flags([(channel, value)]) == flags
+
+
+def test_an_accepted_old_protocol_is_graded_and_named(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ssl", "4")])
+    message = ("Warning caused by lookup value 'Weak Protocols Available' in channel 'Security "
+               "Rating' — Warning caused by lookup value 'Accepted' in channel 'SSL 3.0 (Weak)' "
+               "— Warning caused by lookup value 'Accepted' in channel 'TLS 1.0 (Weak)'")
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "Weak Protocols Available", message, "2")])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path, "11"))
+    row = _graded(by_name(out.records)["PRTG TLS protocol check shop.example.test (sensor 21)"])
+    assert (row.data_state, row.protocol, row.verdict) == ("in-transit", "tls", "weak")
+    assert {"deprecated-protocol:SSLv3", "deprecated-protocol:TLSv1.0"} <= set(row.flags)
+    assert row.extra["old_versions_accepted"] == "SSLv3 TLSv1.0"
+    # The sensor names only the versions in alert, so the row lists no version set:
+    # a partial one would read as "TLS 1.3 was not offered".
+    assert row.protocol_versions == [] and out.gaps == []
+
+
+def test_a_weak_rating_with_no_version_named_is_weak_and_a_gap(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ssl", "4")])
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "Weak Protocols Available", "")])
+    out = _run(path, readings=str(readings))
+    assert out.records[0].verdict == "weak"
+    assert out.records[0].flags == ["tls-old-protocol-accepted"]
+    assert "does not name the version" in _texts(out)
+
+
+@pytest.mark.parametrize("value", ["Only Strong Protocols Available", "31 msec"])
+def test_a_named_old_version_counts_whatever_the_main_value_says(tmp_path, value):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ssl", "4")])
+    message = "Warning caused by lookup value 'Accepted' in channel 'TLS 1.0 (Weak)'"
+    readings = _xml(tmp_path / "r.xml", [_reading("21", value, message)])
+    row = _graded(_run(path, readings=str(readings)).records[0])
+    assert row.verdict == "weak" and "deprecated-protocol:TLSv1.0" in row.flags
+
+
+@pytest.mark.parametrize("value,flag", [
+    ("Only Strong Protocols Available", "prtg-tls-rating:strong-only"),
+    ("No Secure Protocol Available", "prtg-tls-rating:none-accepted")])
+def test_a_rating_that_names_no_version_is_not_graded(tmp_path, value, flag):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ssl")])
+    readings = _xml(tmp_path / "r.xml", [_reading("21", value, "OK")])
+    row = _graded(_run(path, readings=str(readings)).records[0])
+    assert row.verdict == "unknown" and row.flags == [flag]
+    assert model.is_informational_flag(flag)
+
+
+def test_a_paused_check_is_not_a_reading_and_an_unwatched_address_is_a_gap(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "11", "sslcertificate", "7"), _sensor("22", "11", "sslcertificate"),
+        _sensor("23", "12", "sslcertificate", "7"), _sensor("24", "13", "ssl", "9"),
+    ])
+    note = "Paused by a.person@example.test"
+    readings = _xml(tmp_path / "r.xml", [
+        _reading("21", "-", note), _reading("22", "90 #", _cert_message("shop", PRINT_A)),
+        _reading("23", "-", note), _reading("24", "-", note)])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path))
+    rows = by_name(out.records)
+    assert [n for n in rows if "(sensor" in n] == [
+        "PRTG certificate check shop.example.test (sensor 22)"]
+    checks = rows["PRTG certificate and TLS checks"]
+    assert (checks.extra["certificate_sensors"], checks.extra["protocol_sensors"]) == ("3", "1")
+    assert checks.extra["paused"] == "3"
+    assert checks.extra["certificate_checks_not_running"] == "192.0.2.20"
+    assert checks.extra["protocol_checks_not_running"] == "192.0.2.30"
+    assert len(out.gaps) == 1 and "2 addresses" in str(out.gaps[0])
+    # A pause note can name a person, so it is not copied.
+    assert "a.person" not in repr(out.records) + _texts(out)
+
+
+# ── one table that holds everything ─────────────────────────────────────────
+
+def test_one_xml_table_with_every_column_needs_no_second_file(tmp_path):
+    row = {**_sensor("21", "11", "sslcertificate"),
+           **_reading("21", "90 #", _cert_message("shop", PRINT_A), "90.0000")}
+    row = {("sensor" if k == "name" else k.replace("_raw", "_RAW")): v for k, v in row.items()}
+    out = _run(_xml(tmp_path / "s.xml", [row]))
+    assert out.records[0].extra["days_to_expiration"] == "90" and out.gaps == []
+
+
+# ── short, capped, renamed and partial files ────────────────────────────────
+
+def test_a_missing_column_is_named_and_nothing_is_counted(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    path.write_text(path.read_text(encoding="utf-8").replace("Status", "Zustand"), encoding="utf-8")
+    out = _run(path)
+    assert out.records == [] and len(out.gaps) == 1
+    assert "status" in _texts(out) and "zustand" in _texts(out)
+
+
+@pytest.mark.parametrize("rows,gaps", [(500 - 1, 0), (500, 1), (501, 0)])
+def test_a_csv_at_the_default_item_limit_is_a_gap(tmp_path, rows, gaps):
+    path = _csv(tmp_path / "s.csv", [_sensor(str(1000 + i), "11", "ping") for i in range(rows)])
+    out = _run(path)
+    assert len(out.gaps) == gaps and len(out.records) == 1
+    if gaps:
+        assert coverage.kind_of(out.gaps[0]) == coverage.EXTENT_UNKNOWN
+        assert "exactly 500" in _texts(out)
+
+
+@pytest.mark.parametrize("over", [{"total": 9}, {"listend": "0"}])
+def test_an_xml_table_short_of_its_own_total_is_a_gap(tmp_path, over):
+    out = _run(_xml(tmp_path / "s.xml", [_sensor("21", "11", "ping")], **over))
+    assert [coverage.kind_of(g) for g in out.gaps] == [coverage.EXTENT_UNKNOWN]
+
+
+def test_the_readings_total_catches_a_short_csv(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "1 msec"), _reading("22", "2 msec")])
+    out = _run(path, readings=str(readings))
+    assert len(out.gaps) == 1 and "1 in the readings table only" in _texts(out)
+
+
+def test_rows_left_out_are_counted(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "11", "ping"), _sensor("21", "11", "ping"), _sensor("", "11", "ping"),
+        {**_sensor("22", "11", "ping"), "status_raw": "77"}])
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('"23","23","Pi')
+    out = _run(path)
+    text = _texts(out)
+    assert "1 cut short" in text and "1 with no ID" in text and "1 repeating an ID" in text
+    assert "77" in text
+    assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
+
+
+def test_running_checks_with_no_readable_value_are_a_gap_not_a_pass(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "sslcertificate"),
+                                     _sensor("22", "12", "ssl"),
+                                     _sensor("23", "13", "sslcertificate", "5")])
+    # No readings table at all.
+    out = _run(path)
+    assert "3 running certificate and TLS checks" in _texts(out)
+    # A readings table whose main value is something else, or nothing.
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "40 msec", raw="40.0"),
+                                         _reading("22", "Nur starke Protokolle"),
+                                         _reading("23", "-", "Connection refused")])
+    out = _run(path, readings=str(readings))
+    assert "3 running certificate and TLS checks" in _texts(out)
+    assert not [r for r in out.records if "(sensor" in r.name]
+
+
+@pytest.mark.parametrize("text", ["", "<html><body>Please log in</body></html>",
+                                  '<sensors totalcount="1"><item><objid>1', "<sensors/>"])
+def test_a_file_that_is_not_a_table_is_a_gap(tmp_path, text):
+    path = tmp_path / "s.xml"
+    path.write_text(text, encoding="utf-8")
+    out = _run(path)
+    assert out.records == [] and len(out.gaps) == 1
+
+
+def test_a_devices_table_given_as_the_sensor_table_is_refused(tmp_path):
+    out = _run(_xml(tmp_path / "d.xml", _device_rows("11"), content="devices"))
+    assert out.records == [] and "devices" in _texts(out)
+
+
+@pytest.mark.parametrize("key", ["readings", "devices"])
+def test_a_second_table_named_and_not_read_is_a_gap(tmp_path, key):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    out = _run(path, **{key: str(tmp_path / "gone.csv")})
+    assert len(out.gaps) == 1 and "gone.csv" in _texts(out)
+    assert len(out.records) == 1
+
+
+def test_a_sensor_on_a_device_the_device_table_lacks_is_a_gap(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping"), _sensor("22", "12", "ping")])
+    out = _run(path, devices=_devices(tmp_path, "11"))
+    assert len(out.gaps) == 1 and "1 device" in _texts(out)
