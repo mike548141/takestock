@@ -350,6 +350,25 @@ def guest_display(guests: dict, os_name: str) -> str:
     return str(guest_entry(guests, os_name).get("display") or os_name)
 
 
+def guest_lookup(table: dict, os_name: str, guests: dict | None = None) -> dict:
+    """What to look a configured guest type up as: ``{"windows": product}`` in the Windows
+    lifecycle table, or ``{"kind", "product", "version"}`` in ``table``.
+
+    A name any line of ``table`` matches is looked up as it stands, even when
+    several do, so an ambiguous name is never settled by the guest-OS table.
+    """
+    as_printed = {"kind": "os", "product": os_name, "version": ""}
+    if lifecycle.match_lines(table or {}, "os", os_name, ""):
+        return as_printed
+    entry = guest_entry(guests or {}, os_name)
+    if entry.get("windows"):
+        return {"windows": str(entry["windows"])}
+    if entry.get("product"):
+        return {"kind": str(entry.get("kind") or "os"), "product": str(entry["product"]),
+                "version": str(entry.get("version") or "")}
+    return as_printed
+
+
 def guest_os_support(table: dict, os_name: str, on: str, guests: dict | None = None,
                      windows: dict | None = None) -> dict:
     """The vendor's support band for a configured guest type on ``on``.
@@ -362,22 +381,19 @@ def guest_os_support(table: dict, os_name: str, on: str, guests: dict | None = N
     lists with no product (one that covers several releases) keeps the first
     answer, so it is never graded on a guess.
     """
+    look = guest_lookup(table, os_name, guests)
+    if "windows" not in look:
+        return support(table, look["kind"], look["product"], on, look["version"])
     first = support(table, "os", os_name, on)
-    if first.get("line") or first.get("why", "").startswith("more than one"):
+    if not on:
         return first
-    entry = guest_entry(guests or {}, os_name)
-    if entry.get("windows") and on:
-        found = lifecycle.windows_product_support(windows or {}, str(entry["windows"]),
-                                                  date.fromisoformat(on))
-        if found is None:
-            return {**first, "why": f"no Windows lifecycle row names {entry['windows']}"}
-        return {"band": found["band"], "condition": found["condition"],
-                "until": found["holds_until"], "line": f"windows-lifecycle: {found['product']}",
-                "why": "", "urls": ""}
-    if entry.get("product"):
-        return support(table, str(entry.get("kind") or "os"), str(entry["product"]), on,
-                       str(entry.get("version") or ""))
-    return first
+    found = lifecycle.windows_product_support(windows or {}, look["windows"],
+                                              date.fromisoformat(on))
+    if found is None:
+        return {**first, "why": f"no Windows lifecycle row names {look['windows']}"}
+    return {"band": found["band"], "condition": found["condition"],
+            "until": found["holds_until"], "line": f"windows-lifecycle: {found['product']}",
+            "why": "", "urls": ""}
 
 
 def support_sentence(sup: dict, on: str) -> str:

@@ -17,16 +17,26 @@ dicts, ready to serialise as JSON:
 {"places": {place_id: {"layers": {layer_id: [box, ...]},
                        "zones": [{"id": ..., "label": ...}]}},
  "software": {sw_id: {"name": ..., "version": ..., "eos": ..., "eol": ...,
-                      "ext": ..., "extNote": ..., "url": ..., "src": ..., "note": ...}},
+                      "extOffer": ..., "extOfferNote": ..., "url": ..., "src": ...,
+                      "note": ...}},
  "envs": [env_id, ...],
  "warnings": [...]}
 ```
 
-`warnings` names what the picture could not identify, one line each: a
-declared OpenShift `export` label no export was read for, a guest type no
-table grades (with how many machines give it), and an image no table or
-`image_software` rule ties to a graded product (with how many containers run
-it).
+`warnings` says, one line each, what was not read, not drawn or not
+identified:
+
+- a list that could not be read, and a declared site no list was read for;
+- an OpenShift export that is missing, lacks a file, has a file not read in
+  full, or is named by no declared cluster;
+- a cluster whose `prefix` finds no machine, a machine the prefix finds that
+  the export does not list as a node, and a listed node with no machine;
+- a cluster whose `home` and whose machines' power state disagree;
+- things that would have shared a box id, with the ids they were given;
+- a key a cluster declares that nothing uses;
+- a guest type, ESXi version or server model no table lists, and an image no
+  table or `image_software` rule ties to a graded product, each with how many
+  machines, hosts or containers have it.
 
 A caller drops each place's layers into the places of its own estate model.
 Every box has an `id` and a `label`, and may carry `sub`, `kindLabel`,
@@ -140,12 +150,30 @@ sources:
 | `groups` | ordered rules from a machine's name to a group and a layer, each group's label, icon, sub, role, software ids (`sw`, on the group's box) and software ids for each of its machines (`member_sw`), and the group for unmatched machines |
 | `notes` | a note per machine, shown in place of the list's `Notes` column |
 | `guest_software` | ordered rules from a machine's guest type (as vCenter prints it) to software ids; a guest type no rule finds is graded by the bundled tables |
-| `openshift` | the clusters (by node name prefix; `node_sw` replaces their nodes' guest-type ids), node roles, namespace groups, prefixes stripped from namespace and workload labels (`strip_min`: only when that many characters are left; the full name stays a field), whether to leave out namespaces with no running pod, a short role per workload name, a display name per workload kind, and software ids by image |
-| `hosts` | a model per host name (where the host list has no `Model` column, or to override it), and per vSphere cluster a label, sub, role, icon and fate, with `cluster_defaults` under them all |
+| `openshift` | the clusters (by node name prefix; `node_sw` replaces their nodes' guest-type ids), node roles, namespace groups, prefixes stripped from namespace and workload labels (`strip_min`: only when that many characters are left; the full name stays a field), whether to leave out namespaces with no running pod, a short role per workload name, a display name per workload kind, and software ids by image (`image_software`: every rule that finds the image adds its ids, and they replace the tables' grading) |
+| `hosts` | per host name a model (where the host list has no `Model` column, or to override it) and a software id for it (`sw`, the caller's to define, in place of the table's), and per vSphere cluster a label, sub, role, icon and fate, with `cluster_defaults` under them all |
 | `icons` | an icon name per kind of box, over the defaults in `ICONS` |
 | `subs`, `roles`, `facts` | templates per kind of box (below) |
 | `text` | any of the sentences and labels in `TEXT` |
 | `sources` | the `src` strings and `prov` ids stamped on each kind of box: `vm`, `group`, `cluster`, `nodes`, `apps`, `ns_group`, `namespace`, `workload`, `pod`, `container`, `hw`, `host`, `phys` |
+
+**A mistake is refused.** The whole declaration is checked before anything is
+drawn, and `compose` stops with `DeclarationError` naming where the first
+mistake is: a key that is not one of those above, at any level; a value of the
+wrong shape; a rule without the keys it needs; a regular expression that does
+not compile; two clusters with one `id`; a cluster `home` that is not a place
+some site draws into (it is the place id, not the site's label); or a template
+naming a field its kind does not have. A key starting `x-` is the caller's own
+and is passed over, so a file can hold YAML anchors. One kind of key cannot be
+checked this way: a cluster may declare any scalar for its templates to name,
+so one that no template names is a line in `warnings`.
+
+**What is trusted.** The declaration is trusted as the caller's code is: its
+regular expressions run as written, and a slow one is slow. Its templates can
+print a box's fields and nothing else. Text from the exports is data: it is
+never used as a template or a pattern. It is also not escaped, so a machine's
+note holding markup comes out of `compose` as it went in, and whatever renders
+the boxes must encode it for the page it writes.
 
 ## What is drawn
 
@@ -160,13 +188,41 @@ sources:
 | Namespace group | `<cluster id>@<place>/apps/<group>` | the apps box |
 | Namespace | `<cluster id>/<namespace>` | its group |
 | Workload | `<cluster id>/<namespace>/<workload>` | its namespace |
-| Running pod | `pod/<cluster id>/<namespace>/<pod>` | its workload, or its namespace when no workload owns it (it then counts as a workload of its own) |
+| An owner the workloads export does not list | `<cluster id>/<namespace>/<owner>` | the namespace of its running pods |
+| Running pod | `pod/<cluster id>/<namespace>/<pod>` | its workload or owner, or its namespace when it has no owner |
 | Container | `ctr/<cluster id>/<namespace>/<pod>/<container>` | its pod |
 | Host cluster | `hw/<place>/<slug of cluster>` | physical |
 | Host | `host/<short name>` | its host cluster |
 | Machine on a host | `phys/<place>/<name>` | its host |
 | Nodes on a host, by cluster | `phys/<place>/<host>/<cluster id>` | the host |
 | Pods on a node, by namespace | `phys/<place>/<node>/<namespace>`, pods `phys/<place>/pod/<cluster id>/<namespace>/<pod>` | the node's copy |
+
+**Ids.** No two boxes have one id. Where two things would share an id in the
+table, each gets that id and `@` with what tells them apart, and `warnings`
+names them: the site, else the full name, for a host; the order in the list
+for two machines of one name at one site; the site for two sites drawn into
+one place; the layer for one group in two layers; the cluster's name for two
+host clusters of one slug; and the kind for two workloads of one name
+(`<cluster id>/<namespace>/<workload>@deployment`). A container the export
+does not name is known by its number in the pod. If two boxes would still
+share an id, `compose` stops and names both. An id can therefore change when a
+second thing of the same name appears, and the warning is the sign of it.
+
+**Which machines are a cluster's nodes.** Those whose name starts with the
+cluster's `prefix` (the longest, where several do) and which its export lists
+as nodes. A machine the prefix finds and the export does not list is drawn as
+an ordinary machine: in its own group, with its guest type's software and no
+pod count. Where there is no node list, or no name in it matches a machine,
+the prefix alone decides. A node is drawn in its cluster's environment, not
+the one its name suggests, and so is its copy in the physical view.
+
+**Whose pod it is.** A pod belongs to the workload whose kind creates an owner
+of that name (`COLLECTORS.md` § *openshift_export* has the rule). Running pods
+whose owner is not in the workloads export, such as those an operator runs
+directly, are drawn together in one box per owner, which counts as one
+workload however many pods it has. A running pod with no owner, or whose owner
+is the node it runs on, sits in its namespace and counts as a workload of its
+own.
 
 **Recovery copies.** A machine powered off at one site while a machine of the
 same name runs powered on at another is drawn in the recovery environment,
@@ -175,7 +231,16 @@ the same way (the `vsphere_lists` reader leaves placeholders out of its counts;
 here they are drawn, because they show where a machine would be recovered to).
 A cluster drawn at a place other than its `home` is labelled a recovery copy,
 put in the recovery environment and tagged with it; its workloads are drawn
-only at its home.
+only at its home. With no `home` declared, the home is the place with the most
+powered-on nodes, and only a place where every node is off is called a
+recovery copy.
+
+The declared `home` is followed even when the lists disagree with it, and
+`warnings` then says so: when the machines at home are all off while some are
+on elsewhere, and when some are on at two places. Pods are counted and drawn
+only on a node machine that is not off, at home where there is one, else where
+the node is on. A machine whose list row gives no `State` is called neither on
+nor off.
 
 **The two views of one thing.** A machine's box and its copy on a host, and a
 pod's box and its copy on a node, name each other in `alt`. Each side also
@@ -193,6 +258,9 @@ has the column, and why it is a recovery copy. A host: model, ESXi version,
 CPUs, memory (the list's `Memory Size` column, or `Memory Size (MB)` or
 `(GB)`), machine count, uptime and certificate expiry. A node machine of an
 exported cluster also says how many running pods the export schedules on it.
+A count is of something read. Where the file or column it comes from was not
+read (pods, routes, operators, a host's machines) it is empty and its fact is
+left out; 0 means the source was read and held none.
 These are the defaults; a declaration's `facts` replaces them per kind.
 
 **Software.** The ids a box cites from the bundled tables come back under
@@ -200,12 +268,31 @@ These are the defaults; a declaration's `facts` replaces them per kind.
 Windows Server release from `data/windows-lifecycle.yaml`), a host's ESXi line
 and model (`data/server-models.yaml`, which records no maker's date yet and
 says so in each entry's `note`), and the line a container image grades to
-(`data/container-images.yaml`). `eos` is the end of full support, `eol` the
-end of security fixes, and `ext` with `extNote` a paid extension. Ids a
-declaration names (`guest_software`, a group's `sw` and `member_sw`, a
-cluster's `sw` and `node_sw`, `image_software`) are the caller's to define in
-its own model; a `guest_software` rule that finds a guest type replaces the
-tables' grading for it.
+(`data/container-images.yaml`). Ids a declaration names (`guest_software`, a
+group's `sw` and `member_sw`, a cluster's `sw` and `node_sw`,
+`hosts.models[].sw`, `image_software`) are the caller's to define in its own
+model, and no entry comes back for them. A `guest_software` or
+`image_software` rule that finds a guest type or an image replaces the tables'
+grading of it.
+
+**Support dates.** Each is the last day of something, as `YYYY-MM-DD`, and is
+left out where the source does not give it.
+
+| Field | Means |
+|---|---|
+| `eos` | The last day of full support: features or ordinary fixes as well as security fixes. Given only where the source ends security fixes later, on a date of their own. A product with one end date has `eol` alone. For a server model it is the maker's end of service, where the table has one. |
+| `eol` | The last day security fixes reach everyone who runs the product without buying anything more. This is the end of ordinary support. |
+| `extOffer` | The last day of an extension the vendor **sells**. Anyone could buy it; nothing here says anyone has. Never ordinary support. |
+| `extOfferNote` | What has to be bought for it. Where there are several in turn, each with its date: `plan one to 2032-01-31; then plan two to 2033-01-31`. |
+| `ext`, `extNote` | An extension actually **held**, and what it is. `compose` never writes these, because no table knows what anyone has bought. They are kept for a caller to add to its own entries. |
+| `note` | What a reader should know about the dates: that `eol` is only the earliest it could be, or that the sources read the release in more than one way, so no date is given. |
+
+To judge whether something is in ordinary support, use `eol`, else `eos`. Not
+the sooner of the two: between them a product still gets its security fixes.
+An extension is never ordinary support. Past `eol`, a product with an `ext`
+the caller has added is covered only by that extension, until that date, and
+is best shown as a state of its own. `extOffer` covers nothing: it says what
+could be bought.
 
 ## Templates
 
@@ -221,27 +308,31 @@ and `icon` win over its kind's template, except on a recovery copy: where
 A template is Python's `str.format` over the box's fields, with two
 additions: `{label!l}` puts the first letter in lower case, and
 `{n:machine|machines}` writes a count and the singular or plural word.
-Field names follow `str.format`, so `{note:.70}` keeps the first 70
-characters and `{col[Memory Size]}` reads any column of the list row
-(heading case and spacing ignored). A template may also be a list of parts,
+A format follows the field as in `str.format`, so `{note:.70}` keeps the first
+70 characters, and `{col[Memory Size]}` reads any column of the list row
+(heading case and spacing ignored). A field is a name or `col[...]` and
+nothing more: attributes, other indexes and a field inside a format are
+refused. A template may also be a list of parts,
 joined by `TEXT["join"]` (` · `); a part is left out when every field it
 names is empty. A fact is `[label, template]`, left out when its value is
 empty, or `[label, template, shown when empty]`. A template naming a field
-the kind does not have stops `compose` with `TemplateError`, so a typing
-mistake is never drawn as a blank.
+the kind does not have, or a column no list read has, stops `compose` with
+`TemplateError` (a `DeclarationError`), whether or not a box of that kind is
+drawn this time. Columns are not checked when no list of that kind was read,
+nor a cluster's templates when no cluster is declared.
 
 | Kind | Fields |
 |---|---|
 | `vm` | `name`, `hostname`, `os` (display name), `guest` (as vCenter prints it), `power`, `state` (the list's own word), `cpus`, `memory`, `size`, `host`, `cluster`, `note` (on one line), `ip`, `srm`, `recovery`, `site`, `env`, `env_label`, `zone`, `col` |
 | `node` | those of `vm`, and `role`, `pods` (running pods the export schedules on it; empty when not exported), `platform` (its cluster's label), `platform_id` |
 | `group` | `label`, `n` (machines), `env`, `env_label`, `zone` |
-| `cluster`, `cluster_recovery` | every scalar the cluster's declaration gives (empty where another cluster gives it and this one does not), and `id`, `label`, `generation`, `version`, `api`, `home` and `site` (site labels), `pods`, `routes`, `operators` (counts, empty when not exported), `exported` (`TEXT["cluster_exported"]` or `["cluster_not_exported"]`), `recovery` |
+| `cluster`, `cluster_recovery` | every scalar the cluster's declaration gives (empty where another cluster gives it and this one does not), and `id`, `label`, `platform` and `platform_id` (the label and id again, under the names a node has them), `generation`, `version`, `api`, `home` and `site` (site labels), `pods`, `routes`, `operators` (counts, empty when not exported or not read), `exported` (`TEXT["cluster_exported"]` or `["cluster_not_exported"]`), `recovery` |
 | `nodes` | those of `cluster`, and `n` (nodes), `off` (`TEXT["all_off"]` when every node is powered off) |
 | `apps` | those of `cluster`, and `cluster` (its label), `pods`, `namespaces` (counts) |
 | `ns_group` | `label`, `n` (namespaces), `pods` |
-| `namespace` | `name`, `label`, `full_name` (the name, when the label strips a prefix), `workloads` (the boxes it holds: its workloads, and each running pod no workload owns, which is drawn as a workload of its own), `bare_pods` (those pods alone), `pods` (running) |
-| `workload` | `name`, `label`, `full_name`, `kind`, `kind_label`, `role`, `ready`, `revision`, `age`, `schedule`, `image` (the first), `image_short` (its last path segment without a digest), `images`, `pods` (running), `namespace` |
-| `pod` | `name`, `status`, `node`, `node_short`, `owner`, `namespace`, `workload`, `containers` (count) |
+| `namespace` | `name`, `label`, `full_name` (the name, when the label strips a prefix), `workloads` (the boxes it holds: its workloads, each owner not in the workloads export, and each running pod with no owner), `owners` (those owners alone), `bare_pods` (those pods alone), `pods` (running) |
+| `workload` (and an owner not in the workloads export) | `name`, `label`, `full_name`, `kind`, `kind_label`, `role`, `ready`, `revision`, `age`, `schedule`, `image` (the first), `image_short` (its last path segment without a digest), `images`, `pods` (running), `namespace` |
+| `pod` | `name`, `status`, `node`, `node_short`, `owner`, `owner_kind` (where the export has the column), `namespace`, `workload`, `containers` (count) |
 | `container` | `name`, `image`, `image_short`, `registry`, `repository`, `tag`, `digest`, `pod`, `namespace` |
 | `hw` | `cluster`, `label`, `n` (hosts), `site`, `zone` |
 | `host` | `name`, `model`, `esxi`, `cpus`, `memory`, `vms` (count), `uptime`, `cert`, `cluster`, `site`, `col` |

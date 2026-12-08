@@ -2105,6 +2105,7 @@ lines:
         phases:
           - {until: '2026-12-31', band: 'supported'}
           - {until: '2027-12-31', band: 'security-only'}
+          - {until: '2028-06-30', band: 'security-only', condition: 'paid Extended Update Support add-on'}
         after: 'end-of-support'
   - id: 'openshift-4.21'
     match:
@@ -2127,6 +2128,7 @@ lines:
         phases:
           - {until: '2026-05-03', band: 'supported'}
           - {until: '2027-04-21', band: 'security-only'}
+          - {until: '2027-10-21', band: 'security-only', condition: 'paid Extended Update Support add-on'}
         after: 'end-of-support'
   - id: 'openshift-4.19'
     match:

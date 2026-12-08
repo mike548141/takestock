@@ -469,3 +469,430 @@ def test_a_template_naming_an_unknown_field_or_kind_is_refused(inputs):
 def _inputs() -> tuple[dict, dict]:
     return (vsphere_lists.read_folder(HERE / "estate_boxes"),
             openshift_export.read_folder(HERE / "openshift_export"))
+
+
+# ── small estates, built for one point each ──
+
+def _row(name: str, **columns: str) -> dict[str, str]:
+    return {"name": name, **{vsphere_lists.heading(k): v for k, v in columns.items()}}
+
+
+def _vm(name: str, host: str = "", state: str = "Powered On", **columns: str) -> dict[str, str]:
+    return _row(name, **{"State": state, "Host": host, **columns})
+
+
+def _lists(vms: dict[str, list[dict]] | None = None,
+           hosts: dict[str, list[dict]] | None = None) -> dict:
+    return {"vms": vms or {}, "hosts": hosts or {}}
+
+
+def _table(*rows: tuple[str, ...]) -> str:
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return "".join("   ".join(v.ljust(w) for v, w in zip(r, widths, strict=True)).rstrip() + "\n"
+                   for r in rows)
+
+
+def _export(folder: Path, label: str = "alpha", *, nodes: tuple[str, ...] = (),
+            pods: tuple[tuple[str, ...], ...] = (), workloads: tuple[tuple[str, str], ...] = (),
+            kinds: bool = False) -> dict:
+    """The reading of one cluster's files. A pod is (namespace, name, status, node, owner[,
+    image[, owner kind]]); a workload is (namespace, kind/name)."""
+    if nodes:
+        (folder / f"{label}-nodes.txt").write_text(
+            _table(("NAME", "STATUS", "ROLES"), *((n, "Ready", "worker") for n in nodes)))
+    if pods:
+        heads = ("NAMESPACE", "POD", "STATUS", "NODE", "OWNER", "CONTAINERS", "IMAGES",
+                 *(("OWNERKIND",) if kinds else ()))
+        filled = [(*p[:5], "main", *(p[5:] or ("registry.example.test/thing:1",))) for p in pods]
+        (folder / f"{label}-pods.txt").write_text(_table(heads, *filled))
+    if workloads:
+        (folder / f"{label}-workloads.txt").write_text(
+            _table(("NAMESPACE", "NAME", "READY"), *((ns, w, "1/1") for ns, w in workloads)))
+    return openshift_export.read_folder(folder)
+
+
+def _cluster(**keys: object) -> dict:
+    return {"openshift": {"clusters": [
+        {"prefix": "alpha-", "id": "alpha", "label": "Alpha", "export": "alpha", **keys}]}}
+
+
+# ── whose pod is it ──
+
+OWNED = {"nodes": ("alpha-1",),
+         "workloads": (("shop", "statefulset.apps/catalogue"),),
+         "pods": (("shop", "catalogue-0", "Running", "alpha-1", "catalogue"),
+                  ("shop", "catalogue-index-0", "Running", "alpha-1", "catalogue-index",
+                   "library/redis:7.2.77"),
+                  ("shop", "catalogue-index-1", "Running", "alpha-1", "catalogue-index",
+                   "library/redis:7.2.77"),
+                  ("shop", "catalogue-index-2", "Failed", "alpha-1", "catalogue-index"),
+                  ("shop", "static-alpha-1", "Running", "alpha-1", "alpha-1"),
+                  ("shop", "by-hand", "Running", "alpha-1", "<none>"))}
+
+
+def test_an_unlisted_owners_pods_share_one_box_and_count_once(tmp_path):
+    decl = {**_cluster(), "subs": {
+        "namespace": "{workloads} = 1 + {owners} + {bare_pods}; {pods} running",
+        "workload": "{pods:pod|pods}", "pod": "{owner}/{owner_kind}"}}
+    out = estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}), _export(tmp_path, **OWNED), decl)
+    ids = _index(out)
+    assert [c["id"] for c in ids["alpha/shop"]["children"]] == [
+        "alpha/shop/catalogue", "alpha/shop/catalogue-index", "pod/alpha/shop/static-alpha-1",
+        "pod/alpha/shop/by-hand"]
+    assert ids["alpha/shop"]["sub"] == "4 = 1 + 1 + 2; 5 running"
+    own, index = ids["alpha/shop/catalogue"], ids["alpha/shop/catalogue-index"]
+    assert (own["sub"], own.get("sw")) == ("1 pod", None)
+    assert (index["sub"], index["sw"]) == ("2 pods", ["redis-7.2"])
+    assert ["Kind", "Owner not in the workloads export"] in index["facts"]
+    assert [c["id"] for c in index["children"]] == ["pod/alpha/shop/catalogue-index-0",
+                                                    "pod/alpha/shop/catalogue-index-1"]
+
+
+def test_an_unlisted_owners_box_says_its_kind_where_the_export_gives_it(tmp_path):
+    pods = (("shop", "idx-0", "Running", "alpha-1", "idx", "r.example.test/i:1", "IndexCluster"),
+            ("shop", "static", "Running", "alpha-1", "other", "r.example.test/i:1", "Node"))
+    decl = _cluster()
+    decl["openshift"]["workload_kinds"] = {"indexcluster": "index cluster"}
+    ids = _index(estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}),
+                                      _export(tmp_path, nodes=("alpha-1",), pods=pods, kinds=True),
+                                      decl))
+    assert ["Kind", "index cluster"] in ids["alpha/shop/idx"]["facts"]
+    assert [c["id"] for c in ids["alpha/shop"]["children"]] == ["alpha/shop/idx",
+                                                                "pod/alpha/shop/static"]
+
+
+# ── nodes, home and power ──
+
+def test_a_machine_the_export_does_not_list_is_not_drawn_as_a_node(tmp_path):
+    lists = _lists({"A": [_vm("alpha-1", "h1", **{"Guest OS": "Red Hat Enterprise Linux 9 (64-bit)"}),
+                          _vm("alpha-proxy-tst", "h1",
+                              **{"Guest OS": "Red Hat Enterprise Linux 8 (64-bit)"})],
+                    "B": [_vm("alpha-proxy-tst", "h2", "Powered Off")]},
+                   {"A": [_row("h1")], "B": [_row("h2")]})
+    decl = {**_cluster(node_sw="node-os", env="prod", home="a"),
+            "environments": {"tokens": [{"token": "tst", "env": "test"}]},
+            "groups": {"rules": [{"match": "proxy", "group": "proxy"}]}}
+    reading = _export(tmp_path, nodes=("alpha-1", "alpha-2"),
+                      pods=(("shop", "web-0", "Running", "alpha-1", "web"),))
+    out = estate_boxes.compose(lists, reading, decl)
+    ids = _index(out)
+    assert [c["id"] for c in ids["alpha@a/nodes"]["children"]] == ["vm/A/alpha-1"]
+    proxy = ids["vm/A/alpha-proxy-tst"]
+    assert (proxy["kindLabel"], proxy["sw"], proxy["sub"]) == ("Virtual machine", ["rhel-8"], "RHEL 8")
+    assert "Pods" not in dict(proxy["facts"])
+    assert proxy in ids["grp/a/test/proxy"]["children"]
+    assert ids["phys/a/alpha-proxy-tst"] in ids["host/h1"]["children"]
+    assert "alpha@b" not in ids                    # its copy elsewhere is an ordinary one too
+    assert ids["vm/B/alpha-proxy-tst"] in ids["grp/b/recovery/proxy"]["children"]
+    assert any("does not list alpha-proxy-tst," in w and "ordinary machines" in w
+               for w in out["warnings"])
+    assert any("No machine was found for alpha-2," in w for w in out["warnings"])
+
+
+def test_with_no_node_list_to_go_by_the_prefix_decides(tmp_path):
+    lists = _lists({"A": [_vm("alpha-1"), _vm("alpha-2")]})
+    bare = estate_boxes.compose(lists, None, _cluster(export=""))
+    assert len(_index(bare)["alpha@a/nodes"]["children"]) == 2
+    other = estate_boxes.compose(lists, _export(
+        tmp_path, nodes=("n1", "n2"), pods=(("shop", "web-0", "Running", "n1", "web"),)), _cluster())
+    nodes = _index(other)["alpha@a/nodes"]["children"]
+    assert len(nodes) == 2 and not any("Pods" in dict(n["facts"]) for n in nodes)
+    assert any("drawn as its nodes by their prefix alone" in w for w in other["warnings"])
+
+
+def test_a_node_and_its_copy_are_in_their_clusters_environment():
+    """The cluster says its environment; its nodes' names may say another, or none."""
+    lists = _lists({"A": [_vm("alpha-tst-1", "h1")], "B": [_vm("alpha-tst-1", "h2", "Powered Off")]},
+                   {"A": [_row("h1")], "B": [_row("h2")]})
+    decl = {**_cluster(env="staging", home="a", export=""),
+            "environments": {"tokens": [{"token": "tst", "env": "test"}], "recovery": "dr"},
+            "subs": {"node": "{env}"}}
+    out = estate_boxes.compose(lists, None, decl)
+    ids = _index(out)
+    for place, site, env in (("a", "A", "staging"), ("b", "B", "dr")):
+        assert ids[f"alpha@{place}"]["env"] == env
+        assert ids[f"phys/{place}/alpha-tst-1"]["envTag"] == env
+        assert ids[f"vm/{site}/alpha-tst-1"]["sub"] == env
+    assert sorted(out["envs"]) == ["dr", "staging"]
+
+
+def _two_places(a: str, b: str) -> dict:
+    return _lists({"A": [_vm("alpha-1", "h1", a)], "B": [_vm("alpha-1", "h2", b)]},
+                  {"A": [_row("h1")], "B": [_row("h2")]})
+
+
+RUNNING = {"nodes": ("alpha-1",), "pods": (("shop", "web-0", "Running", "alpha-1", "web"),
+                                           ("shop", "done", "Succeeded", "alpha-1", "job"))}
+
+
+@pytest.mark.parametrize(("a", "b", "on", "said"), [
+    ("Powered On", "Powered Off", "a", ""),
+    ("Powered Off", "Powered On", "b", "Check which is its home now."),
+    ("Powered On", "Powered On", "a", "powered on at A, B; its home is taken to be A."),
+    ("Powered Off", "Powered Off", "", "")])
+def test_pods_are_on_the_copy_of_a_node_that_is_powered_on(tmp_path, a, b, on, said):
+    out = estate_boxes.compose(_two_places(a, b), _export(tmp_path, **RUNNING), _cluster(home="a"))
+    ids = _index(out)
+    for place, site in (("a", "A"), ("b", "B")):
+        counted = dict(ids[f"vm/{site}/alpha-1"]["facts"]).get("Pods")
+        assert counted == ("1" if place == on else None)      # the finished pod is not counted
+        assert (f"phys/{place}/alpha-1/shop" in ids) == (place == on)
+    pod = ids["pod/alpha/shop/web-0"]
+    assert pod.get("alt") == (f"phys/{on}/pod/alpha/shop/web-0" if on else None)
+    assert "alpha@a/apps" in ids and "alpha@b/apps" not in ids
+    home = [w for w in out["warnings"] if "home" in w]
+    assert len(home) == bool(said) and all(said in w for w in home)
+
+
+def test_with_no_home_declared_it_is_where_the_nodes_are_powered_on(tmp_path):
+    reading = _export(tmp_path, **RUNNING)
+    ids = _index(estate_boxes.compose(_two_places("Powered Off", "Powered On"), reading, _cluster()))
+    assert "alpha@b/apps" in ids and "alpha@a/apps" not in ids
+    assert (ids["alpha@a"]["label"], ids["alpha@b"]["label"]) == ("Alpha (recovery copy)", "Alpha")
+    both = estate_boxes.compose(_two_places("Powered On", "Powered On"), reading, _cluster())
+    ids = _index(both)
+    assert "alpha@a/apps" in ids and "alpha@b/apps" not in ids
+    assert ids["alpha@b"]["label"] == "Alpha"           # running, so not called a recovery copy
+    assert any("its home is taken to be A" in w for w in both["warnings"])
+
+
+def test_a_cluster_with_no_machine_at_its_home_is_said(tmp_path):
+    lists = _lists({"A": [_vm("other")], "B": [_vm("alpha-1")]})
+    out = estate_boxes.compose(lists, _export(tmp_path, **RUNNING), _cluster(home="a"))
+    assert any("has no machine at its home, A" in w for w in out["warnings"])
+
+
+def test_a_machine_is_a_recovery_copy_only_where_it_is_off():
+    def env(a: str, b: str) -> dict[str, bool]:
+        ids = _index(estate_boxes.compose(_lists({"A": [_vm("web", state=a)],
+                                                  "B": [_vm("web", state=b)]})))
+        return {s: "Recovery copy" in dict(ids[f"vm/{s}/web"]["facts"]) for s in "AB"}
+    assert env("Powered On", "Powered Off") == {"A": False, "B": True}
+    assert env("Powered On", "Powered On") == {"A": False, "B": False}
+    assert env("Powered Off", "Powered Off") == {"A": False, "B": False}
+    assert env("Powered On", "") == {"A": False, "B": False}      # no state given: not known
+
+
+# ── ids ──
+
+def _clash(lists: dict, decl: dict | None = None, reading: dict | None = None
+           ) -> tuple[dict[str, dict], list[str]]:
+    out = estate_boxes.compose(lists, reading, decl)
+    return _index(out), [w for w in out["warnings"] if "would share the box id" in w]
+
+
+def test_hosts_of_one_short_name_are_told_apart():
+    vms = {"A": [_vm("web", "esx01.a.example.test")], "B": [_vm("db", "esx01.b.example.test")]}
+    ids, said = _clash(_lists(vms, {"A": [_row("esx01.a.example.test")],
+                                    "B": [_row("esx01.b.example.test")]}))
+    assert ids["host/esx01@A"]["children"][0]["id"] == "phys/a/web"
+    assert ids["host/esx01@B"]["children"][0]["id"] == "phys/b/db"
+    assert len(said) == 1 and "host/esx01@A, host/esx01@B" in said[0]
+    ids, _ = _clash(_lists({"A": [_vm("web", "esx01.y.example.test")]},
+                           {"A": [_row("esx01.x.example.test"), _row("esx01.y.example.test")]}))
+    assert ids["host/esx01@esx01.x.example.test"]["children"] == []
+    assert len(ids["host/esx01@esx01.y.example.test"]["children"]) == 1
+
+
+def test_machines_of_one_name_are_told_apart():
+    ids, said = _clash(_lists({"A": [_vm("web", "h1"), _vm("web", "h1")]}, {"A": [_row("h1")]}))
+    assert {i for i in ids if "web" in i} == {"vm/A/web@1", "vm/A/web@2", "phys/a/web@1",
+                                              "phys/a/web@2"}
+    assert (ids["vm/A/web@2"]["alt"], ids["phys/a/web@2"]["alt"]) == ("phys/a/web@2", "vm/A/web@2")
+    assert len(said) == 2
+
+
+def test_two_sites_drawn_into_one_place_are_told_apart():
+    lists = _lists({"A": [_vm("web", "h1")], "B": [_vm("web", "h2")]},
+                   {"A": [_row("h1", Cluster="C1")], "B": [_row("h2", Cluster="C1")]})
+    ids, _ = _clash(lists, {"sites": {"A": "hall", "B": "hall"}})
+    assert {"phys/hall/web@A", "phys/hall/web@B", "hw/hall/c1@A", "hw/hall/c1@B"} <= set(ids)
+
+
+def test_a_group_in_two_layers_and_host_clusters_of_one_slug_are_told_apart():
+    rules = [{"match": "^web", "group": "shop"}, {"match": "^db", "group": "shop", "layer": "data"}]
+    ids, _ = _clash(_lists({"A": [_vm("web"), _vm("db")]}), {"groups": {"rules": rules}})
+    assert {"grp/a/default/shop@servers", "grp/a/default/shop@data"} <= set(ids)
+    ids, _ = _clash(_lists(hosts={"A": [_row("h1", Cluster="Hall 1"), _row("h2", Cluster="Hall-1"),
+                                        _row("h3", Cluster="Standalone"), _row("h4")]}))
+    assert {"hw/a/hall-1@Hall 1", "hw/a/hall-1@Hall-1", "hw/a/standalone@Standalone",
+            "hw/a/standalone@none"} <= set(ids)
+
+
+def test_workloads_of_one_name_are_told_apart_with_their_own_pods(tmp_path):
+    reading = _export(
+        tmp_path, nodes=("alpha-1",),
+        workloads=(("shop", "deployment.apps/web"), ("shop", "deploymentconfig.apps/web")),
+        pods=(("shop", "web-6d4f8-abcde", "Running", "alpha-1", "web-6d4f8"),
+              ("shop", "web-3-fghij", "Running", "alpha-1", "web-3")))
+    ids, said = _clash(_lists({"A": [_vm("alpha-1")]}), _cluster(), reading)
+    assert [c["label"] for c in ids["alpha/shop/web@deployment"]["children"]] == ["web-6d4f8-abcde"]
+    assert [c["label"] for c in ids["alpha/shop/web@deploymentconfig"]["children"]] == ["web-3-fghij"]
+    assert len(said) == 1
+
+
+def test_containers_with_no_name_are_known_by_their_number(tmp_path):
+    reading = _export(tmp_path, **RUNNING)
+    [pod] = [p for p in reading["clusters"][0]["pods"] if p["name"] == "web-0"]
+    pod["containers"] = [{**pod["containers"][0], "name": ""}, {**pod["containers"][0], "name": ""}]
+    ids, _ = _clash(_lists({"A": [_vm("alpha-1")]}), _cluster(), reading)
+    assert {"ctr/alpha/shop/web-0/1", "ctr/alpha/shop/web-0/2"} <= set(ids)
+
+
+def test_two_boxes_never_leave_with_one_id(tmp_path):
+    """A cluster id that reads like another box's id is refused, with both boxes named."""
+    decl = {"openshift": {"clusters": [{"prefix": "alpha-", "id": "grp"}]},
+            "sites": {"A": "hall"}, "groups": {"defs": {}}}
+    lists = _lists({"A": [_vm("alpha-1", "h1"), _vm("h1/grp")]}, {"A": [_row("h1")]})
+    lists["vms"]["A"][1]["host"] = "h1"
+    with pytest.raises(ValueError, match="two boxes have the id 'phys/hall/h1/grp'"):
+        estate_boxes.compose(lists, None, decl)
+
+
+def test_a_machines_cluster_comes_from_its_own_sites_host():
+    lists = _lists({"A": [_vm("web", "esx01")], "B": [_vm("db", "esx01")], "C": [_vm("bus", "esx01")]},
+                   {"A": [_row("esx01", Cluster="C-A")], "B": [_row("esx01", Cluster="C-B")]})
+    ids = _index(estate_boxes.compose(lists))
+    assert [dict(ids[i]["facts"]).get("Cluster") for i in ("vm/A/web", "vm/B/db", "vm/C/bus")] == [
+        "C-A", "C-B", None]
+
+
+# ── a count is a measurement ──
+
+COUNTS = {"facts": {"cluster": [[k, "{" + k + "}"] for k in ("pods", "routes", "operators")],
+                    "namespace": [["pods", "{pods}"]], "workload": [["pods", "{pods}"]],
+                    "apps": [["pods", "{pods}"]], "ns_group": [["pods", "{pods}"]]}}
+
+
+def test_a_count_is_empty_where_its_file_was_not_read(tmp_path):
+    reading = _export(tmp_path, nodes=("alpha-1",), workloads=(("shop", "deployment.apps/web"),))
+    decl = {**_cluster(), **COUNTS}
+    decl["openshift"] = {**decl["openshift"], "hide_idle_namespaces": True}
+    lists = _lists({"A": [_vm("alpha-1")]})
+    out = estate_boxes.compose(lists, reading, decl)
+    ids = _index(out)
+    for box in ("alpha@a", "alpha@a/apps", "alpha/shop", "alpha/shop/web", "alpha@a/apps/namespaces"):
+        assert ids[box]["facts"] == [], box
+    assert "Pods" not in dict(ids["vm/A/alpha-1"]["facts"])
+    assert any("'alpha' has no file for" in w and "pods" in w and "routes" in w
+               for w in out["warnings"])
+    (tmp_path / "alpha-routes.txt").write_text("No resources found\n")
+    (tmp_path / "alpha-pods.txt").write_text("error: You must be logged in\n")
+    out = estate_boxes.compose(lists, openshift_export.read_folder(tmp_path), decl)
+    assert _index(out)["alpha@a"]["facts"] == [["routes", "0"]]     # read, and there are none
+    assert any("alpha-pods.txt was not read in full" in w for w in out["warnings"])
+
+
+def test_a_hosts_machines_are_counted_only_where_the_list_places_them():
+    host = {"A": [_row("h1")]}
+
+    def count(vms: dict | None) -> str | None:
+        return dict(_index(estate_boxes.compose(_lists(vms, host)))["host/h1"]["facts"]).get(
+            "Virtual machines")
+    assert count({"A": [_vm("web", "h1")]}) == "1"
+    assert count({"A": [_vm("web", "elsewhere")]}) == "0"
+    assert count({"A": [_row("web", State="Powered On")]}) is None       # no Host column
+    assert count({}) is None
+    assert count({"B": [_vm("web", "h1")]}) is None
+
+
+def test_a_machine_with_no_state_is_not_called_off():
+    box = _index(estate_boxes.compose(_lists({"A": [_row("web")]})))["vm/A/web"]
+    assert "off" not in box and "Power" not in dict(box["facts"])
+
+
+def test_warnings_name_what_was_not_read_or_not_drawn(tmp_path):
+    lists = {**_lists({"A": [_vm("web")]}, {"A": [_row("h1", Version="1.0.0", Model="Abacus 1")]}),
+             "unreadable": ["vms B.csv (no heading)"]}
+    out = estate_boxes.compose(lists, _export(tmp_path, "stray", nodes=("n1",)), {
+        "sites": {"A": "a", "Aa": "a"},
+        "openshift": {"clusters": [{"prefix": "none-", "id": "none", "exprot": "stray"}]}})
+    for text in ("vms B.csv (no heading) could not be read", "site 'Aa', but no list",
+                 "labelled 'stray' was read, but no declared cluster names it",
+                 "none is not drawn: no machine's name starts with its prefix 'none-'",
+                 "none declares 'exprot'", "1 host(s) give ESXi version '1.0.0'",
+                 "1 host(s) give server model 'Abacus 1'"):
+        assert any(text in w for w in out["warnings"]), text
+
+
+# ── software and its dates ──
+
+def _guest(name: str, decl: dict | None = None) -> dict:
+    return estate_boxes.compose(_lists({"A": [_vm("web", **{"Guest OS": name})]}), None, decl)
+
+
+def test_an_extension_on_offer_is_not_support_anyone_holds():
+    rhel = _guest("Red Hat Enterprise Linux 8 (64-bit)")["software"]["rhel-8"]
+    assert (rhel["eos"], rhel["eol"], rhel["extOffer"]) == ("2024-05-31", "2029-05-31", "2033-05-31")
+    assert rhel["extOfferNote"] and "ext" not in rhel and "extNote" not in rhel
+    windows = _guest("Microsoft Windows Server 2019 (64-bit)")["software"]["windows-server-2019"]
+    assert (windows["eos"], windows["eol"]) == ("2024-01-09", "2029-01-09")
+    for entry in (rhel, windows):
+        assert set(entry) <= {"name", "version", "eos", "eol", "extOffer", "extOfferNote", "url",
+                              "src", "note"}
+
+
+def _line(*variants: dict) -> dict:
+    return {"id": "thing-1", "variants": list(variants)}
+
+
+def _phases(*phases: tuple[str, ...], after: str = "end-of-support", name: str = "v") -> dict:
+    return {"name": name, "after": after, "phases": [
+        dict(zip(("until", "band", "condition"), p, strict=False)) for p in phases]}
+
+
+FULL, FIXES = ("2030-01-31", "supported"), ("2032-01-31", "security-only")
+
+
+@pytest.mark.parametrize(("variants", "expected"), [
+    ([_phases(FULL, FIXES)], {"eos": "2030-01-31", "eol": "2032-01-31"}),
+    ([_phases(FULL)], {"eol": "2030-01-31"}),            # one phase: one date, not two
+    ([_phases(FULL, (*FIXES, "paid plan"))],
+     {"eol": "2030-01-31", "extOffer": "2032-01-31", "extOfferNote": "paid plan"}),
+    ([_phases(FULL, (*FIXES, "plan one"), ("2033-01-31", "security-only", "plan two"))],
+     {"eol": "2030-01-31", "extOffer": "2033-01-31",
+      "extOfferNote": "plan one to 2032-01-31; then plan two to 2033-01-31"}),
+    ([_phases(FULL, after="unknown")],
+     {"eol": "2030-01-31", "note": "The source gives the end of security fixes as a minimum, so it "
+                                   "may be later."}),
+    ([_phases(FULL, name="first"), _phases(FIXES, name="second")],
+     {"note": "No date is given: the sources read this release in more than one way (first; "
+              "second)."})])
+def test_each_shape_of_lifecycle_line_gives_its_own_dates(variants, expected):
+    composer = estate_boxes._Composer({}, None, None)
+    assert composer._line_entry(_line(*variants), "Thing") == {
+        "name": "Thing", "version": "1", **expected}
+
+
+def test_a_name_two_lines_match_cites_neither(monkeypatch):
+    line = {"match": {"kind": "os", "names": ["Example OS"]}}
+    monkeypatch.setattr(estate_boxes.lifecycle, "match_lines", lambda *_a: [
+        {**_line(_phases(FULL)), **line}, {**_line(_phases(FIXES)), **line, "id": "thing-2"}])
+    out = _guest("Microsoft Windows Server 2019 (64-bit)")   # which the guest table would settle
+    assert "sw" not in _index(out)["vm/A/web"] and out["software"] == {}
+    assert any("which no table grades" in w for w in out["warnings"])
+
+
+def test_an_image_rule_replaces_what_the_tables_say(tmp_path):
+    pods = (("shop", "kv-0", "Running", "alpha-1", "kv", "library/redis:7.2.77"),)
+    reading = _export(tmp_path, nodes=("alpha-1",), pods=pods)
+    lists, decl = _lists({"A": [_vm("alpha-1")]}), _cluster()
+    ids = _index(estate_boxes.compose(lists, reading, decl))
+    assert ids["ctr/alpha/shop/kv-0/main"]["sw"] == ["redis-7.2"]
+    decl["openshift"]["image_software"] = [{"match": "redis", "sw": ["ours-kv", "ours-kit"]}]
+    out = estate_boxes.compose(lists, reading, decl)
+    assert _index(out)["ctr/alpha/shop/kv-0/main"]["sw"] == ["ours-kv", "ours-kit"]
+    assert out["software"] == {}
+
+
+def test_a_declared_model_id_is_the_callers_to_define():
+    lists = _lists(hosts={"A": [_row("h1", Model="PowerEdge R650")]})
+    out = estate_boxes.compose(lists, None, {"hosts": {"models": [{"match": "h1", "sw": "our-r650"}]}})
+    host = _index(out)["host/h1"]
+    assert (host["sw"], host["sub"], out["software"]) == (["our-r650"], "Dell PowerEdge R650", {})
+
+
+def test_a_part_with_words_and_empty_fields_is_left_out():
+    decl = {"subs": {"vm": ["ip {ip}", "{name} on {host}"]}}
+    ids = _index(estate_boxes.compose(_lists({"A": [_vm("web")]}), None, decl))
+    assert ids["vm/A/web"]["sub"] == "web on"       # one of its fields has a value, so it stays

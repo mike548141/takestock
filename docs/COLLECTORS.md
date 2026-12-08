@@ -1612,27 +1612,55 @@ label is the file name's, never anything inside the files.
 | `<cluster>-cluster.txt` | the API server's URL on the first line, then `oc get clusterversion` |
 | `<cluster>-nodes.txt` | `oc get nodes -o wide` |
 | `<cluster>-node-sizes.txt` | `oc get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.capacity.cpu,MEMORY:.status.capacity.memory,OS:.status.nodeInfo.operatingSystem` |
-| `<cluster>-pods.txt` | `oc get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,STATUS:.status.phase,NODE:.spec.nodeName,OWNER:.metadata.ownerReferences[0].name,CONTAINERS:.spec.containers[*].name,IMAGES:.spec.containers[*].image,DIGESTS:.status.containerStatuses[*].imageID,STATUSNAMES:.status.containerStatuses[*].name`; the last column is optional (see *Digests*) |
+| `<cluster>-pods.txt` | `oc get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,STATUS:.status.phase,NODE:.spec.nodeName,OWNER:.metadata.ownerReferences[0].name,CONTAINERS:.spec.containers[*].name,IMAGES:.spec.containers[*].image,DIGESTS:.status.containerStatuses[*].imageID,STATUSNAMES:.status.containerStatuses[*].name,OWNERKIND:.metadata.ownerReferences[0].kind`; the last two columns are optional (see *Digests* and *Whose pod it is*) |
 | `<cluster>-workloads.txt` | `oc get deployment,deploymentconfig,statefulset,daemonset,cronjob -A -o wide` |
 | `<cluster>-routes.txt` | `oc get route -A` |
 | `<cluster>-services.txt` | `oc get svc -A` |
-| `<cluster>-operators.txt` | `oc get subscriptions -A` |
+| `<cluster>-operators.txt` | `oc get subscriptions -A`, or `oc get operators` |
 
 `oc` prints fixed-width tables, and each is read by its heading: a run of
 words separated by single spaces is one column, and each row is cut where the
-heading's columns start. The workloads file holds one table per kind,
-separated by blank lines. A file that is missing is listed in a coverage gap.
+heading's columns start. The workloads file holds one table per kind. A line
+is a heading only when it names the columns that kind of file needs, so a
+table with no blank line before it is still found, and warnings `oc` printed
+into the file are passed over. A row laid out to other widths is read cell by
+cell when it has one cell per column. Tabs, Windows line endings, and UTF-8 or
+UTF-16 with or without a byte-order mark are read too.
+
+A file that is missing is listed in a coverage gap. So is whatever could not
+be read in a file that is there: a table without the columns it needs (a
+namespaced kind saved without `-A`, for one), a row that fits no heading, a
+repeated row, or a nodes, pods, workloads or cluster file with nothing in it.
+The gap names the file and quotes the first such line, and those lines give no
+rows.
 
 **The reading.** Per cluster: the API URL and release; the nodes, with sizes,
 roles and OS image; every namespace a workload or a pod is in; the workloads,
 with kind, namespace, readiness, age and images; the pods, each matched to its
-workload (the pod's owner equals the workload's name or starts with
-`<name>-`, the longest name winning; a pod no workload owns stays under its
-namespace); the containers, with each image reference split into registry,
+workload; the containers, with each image reference split into registry,
 repository, tag and digest; and the routes, services and operator
 subscriptions as rows. A deploymentconfig's table names no image, so its
 images are read from the running pods of its current revision in its own
-namespace (owner `<name>-<revision>`).
+namespace (owner `<name>-<revision>`). What could not be read is under
+`unread`.
+
+**Whose pod it is.** A pod belongs to the workload in its namespace whose kind
+gives what it creates the name of the pod's owner:
+
+| Workload | Its pods' owner |
+|---|---|
+| deployment | a ReplicaSet, `<name>-<hash>`: 5 to 10 of the characters `4` to `9`, `b`, `c`, `d` and `f` |
+| deploymentconfig | a ReplicationController, `<name>-<revision>` |
+| cronjob | a Job, `<name>-<scheduled time>`: 8 digits, or 10 on old releases |
+| statefulset, daemonset | itself, `<name>` |
+
+An owner whose name only extends a workload's name is something else (an
+index an operator runs as `web-search` beside a deployment `web`), and its
+pods stay under their namespace with their owner's name. With the optional
+`OWNERKIND` column the owner's kind must agree as well; without it, an
+operator's resource that has exactly a statefulset's or daemonset's name
+cannot be told from it. A Job started by hand from a cronjob has a name of
+its own, so its pods are given to no workload.
 
 **Digests.** `CONTAINERS` and `IMAGES` follow the pod spec's container order,
 but `DIGESTS` follows the container statuses, which the kubelet lists by
@@ -1659,7 +1687,9 @@ prints the reading as JSON.
 (cert-manager, Grafana, Jenkins, SonarQube, PostgreSQL, Redis, RabbitMQ,
 Keycloak, Python, Node.js, the Red Hat Universal Base Images and OpenShift's
 own release and component images) to a product, the version taken from the
-tag or from the repository's name. An image it does not name, or one
+tag or from the repository's name. A tag gives a version only when it starts
+with one and then ends or goes on with `-`, `_` or `+`, so a tag that is a
+commit hash gives none. An image it does not name, or one
 referenced by digest alone, is not graded. **Support status** is looked up in
 the software lifecycle table by product and version, exact matches only, on
 the export's date, as `vsphere_lists` does; `settings: {lifecycle: ...}`
@@ -1668,9 +1698,9 @@ names another table.
 **Dates.** The exports carry no date, so every row is dated by the oldest
 file's modification date.
 
-**Coverage gaps.** Files missing for a cluster; a lifecycle table named in
-`settings:` that cannot be read. With no input, or no export files in the
-folder, nothing is written.
+**Coverage gaps.** Files missing for a cluster; files not read in full; a
+lifecycle table named in `settings:` that cannot be read. With no input, or no
+export files in the folder, nothing is written.
 
 **Cannot see.** What runs inside a container, the contents of an image and
 its known vulnerabilities, network policy, secrets, and any cluster no file

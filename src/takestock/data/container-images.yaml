@@ -17,9 +17,11 @@
 #                     after the registry and before the tag (registry names are never matched)
 #     product         the product name a software-lifecycle.yaml line recognises
 #     kind            the lifecycle row kind: application or os
-#     version         where the version comes from: `tag` (default) reads the leading digits of
-#                     the tag, with any leading "v" dropped ("v1.14.4" gives 1.14.4, "16.4-alpine"
-#                     gives 16.4); `repository` reads the named group `version` of `match`
+#     version         where the version comes from: `tag` (default) reads the dotted number the
+#                     tag starts with, with any leading "v" dropped, when the tag ends there or a
+#                     "-", "_" or "+" follows ("v1.14.4" gives 1.14.4, "16.4-alpine" gives 16.4,
+#                     and "16e4f2a" or "7.2rc1" gives none); `repository` reads the named group
+#                     `version` of `match`
 #     note            optional: what a reader should know about the mapping
 schema: 1
 images:

@@ -267,6 +267,23 @@ def _product_band(row: dict, as_of: date) -> tuple[str, str, str]:
     return END_OF_SUPPORT, "", last_free
 
 
+def windows_product_row(dataset: dict, product: str) -> dict | None:
+    """The LTSC or Server row of ``data/windows-lifecycle.yaml`` named exactly ``product``,
+    ignoring case and repeated spaces, or None."""
+    folded = _fold(product)
+    return next((row for table in ("windows_server", "windows_ltsc")
+                 for row in dataset.get(table) or []
+                 if folded and _fold(row.get("product")) == folded), None)
+
+
+def windows_dates(row: dict) -> dict:
+    """An LTSC or Server row's end dates, in the shape :func:`line_dates` gives."""
+    mainstream, extended = str(row.get("mainstream_end") or ""), str(row.get("extended_end") or "")
+    return {"full": mainstream if extended else "", "security": extended or mainstream,
+            "paid": [(str(row["esu_end"]), _ESU_CONDITION)] if row.get("esu_end") else [],
+            "minimum": False, "variants": []}
+
+
 def windows_product_support(dataset: dict, product: str, as_of: date) -> dict | None:
     """The band on ``as_of`` of the LTSC or Server release named ``product``, or None.
 
@@ -275,17 +292,15 @@ def windows_product_support(dataset: dict, product: str, as_of: date) -> dict | 
     spaces. The result carries ``band``, ``condition`` and ``holds_until``
     (the last day without a paid extension), and the row's own end dates.
     """
-    folded = _fold(product)
-    for table in ("windows_server", "windows_ltsc"):
-        for row in dataset.get(table) or []:
-            if folded and _fold(row.get("product")) == folded:
-                band, condition, until = _product_band(row, as_of)
-                return {"band": band, "condition": condition, "holds_until": until,
-                        "product": str(row["product"]),
-                        "mainstream_end": str(row.get("mainstream_end") or ""),
-                        "extended_end": str(row.get("extended_end") or ""),
-                        "esu_end": str(row.get("esu_end") or "")}
-    return None
+    row = windows_product_row(dataset, product)
+    if row is None:
+        return None
+    band, condition, until = _product_band(row, as_of)
+    return {"band": band, "condition": condition, "holds_until": until,
+            "product": str(row["product"]),
+            "mainstream_end": str(row.get("mainstream_end") or ""),
+            "extended_end": str(row.get("extended_end") or ""),
+            "esu_end": str(row.get("esu_end") or "")}
 
 
 def _ga_table(dataset: dict, build: int, edition: str) -> dict | None:
@@ -520,6 +535,38 @@ def line_support(line: dict, as_of: date) -> dict:
     return {"band": band, "condition": cond,
             "holds_until": untils.pop() if len(untils) == 1 else "",
             "reason": "" if len(untils) <= 1 else "the band agrees; the date it holds to differs by variant"}
+
+
+def line_dates(line: dict) -> dict:
+    """A line's end dates, whatever today is.
+
+    * ``full``: the last day of full support, where the source gives security
+      fixes a later end of their own; blank on a line with a single phase, whose
+      source states only when security fixes stop;
+    * ``security``: the last day security fixes ship to everyone;
+    * ``paid``: ``(until, condition)`` for each later phase that has to be
+      bought, in date order;
+    * ``minimum``: whether ``security`` is only the earliest it could be (the
+      source says "at least");
+    * ``variants``: the variants' names when there are several. Their dates can
+      differ, so none is given.
+    """
+    out: dict = {"full": "", "security": "", "paid": [], "minimum": False, "variants": []}
+    variants = line.get("variants") or []
+    if len(variants) != 1:
+        out["variants"] = [str(v.get("name") or "") for v in variants]
+        return out
+    phases = variants[0].get("phases") or []
+    free = [p for p in phases if not p.get("condition")]
+    if free:
+        out["security"] = str(free[-1]["until"])
+        if free[-1].get("band") != SUPPORTED:
+            out["full"] = next((str(p["until"]) for p in reversed(free)
+                                if p.get("band") == SUPPORTED), "")
+    out["paid"] = [(str(p["until"]), str(p["condition"])) for p in phases if p.get("condition")]
+    out["minimum"] = bool(free) and not out["paid"] and (
+        str(variants[0].get("after") or UNKNOWN_SUPPORT) == UNKNOWN_SUPPORT)
+    return out
 
 
 def derive_census_support(rows: list[dict], dataset: dict, as_of: str,

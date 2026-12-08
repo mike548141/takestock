@@ -125,7 +125,7 @@ def test_pods_go_to_the_longest_matching_workload(reading):
     pods = {p["name"]: p for p in _alpha(reading)["pods"]}
     assert pods["web-6d4f8-abcde"]["workload"] == "deployment/web"
     assert pods["web-api-5c7b9-klmno"]["workload"] == "deployment/web-api"
-    assert pods["nightly-a1b2c-pqrst"]["workload"] == "cronjob/nightly"
+    assert pods["nightly-31578600-pqrst"]["workload"] == "cronjob/nightly"
     assert pods["ledger-3-uvwxy"]["workload"] == "deploymentconfig/ledger"
     assert pods["db-0"]["workload"] == "statefulset/db"
     assert pods["oneoff-x1"]["workload"] == ""
@@ -276,3 +276,191 @@ def test_a_deploymentconfig_reads_only_its_own_namespaces_pods(tmp_path):
     images = {w["namespace"]: w["images"] for w in c["workloads"]}
     assert images == {"blue": ["r.example.test/ledger:1"], "green": ["r.example.test/ledger:2"]}
     assert [w.get("age") for w in c["workloads"]] == ["", ""]
+
+
+# ── which workload owns a pod ──
+
+def _table(*rows: tuple[str, ...]) -> str:
+    """Rows laid out as ``oc`` prints them: columns padded to the widest value, three spaces apart."""
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return "".join("   ".join(v.ljust(w) for v, w in zip(r, widths, strict=True)).rstrip() + "\n"
+                   for r in rows)
+
+
+def _owned(owner: str, workloads: list[tuple[str, str]], kind: str = "", pod: str = "") -> str:
+    found = openshift_export.owner_workload(
+        {"namespace": "shop", "name": pod or f"{owner}-x", "owner": owner, "owner_kind": kind},
+        [{"kind": k, "name": n, "namespace": "shop"} for k, n in workloads])
+    return f"{found['kind']}/{found['name']}" if found else ""
+
+
+@pytest.mark.parametrize(("owner", "workload"), [
+    ("web-6d4f8", ("deployment", "web")), ("web-5d59d67564", ("deployment", "web")),
+    ("ledger-12", ("deploymentconfig", "ledger")), ("nightly-31578600", ("cronjob", "nightly")),
+    ("nightly-1894716000", ("cronjob", "nightly")), ("store", ("statefulset", "store")),
+    ("agent", ("daemonset", "agent"))])
+def test_each_kind_owns_what_it_names(owner, workload):
+    assert _owned(owner, [workload]) == "/".join(workload)
+
+
+@pytest.mark.parametrize(("owner", "workload"), [
+    ("catalogue-index", ("statefulset", "catalogue")),    # run by an operator
+    ("web-migrate", ("deployment", "web")),               # a Job of its own
+    ("orders-purge-31578600", ("deployment", "orders")),  # a cronjob the export does not list
+    ("orders-31578600", ("deployment", "orders")),
+    ("orders-31578600", ("deploymentconfig", "orders")),
+    ("web-bff", ("deployment", "web")), ("web-1", ("statefulset", "web")),
+    ("nightly-by-hand", ("cronjob", "nightly")), ("web", ("deployment", "web"))])
+def test_an_owner_whose_name_only_extends_a_workloads_is_not_its_own(owner, workload):
+    assert _owned(owner, [workload]) == ""
+
+
+def test_the_owners_kind_must_agree_where_the_export_gives_it():
+    both = [("statefulset", "store"), ("deployment", "web")]
+    assert _owned("store", both, "StatefulSet") == "statefulset/store"
+    assert _owned("store", both, "StoreCluster") == ""
+    assert _owned("web-6d4f8", both, "ReplicaSet") == "deployment/web"
+    assert _owned("web-6d4f8", both, "Job") == ""
+
+
+def test_workloads_of_one_name_each_get_their_own_pods():
+    same = [("deployment", "web"), ("deploymentconfig", "web"), ("statefulset", "web"),
+            ("daemonset", "web"), ("cronjob", "web")]
+    assert _owned("web-6d4f8", same) == "deployment/web"
+    assert _owned("web-3", same) == "deploymentconfig/web"
+    assert _owned("web-31578600", same) == "cronjob/web"
+    assert _owned("web", same, pod="web-0") == "statefulset/web"
+    assert _owned("web", same, pod="web-k2x9p") == "daemonset/web"
+    assert _owned("web", same, pod="web-neither-one") == ""
+
+
+def test_a_workload_listed_with_no_kind_is_matched_by_any_kinds_names(tmp_path):
+    """``oc get deployment -A`` alone prints the name with no kind before it."""
+    (tmp_path / "gamma-workloads.txt").write_text(
+        _table(("NAMESPACE", "NAME", "READY"), ("shop", "web", "1/1")))
+    (tmp_path / "gamma-pods.txt").write_text(_pods(("shop", "web-6d4f8-abcde", "web-6d4f8")))
+    c = openshift_export.read_folder(tmp_path)["clusters"][0]
+    assert [(w["kind"], w["name"], w["pods"]) for w in c["workloads"]] == [
+        ("", "web", ["web-6d4f8-abcde"])]
+
+
+def _pods(*rows: tuple[str, str, str]) -> str:
+    return _table(("NAMESPACE", "POD", "STATUS", "NODE", "OWNER", "CONTAINERS", "IMAGES"),
+                  *((ns, pod, "Running", "n1", owner, "main", "r.example.test/app:1")
+                    for ns, pod, owner in rows))
+
+
+# ── files that are not the plain table ──
+
+PODS = _pods(("shop", "web-6d4f8-abcde", "web-6d4f8"), ("shop", "store-0", "store"))
+
+
+def _read(tmp_path: Path, kind: str, data: str | bytes) -> dict:
+    path = tmp_path / f"gamma-{kind}.txt"
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+    return openshift_export.read_cluster("gamma", {kind: path})
+
+
+@pytest.mark.parametrize("data", [
+    PODS.encode("utf-8-sig"), PODS.encode("utf-16"), PODS.encode("utf-16-le"),
+    PODS.encode("utf-16-be"), PODS.replace("\n", "\r\n").encode(),
+    b"Warning: that kind is deprecated\n" + PODS.encode(),
+    b"W0115 10:15:00.000000   99 warnings.go:70] that kind is deprecated\n" + PODS.encode(),
+    "\n".join("\t".join(line.split()) for line in PODS.splitlines()).encode()],
+    ids=["utf-8 mark", "utf-16 mark", "utf-16-le", "utf-16-be", "crlf", "warning", "log line",
+         "tabs"])
+def test_the_ordinary_ways_a_saved_table_differs_are_read(tmp_path, data):
+    c = _read(tmp_path, "pods", data)
+    assert [(p["namespace"], p["name"], p["status"], p["owner"]) for p in c["pods"]] == [
+        ("shop", "web-6d4f8-abcde", "Running", "web-6d4f8"), ("shop", "store-0", "Running", "store")]
+    assert c["unread"] == []
+
+
+def test_a_second_heading_starts_a_table_with_no_blank_line_before_it(tmp_path):
+    c = _read(tmp_path, "workloads",
+              _table(("NAMESPACE", "NAME", "READY"), ("shop", "deployment.apps/web", "1/1"))
+              + _table(("NAMESPACE", "NAME", "REVISION", "DESIRED", "CURRENT"),
+                       ("a-longer-namespace", "deploymentconfig.apps/ledger", "3", "1", "1")))
+    assert [(w["namespace"], w["kind"], w["name"], w["ready"]) for w in c["workloads"]] == [
+        ("shop", "deployment", "web", "1/1"),
+        ("a-longer-namespace", "deploymentconfig", "ledger", "1/1")]
+    assert c["unread"] == []
+
+
+def test_rows_printed_to_other_widths_are_read_cell_by_cell(tmp_path):
+    wide = _pods(("a-much-longer-namespace", "store-0", "store")).splitlines()[1]
+    c = _read(tmp_path, "pods", PODS + wide + "\nshop   half-a-row\n")
+    assert [(p["namespace"], p["name"], p["owner"]) for p in c["pods"]][-1] == (
+        "a-much-longer-namespace", "store-0", "store")
+    assert len(c["pods"]) == 3
+    [u] = c["unread"]
+    assert (u["kind"], u["file"], u["whole"]) == ("pods", "gamma-pods.txt", False)
+    assert u["why"].startswith("1 line(s) not read") and "'shop half-a-row'" in u["why"]
+
+
+@pytest.mark.parametrize(("kind", "data", "why"), [
+    ("pods", "error: You must be logged in\n", "'error: You must be logged in'"),
+    ("pods", _table(("NAME", "READY"), ("web-0", "1/1")), "a heading with NAMESPACE, POD, STATUS"),
+    ("pods", "", "it holds no table"), ("pods", "No resources found\n", "it holds no table"),
+    ("workloads", _table(("NAME", "READY"), ("deployment.apps/web", "1/1")),
+     "a heading with NAMESPACE, NAME")])
+def test_a_file_without_its_table_is_reported_and_gives_no_rows(tmp_path, kind, data, why):
+    c = _read(tmp_path, kind, data)
+    assert c[kind] == [] and c["namespaces"] == []
+    [u] = c["unread"]
+    assert u["whole"] is True and why in u["why"]
+    assert kind in openshift_export.unread_kinds(c)
+
+
+def test_a_kind_a_cluster_may_have_none_of_can_be_empty(tmp_path):
+    c = _read(tmp_path, "routes", "No resources found\n")
+    assert (c["routes"], c["unread"]) == ([], [])
+    assert "routes" not in openshift_export.unread_kinds(c)
+    assert len(_read(tmp_path, "operators", _table(("NAME", "AGE"), ("cert-tool.ns", "9d")))
+               ["operators"]) == 1
+
+
+def test_absent_columns_and_repeated_or_blank_rows_are_reported(tmp_path):
+    c = _read(tmp_path, "pods", _table(("NAMESPACE", "POD", "STATUS", "NODE", "OWNER"),
+                                       ("shop", "a", "Running", "n1", "<none>"),
+                                       ("shop", "a", "Running", "n1", "<none>"),
+                                       ("<none>", "b", "Running", "n1", "<none>")))
+    assert [p["name"] for p in c["pods"]] == ["a"]
+    [u] = c["unread"]
+    assert "no column CONTAINERS, IMAGES" in u["why"]
+    assert "1 row(s) not read, repeating" in u["why"] and "with no NAMESPACE or no POD" in u["why"]
+
+
+def test_the_cluster_file_gives_its_url_past_a_warning(tmp_path):
+    table = _table(("NAME", "VERSION", "STATUS"), ("version", "4.16.9", "Cluster  version is 4.16.9"))
+    c = _read(tmp_path, "cluster", "Warning: old client\nhttps://api.gamma.example.test\n" + table)
+    assert (c["api"], c["version"], c["unread"]) == ("https://api.gamma.example.test", "4.16.9", [])
+    assert _read(tmp_path, "cluster", "error: no route to host\n")["api"] == ""
+
+
+def test_a_file_not_read_in_full_is_a_gap_of_its_own(tmp_path):
+    folder = _copy(tmp_path)
+    (folder / "alpha-pods.txt").write_text("error: You must be logged in\n")
+    gaps = [str(g) for g in openshift_export.read(_ctx(folder)).gaps]
+    assert any("could not be read in full" in g and "alpha-pods.txt" in g for g in gaps)
+
+
+# ── images ──
+
+@pytest.mark.parametrize(("tag", "version"), [
+    ("16.4", "16.4"), ("v16.4", "16.4"), ("16.4-alpine", "16.4"), ("16.4_2", "16.4"),
+    ("16.4+build", "16.4"), ("16e4f2a", ""), ("16.4rc1", ""), ("release-16", ""), ("latest", "")])
+def test_a_tags_version_stops_at_the_tags_end_or_a_separator(tag, version):
+    found = openshift_export.image_product(config.load_container_images(), "library/postgres", tag)
+    assert found["version"] == version
+
+
+def test_a_pod_counts_once_for_an_image_several_of_its_containers_run(tmp_path):
+    (tmp_path / "gamma-pods.txt").write_text(_table(
+        ("NAMESPACE", "POD", "STATUS", "NODE", "OWNER", "CONTAINERS", "IMAGES"),
+        ("cache", "kv-0", "Running", "n1", "kv", "a,b,c", "redis:7.2.77,r.test/x:1,redis:7.2.77")))
+    reading = openshift_export.read_folder(tmp_path)
+    assert [(i["image"], i["pods"]) for i in openshift_export.register(reading)["images"]] == [
+        ("redis:7.2.77", 1), ("r.test/x:1", 1)]
+    [row] = [a for a in openshift_export.read(_ctx(tmp_path)).records if "redis" in a.name]
+    assert (row.hosts_count, row.extra["pods"]) == (1, "1")

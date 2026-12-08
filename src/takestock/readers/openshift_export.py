@@ -13,22 +13,31 @@ kinds, and the command each holds the output of:
                        MEMORY:...,OS:...`` (capacity CPU, memory and OS)
 ``<c>-pods.txt``       ``oc get pods -A -o custom-columns=NAMESPACE:...,
                        POD:...,STATUS:...,NODE:...,OWNER:...,CONTAINERS:...,
-                       IMAGES:...,DIGESTS:...[,STATUSNAMES:...]``; the
-                       last ones are comma-joined lists (see *Digests*)
+                       IMAGES:...,DIGESTS:...[,STATUSNAMES:...]
+                       [,OWNERKIND:...]``; ``CONTAINERS`` to
+                       ``STATUSNAMES`` are comma-joined lists (see *Digests*)
 ``<c>-workloads.txt``  ``oc get deployment,deploymentconfig,statefulset,
                        daemonset,cronjob -A -o wide``: one table per kind,
                        separated by blank lines, ``NAME`` written
                        ``<kind>.<group>/<name>``
 ``<c>-routes.txt``     ``oc get route -A``
 ``<c>-services.txt``   ``oc get svc -A``
-``<c>-operators.txt``  ``oc get subscriptions -A``
+``<c>-operators.txt``  ``oc get subscriptions -A``, or ``oc get operators``
 =====================  =====================================================
 
 ``oc`` prints fixed-width tables. A heading is read as columns, a run of
 words separated by single spaces being one column and two or more spaces
 separating columns, and each row is cut at the columns' starting positions.
-A kind with no file is reported as a gap, never as an error. Nothing here
-contacts a cluster.
+A row whose cells start elsewhere (``oc`` can print a long list in parts of
+different widths) is read cell by cell when it has one per column. A line is
+a heading only when it names the columns the kind needs (:data:`NEEDED`), so a
+second table with no blank line before it is found, and the warnings ``oc``
+prints are passed over. Files may be UTF-8 or UTF-16, with or without a
+byte-order mark, and a table may be separated by tabs.
+A kind with no file is reported as a gap, never as an error, and so is every
+part of a file that could not be read (``unread`` in the reading): a table
+without the columns it needs, a row that fits no heading, a file that should
+never be empty and is. Nothing here contacts a cluster.
 
 **The reading** (:func:`read_folder`), per cluster: the API URL and version;
 the nodes, with their sizes, roles and OS image; the namespaces (every
@@ -37,14 +46,25 @@ readiness and images; the pods, each matched to the workload that owns it;
 the containers, with each image reference split into registry, repository,
 tag and digest; and the routes, services and operator subscriptions as rows.
 
-**Matching pods to workloads.** A pod's owner (``OWNER``, the first owner
-reference: a ReplicaSet, a ReplicationController, a Job or the workload
-itself) belongs to a workload in the same namespace when it equals the
-workload's name or starts with ``<name>-``; the longest such name wins, so
-``web-api-7d9f`` goes to ``web-api`` rather than ``web``. A pod no workload
-owns is kept under its namespace. A deploymentconfig's table names no image,
-so its images are read from the running pods of its current revision (owner
-``<name>-<REVISION>``).
+**Matching pods to workloads.** A pod's owner is ``OWNER``, the first owner
+reference. It belongs to a workload in the same namespace when it has the name
+that kind of workload gives what it creates:
+
+* a deployment's ReplicaSet, ``<name>-<hash>``, the hash being 5 to 10 of the
+  characters ``4`` to ``9``, ``b``, ``c``, ``d`` and ``f``;
+* a deploymentconfig's ReplicationController, ``<name>-<revision>``;
+* a cronjob's Job, ``<name>-<time>``, the scheduled time in minutes (8
+  digits) or, on old releases, seconds (10 digits);
+* a statefulset or daemonset itself, by its own name.
+
+An owner whose name only extends a workload's is not that workload's:
+``web-search``, an index an operator runs, is not ``web``. Where the export has
+the optional ``OWNERKIND`` column (``.metadata.ownerReferences[0].kind``), the
+owner's kind must agree too. A pod no workload owns is kept under its
+namespace, with its owner's name. A Job someone started by hand from a cronjob
+has a name of its own, so its pods are among them. A deploymentconfig's table
+names no image, so its images are read from the running pods of its current
+revision (owner ``<name>-<REVISION>``).
 
 **Digests.** ``CONTAINERS`` and ``IMAGES`` follow the pod spec's container
 order; ``DIGESTS`` (``.status.containerStatuses[*].imageID``) follows the
@@ -119,9 +139,46 @@ register_informational_prefixes(NODES_FLAG, IMAGE_FLAG, SCOPE_FLAG)
 NONE_VALUES = frozenset({"", "<none>", "<unknown>"})
 
 _COLUMN = re.compile(r"\S+(?: \S+)*")
-_TAG_VERSION = re.compile(r"v?(\d+(?:\.\d+)*)")
+#: A tag's version ends the tag or is followed by a separator: ``16e4f2a`` is a
+#: build's own name, not version 16.
+_TAG_VERSION = re.compile(r"v?(\d+(?:\.\d+)*)(?=$|[-_+])")
 _FILE = re.compile(r"^(?P<cluster>.+)-(?P<kind>" + "|".join(
     sorted((re.escape(k) for k in KINDS), key=len, reverse=True)) + r")\.txt$")
+
+#: The columns a table of each kind is recognised by; without them it is not read.
+NEEDED: dict[str, tuple[str, ...]] = {
+    "cluster": ("NAME", "VERSION"), "nodes": ("NAME", "STATUS"),
+    "node-sizes": ("NAME", "CPU", "MEMORY"), "pods": ("NAMESPACE", "POD", "STATUS"),
+    "workloads": ("NAMESPACE", "NAME"), "routes": ("NAMESPACE", "NAME"),
+    "services": ("NAMESPACE", "NAME"), "operators": ("NAME",),
+}
+
+#: Columns whose absence is reported though the table is still read.
+EXPECTED: dict[str, tuple[str, ...]] = {"pods": ("NODE", "OWNER", "CONTAINERS", "IMAGES")}
+
+#: The kinds every cluster has something of, so an empty file is a failed export.
+NEVER_EMPTY = ("cluster", "nodes", "pods", "workloads")
+
+#: What ``oc`` prints beside a table when its messages are saved with its output.
+_MESSAGE = re.compile(r"Warning: |No resources found|[IW]\d{4} \d\d:\d\d:\d\d\.\d+ ")
+
+#: What follows ``<workload name>-`` in the name of the owner each kind creates.
+#: Kubernetes writes a deployment's template hash in ten characters only, and a
+#: cronjob's scheduled time in minutes (seconds before 1.21), so no two overlap
+#: in practice.
+_OWNER_SUFFIX = {
+    "deployment": re.compile(r"[4-9bcdf]{5,10}"),
+    "deploymentconfig": re.compile(r"\d{1,7}"),
+    "cronjob": re.compile(r"[23]\d{7}|[12]\d{9}"),
+}
+
+#: The kind of owner each kind of workload puts on its pods; any other kind is its own.
+_OWNER_KIND = {"deployment": "replicaset", "deploymentconfig": "replicationcontroller",
+               "cronjob": "job"}
+
+#: What follows the owner's name in the pod names of the kinds that own pods
+#: directly: a statefulset's ordinal, a daemonset's five random characters.
+_POD_SUFFIX = {"statefulset": re.compile(r"\d{1,4}"), "daemonset": re.compile(r"[a-z0-9]{5}")}
 
 Row = dict[str, str]
 
@@ -161,6 +218,77 @@ def tables(text: str) -> list[list[Row]]:
 def table(text: str) -> list[Row]:
     """The rows of every table in ``text``, one after another."""
     return [r for t in tables(text) for r in t]
+
+
+def decode(data: bytes) -> str:
+    """A saved file's text: UTF-8, or UTF-16 as some shells' redirects write, marked or not."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    if b"\0" in data[:2]:
+        return data.decode("utf-16-be" if data[0] == 0 else "utf-16-le", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def fit_row(line: str, header: str) -> Row | None:
+    """One row under ``header``, or None when its cells cannot be told apart.
+
+    Cells start where the heading's columns do. A row printed to other widths is
+    read cell by cell when it has exactly one for each column, and a table
+    separated by tabs is cut at them.
+    """
+    if "\t" in header:
+        names, cells = header.split("\t"), line.split("\t")
+        cells += [""] * (len(names) - len(cells))
+        return (None if len(cells) > len(names) else
+                {n.strip().upper(): "" if c.strip() in NONE_VALUES else c.strip()
+                 for n, c in zip(names, cells, strict=True)})
+    cols = columns(header)
+    starts, last = {start for _name, start in cols}, cols[-1][1]
+    runs = list(_COLUMN.finditer(line.rstrip()))
+    if all(m.start() in starts or m.start() >= last for m in runs):
+        return split_row(line, cols)
+    if len(runs) == len(cols):
+        return {name.upper(): "" if m.group(0) in NONE_VALUES else m.group(0)
+                for (name, _start), m in zip(cols, runs, strict=True)}
+    return None
+
+
+def read_tables(text: str, needed: tuple[str, ...]) -> tuple[list[list[Row]], list[str], set[str]]:
+    """The tables in ``text`` whose heading names every column in ``needed``.
+
+    Returns the tables; a sentence for each stretch of lines that was not read;
+    and the columns any heading named. A heading starts a table wherever it
+    stands, and messages ``oc`` prints are passed over.
+    """
+    out: list[list[Row]] = []
+    unread: list[tuple[str, str, int]] = []   # why, the first line, how many lines
+    named: set[str] = set()
+    header = ""
+    for line in text.splitlines():
+        if not line.strip():
+            header = ""
+            unread.append(("", "", 0))        # the next stray line starts a stretch of its own
+            continue
+        if _MESSAGE.match(line):
+            continue
+        names = {name.upper() for name, _start in columns(line)}
+        if names.issuperset(needed):
+            header = line
+            named |= names
+            out.append([])
+            continue
+        row = fit_row(line, header) if header else None
+        if row is not None:
+            out[-1].append(row)
+            continue
+        why = ("does not line up with its heading" if header else
+               "is not under a heading with " + ", ".join(needed))
+        if unread and unread[-1][0] == why:
+            unread[-1] = (why, unread[-1][1], unread[-1][2] + 1)
+        else:
+            unread.append((why, " ".join(line.split())[:80], 1))
+    return out, [f"{n} line(s) not read, the first of which {why}: {first!r}"
+                 for why, first, n in unread if n], named
 
 
 def _list(value: str) -> list[str]:
@@ -243,9 +371,10 @@ def image_product(images: dict, repository: str, tag: str) -> dict:
 # ── one cluster ──
 
 def _kind_of(name: str) -> tuple[str, str]:
-    """(kind, name) from ``deployment.apps/web``."""
-    prefix, _, short = name.partition("/")
-    return prefix.split(".", 1)[0].casefold(), short or prefix
+    """(kind, name) from ``deployment.apps/web``; ``oc`` leaves the kind out when asked for
+    one kind alone, and it is then blank."""
+    prefix, sep, short = name.partition("/")
+    return (prefix.split(".", 1)[0].casefold(), short) if sep else ("", name)
 
 
 def _ready(kind: str, r: Row) -> str:
@@ -260,35 +389,111 @@ def _ready(kind: str, r: Row) -> str:
     return r.get("READY", "")
 
 
-def owner_workload(pod: dict, workloads: list[dict]) -> dict | None:
-    """The workload that owns ``pod``: same namespace, owner equal to its name or
-    starting ``<name>-``; the longest name wins."""
-    owner = pod.get("owner") or ""
-    best = None
-    for w in workloads:
-        if w["namespace"] != pod.get("namespace"):
+def _owns(workload: dict, pod: dict) -> bool:
+    """Whether ``pod``'s owner is what ``workload`` creates to run its pods (or is the workload)."""
+    owner, name, kind = pod.get("owner") or "", workload["name"], workload["kind"]
+    owner_kind = str(pod.get("owner_kind") or "").casefold()
+    if not owner:
+        return False
+    for k in [kind] if kind else [*_OWNER_SUFFIX, *_POD_SUFFIX]:
+        if owner_kind and owner_kind != _OWNER_KIND.get(k, k):
             continue
-        if owner == w["name"] or owner.startswith(w["name"] + "-"):
-            if best is None or len(w["name"]) > len(best["name"]):
-                best = w
-    return best
+        suffix = _OWNER_SUFFIX.get(k)
+        if (owner == name if suffix is None else
+                owner.startswith(name + "-") and suffix.fullmatch(owner[len(name) + 1:])):
+            return True
+    return False
+
+
+def owner_workload(pod: dict, workloads: list[dict]) -> dict | None:
+    """The workload that owns ``pod``, or None.
+
+    It is in the pod's namespace and the pod's owner has the name (and, where the
+    export gives it, the kind) that workload's own kind creates; see *Matching
+    pods to workloads* above. The longest name wins. Between a statefulset and a
+    daemonset of one name the pod's own name decides, and if it cannot the pod is
+    left with neither.
+    """
+    found = [w for w in workloads if w["namespace"] == pod.get("namespace") and _owns(w, pod)]
+    longest = max((len(w["name"]) for w in found), default=0)
+    found = [w for w in found if len(w["name"]) == longest]
+    if len(found) > 1:
+        rest = str(pod.get("name") or "")[len(pod.get("owner") or "") + 1:]
+        found = [w for w in found if w["kind"] in _POD_SUFFIX
+                 and _POD_SUFFIX[w["kind"]].fullmatch(rest)]
+    return found[0] if len(found) == 1 else None
+
+
+#: The columns that tell one row of a kind from another, where they must all be filled.
+_KEYS: dict[str, tuple[str, ...]] = {"nodes": ("NAME",), "pods": ("NAMESPACE", "POD"),
+                                     "workloads": ("NAMESPACE", "NAME")}
+
+
+def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
+    """One file's rows; the API URL (the cluster file's first line); why any part of it was
+    not read; and whether nothing in it was."""
+    api = ""
+    if kind == "cluster":
+        lines = [ln for ln in text.splitlines() if ln.strip() and not _MESSAGE.match(ln)]
+        if lines and len(lines[0].split()) == 1:
+            api, text = lines[0].strip(), "\n".join(lines[1:])
+    found, why, named = read_tables(text, NEEDED[kind])
+    rows: list[Row] = []
+    seen: set[tuple[str, ...]] = set()
+    blank = again = 0
+    for r in (r for t in found for r in t):
+        key = tuple(r.get(k, "") for k in _KEYS.get(kind, ()))
+        if not all(key):
+            blank += 1
+        elif key and key in seen:
+            again += 1
+        else:
+            seen.add(key)
+            rows.append(r)
+    if blank:
+        why.append(f"{blank} row(s) not read, with no {' or no '.join(_KEYS[kind])}")
+    if again:
+        why.append(f"{again} row(s) not read, repeating an earlier row's {' and '.join(_KEYS[kind])}")
+    if found:
+        absent = [c for c in EXPECTED.get(kind, ()) if c not in named]
+        if absent:
+            why.append("no column " + ", ".join(absent))
+    elif kind in NEVER_EMPTY and not why:
+        why.append("it holds no table")
+    return rows, api, why, not rows and bool(why)
+
+
+def unread_kinds(cluster: dict) -> set[str]:
+    """The kinds of file a cluster's reading holds nothing from: not supplied, or not readable.
+
+    A count of such a kind is not known; it is not 0.
+    """
+    return {*(cluster.get("missing") or []),
+            *(u["kind"] for u in cluster.get("unread") or [] if u["whole"])}
 
 
 def read_cluster(label: str, files: dict[str, Path]) -> dict:
-    """The reading of one cluster's files (``{kind: path}``); a missing kind is listed in ``missing``."""
-    text = {k: p.read_text(encoding="utf-8", errors="replace") for k, p in files.items()}
+    """The reading of one cluster's files (``{kind: path}``).
+
+    A kind with no file is listed in ``missing``. A file some or all of which
+    could not be read is in ``unread``: ``{"kind", "file", "why", "whole"}``,
+    ``whole`` when nothing in it was.
+    """
     out: dict = {"cluster": label, "api": "", "version": "", "files": sorted(p.name for p in
                                                                                 files.values()),
-                 "missing": [k for k in KINDS if k not in files]}
-    if "cluster" in text:
-        lines = text["cluster"].splitlines()
-        out["api"] = lines[0].strip() if lines else ""
-        rows = table("\n".join(lines[1:]))
-        out["version"] = next((r.get("VERSION", "") for r in rows if r.get("VERSION")), "")
+                 "missing": [k for k in KINDS if k not in files], "unread": []}
+    rows: dict[str, list[Row]] = {k: [] for k in KINDS}
+    for kind in (k for k in KINDS if k in files):
+        rows[kind], api, why, whole = _read_kind(kind, decode(files[kind].read_bytes()))
+        out["api"] = out["api"] or api
+        if why:
+            out["unread"].append({"kind": kind, "file": files[kind].name, "why": "; ".join(why),
+                                  "whole": whole})
+    out["version"] = next((r["VERSION"] for r in rows["cluster"] if r.get("VERSION")), "")
 
-    sizes = {r.get("NAME", ""): r for r in table(text.get("node-sizes", ""))}
+    sizes = {r.get("NAME", ""): r for r in rows["node-sizes"]}
     nodes = []
-    for r in table(text.get("nodes", "")):
+    for r in rows["nodes"]:
         size = sizes.get(r.get("NAME", ""), {})
         nodes.append({"name": r.get("NAME", ""), "status": r.get("STATUS", ""),
                       "roles": _list(r.get("ROLES", "")), "kubelet": r.get("VERSION", ""),
@@ -299,20 +504,17 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
     out["nodes"] = nodes
 
     workloads = []
-    for t in tables(text.get("workloads", "")):
-        for r in t:
-            kind, name = _kind_of(r.get("NAME", ""))
-            if not name:
-                continue
-            workloads.append({"kind": kind, "name": name, "namespace": r.get("NAMESPACE", ""),
-                              "ready": _ready(kind, r), "revision": r.get("REVISION", ""),
-                              "age": r.get("AGE", ""),
-                              "schedule": r.get("SCHEDULE", ""),
-                              "containers": _list(r.get("CONTAINERS", "")),
-                              "images": _list(r.get("IMAGES", "")), "pods": []})
+    for r in rows["workloads"]:
+        kind, name = _kind_of(r["NAME"])
+        workloads.append({"kind": kind, "name": name, "namespace": r["NAMESPACE"],
+                          "ready": _ready(kind, r), "revision": r.get("REVISION", ""),
+                          "age": r.get("AGE", ""),
+                          "schedule": r.get("SCHEDULE", ""),
+                          "containers": _list(r.get("CONTAINERS", "")),
+                          "images": _list(r.get("IMAGES", "")), "pods": []})
 
     pods = []
-    for r in table(text.get("pods", "")):
+    for r in rows["pods"]:
         names, images, digests, status_names = (
             _list(r.get(k, "")) for k in ("CONTAINERS", "IMAGES", "DIGESTS", "STATUSNAMES"))
         paired, unpaired = pair_digests(names, images, digests, status_names)
@@ -326,7 +528,8 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
             containers.append({"name": name, **parts})
         pod: dict[str, Any] = {"namespace": r.get("NAMESPACE", ""), "name": r.get("POD", ""),
                "status": r.get("STATUS", ""), "node": r.get("NODE", ""),
-               "owner": r.get("OWNER", ""), "workload": "", "containers": containers,
+               "owner": r.get("OWNER", ""), "owner_kind": r.get("OWNERKIND", ""),
+               "workload": "", "containers": containers,
                "digests": [_digest_of(d) for d in unpaired]}
         owner = owner_workload(pod, workloads)
         if owner is not None:
@@ -345,13 +548,12 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
             w["images_from"] = "running pods of the current revision" if seen else ""
     out["workloads"] = workloads
     out["pods"] = pods
-    out["namespaces"] = sorted({w["namespace"] for w in workloads} | {p["namespace"] for p in pods}
-                               - {""})
+    out["namespaces"] = sorted({w["namespace"] for w in workloads} | {p["namespace"] for p in pods})
     out["unowned"] = {ns: [p["name"] for p in pods if p["namespace"] == ns and not p["workload"]]
                       for ns in out["namespaces"]}
     out["unowned"] = {k: v for k, v in out["unowned"].items() if v}
     for kind in ("routes", "services", "operators"):
-        out[kind] = table(text.get(kind, ""))
+        out[kind] = rows[kind]
     return out
 
 
@@ -396,12 +598,13 @@ def register(reading: dict) -> dict[str, list[dict]]:
                               "images": " ".join(w["images"]), "pods": len(w["pods"])})
         seen: dict[str, dict] = {}
         for p in c["pods"]:
-            for ctr in p["containers"]:
-                row = seen.setdefault(ctr["image"], {
+            for image in dict.fromkeys(ctr["image"] for ctr in p["containers"]):
+                ctr = next(ctr for ctr in p["containers"] if ctr["image"] == image)
+                row = seen.setdefault(image, {
                     "cluster": label, "image": ctr["image"], "registry": ctr["registry"],
                     "repository": ctr["repository"], "tag": ctr["tag"], "digest": ctr["digest"],
                     "pods": 0, "namespaces": set()})
-                row["pods"] += 1
+                row["pods"] += 1       # once a pod, however many of its containers run the image
                 row["namespaces"].add(p["namespace"])
         for row in seen.values():
             images.append({**row, "namespaces": " ".join(sorted(row["namespaces"]))})
@@ -455,6 +658,15 @@ def read(ctx: Context) -> StepResult:
                     "services or operators) is missing from these rows."),
             harvest="Save the missing oc get output as <cluster>-<kind>.txt beside the others.",
             nature=coverage.NO_DATA))
+    unread = [f"{u['file']}: {u['why']}" for c in reading["clusters"] for u in c["unread"]]
+    if unread:
+        gaps.append(coverage.gap(
+            coverage.NOT_COLLECTED,
+            "OpenShift exports that could not be read in full, by file. " + ". ".join(unread),
+            impact_kind=coverage.NARROWS_CONFIDENCE,
+            impact="What those lines hold is missing from these rows and their counts.",
+            harvest="Save the plain output of the documented oc get command again.",
+            nature=coverage.NO_DATA))
     out: list[CryptoAsset] = []
     for c in reading["clusters"]:
         version = c["version"]
@@ -486,11 +698,11 @@ def _image_rows(reading: dict, table_: dict, source_name: str, stamp: str) -> li
         for p in c["pods"]:
             if p["status"] != "Running":
                 continue
-            for ctr in p["containers"]:
-                found = image_product(images, ctr["repository"], ctr["tag"])
+            # Once a pod, however many of its containers run the image.
+            for key in dict.fromkeys((ctr["repository"], ctr["tag"]) for ctr in p["containers"]):
+                found = image_product(images, *key)
                 if not found:
                     continue
-                key = (ctr["repository"], ctr["tag"])
                 row = by_ref.setdefault(key, {"found": found, "pods": 0, "clusters": Counter()})
                 row["pods"] += 1
                 row["clusters"][c["cluster"]] += 1

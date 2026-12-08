@@ -348,3 +348,35 @@ def test_the_bundled_software_table_grades_a_known_line():
         dataset, "2026-01-01")
     assert counts["matched"] == 1
     assert (out[0]["line"], out[0]["band_at_as_of"]) == ("rocky-9", "supported")
+
+
+@pytest.mark.parametrize(("version", "full", "security", "paid"), [
+    ("4.20", "2026-05-03", "2027-04-21", "2027-10-21"),
+    ("4.21", None, None, ""),
+    ("4.22", "2026-12-31", "2027-12-31", "2028-06-30")])
+def test_an_even_openshift_release_has_a_paid_extended_update_term(version, full, security, paid):
+    [line] = [x for x in config.load_software_lifecycle()["lines"] if x["id"] == f"openshift-{version}"]
+    dates = lc.line_dates(line)
+    if paid:
+        assert (dates["full"], dates["security"]) == (full, security)
+        assert dates["paid"] == [(paid, "paid Extended Update Support add-on")]
+    else:
+        assert dates["paid"] == []
+
+
+def test_windows_dates_keep_each_end_apart():
+    row = {"product": "Example Server", "mainstream_end": "2030-01-08", "extended_end": "2035-01-09",
+           "esu_end": "2038-01-12"}
+    dates = lc.windows_dates(row)
+    assert (dates["full"], dates["security"], dates["paid"][0][0]) == (
+        "2030-01-08", "2035-01-09", "2038-01-12")
+    only = lc.windows_dates({"product": "Example Server", "mainstream_end": "2030-01-08"})
+    assert (only["full"], only["security"], only["paid"]) == ("", "2030-01-08", [])
+
+
+def test_a_windows_release_is_found_in_either_table():
+    tables = {"windows_server": [{"product": "Example Server"}],
+              "windows_ltsc": [{"product": "Example LTSC"}]}
+    assert lc.windows_product_row(tables, "example  ltsc") == {"product": "Example LTSC"}
+    assert lc.windows_product_row(tables, "Example") is None
+    assert lc.windows_product_row(tables, "") is None
