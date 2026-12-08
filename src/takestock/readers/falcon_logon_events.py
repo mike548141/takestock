@@ -27,8 +27,14 @@ grades nothing: every row is ``n/a``, so a cleartext sign-in graded by
   many machines recorded a network logon (type 3), and how many failures
   carry no logon type.
 * ``Local group membership changes``: on how many machines membership
-  changed, by event. When no row names the group, a gap says how many of
-  the changes touched an administrators group is unknown.
+  changed, by event. Where rows name the group, by its number as the sensor
+  writes it (eight hexadecimal digits, ``00000220`` is 544) or by a name, the
+  row says how many additions and removals touched the Administrators group
+  and on how many machines, then the same for each other group Microsoft
+  documents a name for (:mod:`._windows_groups`), and how many rows name a
+  group with no documented name. When no row names the group, a gap says how
+  many of the changes touched an administrators group is unknown; when only
+  some do, a gap says how many rows do not.
 
 Logon types are read by Microsoft's number or name (:mod:`._falcon_identity`).
 A machine is counted by its name ignoring case, or by its sensor ID where a
@@ -47,6 +53,7 @@ from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _entra
 from . import _falcon_identity as _fi
+from . import _windows_groups as _wg
 from ._falcon_traffic import COUNT_HEADING
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -68,7 +75,7 @@ HEADINGS: dict[str, dict[str, Any]] = {
     "failures": dict(_SIGNIN),
     "group_changes": {"event": "#event_simpleName", "machine": "ComputerName",
                       "sensor_id": "aid", "account": "UserRid", "group": "GroupRid",
-                      "count": COUNT_HEADING},
+                      "group_name": "GroupName", "count": COUNT_HEADING},
 }
 
 
@@ -115,6 +122,30 @@ def _no_group_named_gap(machines: int) -> coverage.Gap:
                 "not whether privilege was granted."),
         harvest=("Re-run the group change query with the group's identifier (GroupRid) among "
                  "the grouped fields, and name its heading with settings: columns:."),
+        nature=coverage.LOW_FIDELITY)
+
+
+def _some_groups_unnamed_gap(blank: int, unreadable: int, rows: int,
+                             machines: int) -> coverage.Gap:
+    said = []
+    if blank:
+        said.append(f"{blank:,} name no group")
+    if unreadable:
+        said.append(f"{unreadable:,} carry a group number that is not read without guessing its "
+                    "base")
+    return coverage.gap(
+        coverage.EXTENT_UNKNOWN,
+        f"{blank + unreadable:,} of {rows:,} rows in the group change export do not identify "
+        f"the group ({'; '.join(said)}), so how many of the changes on {machines:,} machines "
+        "touched an administrators group is a floor",
+        impact_kind=coverage.NARROWS_CONFIDENCE,
+        impact=("The count of changes to the administrators group comes from the rows that "
+                "identify a group; a row that does not may be one more such change, so the "
+                "figure can be higher than the report says."),
+        harvest=("Re-run the group change query with the group's identifier (GroupRid) among "
+                 "the grouped fields so every row carries one; where numbers are not written as "
+                 "eight hexadecimal digits, say how with settings: group_number_base: hex or "
+                 "decimal."),
         nature=coverage.LOW_FIDELITY)
 
 
@@ -205,28 +236,161 @@ def signin_rows(ok: list[dict[str, str]], bad: list[dict[str, str]],
     return out
 
 
-def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any],
-               when: str) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
-    """The group change row, and a gap when no row names the group."""
-    base = {"data_state": "identity", "protocol": "login", "source": NAME,
-            "source_class": "private",
-            "source_name": _fi.source_name("group change event", when), "collected_at": when}
+def _group_of(r: dict[str, str], h: Mapping[str, Any], base: str) -> _wg.GroupId:
+    """The group a row names: by its number (or a name under that heading), else by its name column."""
+    got = _wg.parse(_fi.value(r, h["group"]), base)
+    if got.kind in ("number", "name"):
+        return got
+    by_name = _wg.named(_fi.value(r, h.get("group_name", "")))
+    return by_name if by_name.kind == "name" else got
+
+
+class _Touched:
+    """Events and machines a group's changes came to, by event."""
+
+    def __init__(self) -> None:
+        self.by_event: dict[str, list[Any]] = {}
+        self.hosts: set[str] = set()
+
+    def add(self, event: str, count: int, machine: str) -> None:
+        n, hs = self.by_event.setdefault(event, [0, set()])
+        self.by_event[event][0] = n + count
+        if machine:
+            hs.add(machine)
+            self.hosts.add(machine)
+
+    def events(self, event: str) -> int:
+        return int(self.by_event.get(event, [0])[0])
+
+    def machines(self, event: str) -> int:
+        return len(self.by_event.get(event, [0, set()])[1])
+
+    def total(self) -> int:
+        return sum(int(v[0]) for v in self.by_event.values())
+
+    def said(self) -> str:
+        """``an account was added 3 times on 2 machines and removed ...``."""
+        def span(ev: str) -> str:
+            return f"{_times(self.events(ev))} on {_machines(self.machines(ev))}"
+        text = f"an account was added {span(ADDED)} and removed {span(REMOVED)}"
+        if self.events(DELETED):
+            text += f"; the group was deleted {span(DELETED)}"
+        return f"{text} ({_machines(len(self.hosts))} in all)"
+
+
+def _times(n: int) -> str:
+    return f"{n:,} time" + ("" if n == 1 else "s")
+
+
+def _machines(n: int) -> str:
+    return f"{n:,} machine" + ("" if n == 1 else "s")
+
+
+def _carry(n: int) -> str:
+    return "carries" if n == 1 else "carry"
+
+
+def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any], when: str, *,
+               base: str = "auto", base_problem: str = "",
+               ) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
+    """The group change row, and a gap when no row, or only some rows, name the group."""
+    src = {"data_state": "identity", "protocol": "login", "source": NAME,
+           "source_class": "private",
+           "source_name": _fi.source_name("group change event", when), "collected_at": when}
     by_event: dict[str, tuple[int, set[str]]] = {}
     with_account = 0
+    blank = unreadable = 0
+    documented: dict[int, _Touched] = {}
+    undocumented: dict[str | int, int] = {}
+    undocumented_rows = undocumented_events = 0
     for r in rows:
         ev = _fi.value(r, h["event"]) or "(not recorded)"
         n, hosts = by_event.get(ev, (0, set()))
         m = _fi.machine(r, h)
-        by_event[ev] = (n + _fi.events(_fi.value(r, h["count"])), hosts | ({m} if m else set()))
+        count = _fi.events(_fi.value(r, h["count"]))
+        by_event[ev] = (n + count, hosts | ({m} if m else set()))
         if _fi.value(r, h["account"]):
             with_account += 1
+        got = _group_of(r, h, base)
+        if got.kind == "none":
+            blank += 1
+        elif got.kind == "unreadable":
+            unreadable += 1
+        else:
+            rid = got.rid if got.kind == "number" else _wg.number_of(got.text)
+            if rid is not None and _wg.documented(rid):
+                documented.setdefault(rid, _Touched()).add(ev, count, m)
+            else:
+                ident: str | int = got.text if rid is None else rid
+                undocumented_rows += 1
+                undocumented_events += count
+                undocumented[ident] = undocumented.get(ident, 0) + count
     machines: set[str] = set().union(*(hs for _, hs in by_event.values()))
-    named = any(_fi.value(r, h["group"]) for r in rows)
+    seen = blank < len(rows) or unreadable > 0
+    identified = len(rows) - blank - unreadable
 
     def part(ev: str, what: str) -> str:
         n, hs = by_event.get(ev, (0, set()))
         return f"{what} {n:,} times on {len(hs):,} machines"
 
+    extra = {"hosts": str(len(machines)), "rows": str(len(rows)),
+             "rows_with_account": str(with_account),
+             "group_name_present": "yes" if seen else "no",
+             "standard": NZISM_GROUP_LOGGING,
+             **{f"{k}_events": str(v[0]) for k, v in by_event.items()},
+             **{f"{k}_hosts": str(len(v[1])) for k, v in by_event.items()}}
+    which = ""
+    if seen:
+        admin = documented.get(_wg.ADMINISTRATORS, _Touched())
+        others = sorted((n for n in documented if n != _wg.ADMINISTRATORS),
+                        key=lambda n: (-documented[n].total(), n))
+        for n in [_wg.ADMINISTRATORS, *others]:
+            t = documented.get(n, _Touched())
+            extra[f"group_{n}_hosts"] = str(len(t.hosts))
+            for ev in (ADDED, REMOVED, DELETED):
+                extra[f"group_{n}_{ev}_events"] = str(t.events(ev))
+                extra[f"group_{n}_{ev}_hosts"] = str(t.machines(ev))
+        shown = sorted(undocumented, key=lambda i: (isinstance(i, str), str(i).casefold()
+                                                    if isinstance(i, str) else i))
+        extra.update({
+            "groups_documented": ", ".join(
+                f"{n} {_wg.documented(n)}" for n in sorted(documented)),
+            "group_rows_documented": str(identified - undocumented_rows),
+            "group_rows_undocumented": str(undocumented_rows),
+            "group_events_undocumented": str(undocumented_events),
+            "groups_undocumented": ", ".join(str(i) for i in shown),
+            "group_rows_unidentified": str(blank), "group_rows_unreadable": str(unreadable),
+            "group_number_base": base})
+        which = (f"Administrators ({_wg.ADMINISTRATORS}): {admin.said()}. " if admin.total() else
+                 f"No row names the Administrators group ({_wg.ADMINISTRATORS}) among those "
+                 "that identify a group. ")
+        if others:
+            which += ("Other groups Microsoft documents a name for: "
+                      + "; ".join(f"{_wg.documented(n)} ({n}): {documented[n].said()}"
+                                  for n in others) + ". ")
+        if undocumented_rows:
+            listed = ", ".join(str(i) for i in shown[:12])
+            more = f" and {len(shown) - 12:,} more" if len(shown) > 12 else ""
+            which += (f"{undocumented_rows:,} row{'' if undocumented_rows == 1 else 's'} "
+                      f"({undocumented_events:,} events) name a group with no documented name, "
+                      f"kept as written: {listed}{more}. ")
+        if blank or unreadable:
+            gaps_said = []
+            if blank:
+                gaps_said.append(f"{blank:,} of {len(rows):,} rows name no group")
+            if unreadable:
+                gaps_said.append(
+                    (f"{unreadable:,} more" if blank else f"{unreadable:,} of {len(rows):,} rows")
+                    + f" {_carry(unreadable)} a number that is not read without guessing whether "
+                    "it is hexadecimal or decimal (settings: group_number_base says)")
+            which += "; ".join(gaps_said) + ", so the counts above are a floor. "
+        which += ("A number is named only as Microsoft lists it (its list of well-known "
+                  "security identifiers). The export carries no domain identifier, so a number "
+                  "does not show whether the group is the machine's own or the domain's, and a "
+                  "number that list gives no name for stays a number. ")
+    if base_problem:
+        which += (f"settings: group_number_base '{base_problem}' is not hex, decimal or auto, "
+                  "so auto was used. ")
     row = _row(
         "Local group membership changes", roles.signin_events_groups(len(machines)),
         [f"local-group-changes:{len(machines)}"], len(machines),
@@ -234,21 +398,24 @@ def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any],
          f"{part(ADDED, 'an account was added')}; {part(REMOVED, 'an account was removed')}; "
          f"and {part(DELETED, 'a group was deleted')}. {with_account:,} of {len(rows):,} rows "
          "identify the account. "
-         + ("" if named else "No row names the group, so whether a change granted or removed "
-                             "administrative rights cannot be said. ")
+         + ("" if seen else "No row names the group, so whether a change granted or removed "
+                            "administrative rights cannot be said. ")
+         + which
          + f"Recording these events is the logging {NZISM_GROUP_LOGGING} asks for (user and "
            "group additions, deletions and changes to permissions); whether anyone reviews them "
            "is not in the export. " + _fi.NO_TIMES_NOTE),
-        {"hosts": str(len(machines)), "rows": str(len(rows)),
-         "rows_with_account": str(with_account), "group_name_present": "yes" if named else "no",
-         "standard": NZISM_GROUP_LOGGING,
-         **{f"{k}_events": str(v[0]) for k, v in by_event.items()},
-         **{f"{k}_hosts": str(len(v[1])) for k, v in by_event.items()}}, base)
-    return [row], ([] if named else [_no_group_named_gap(len(machines))])
+        extra, src)
+    gaps: list[coverage.Gap] = []
+    if not seen:
+        gaps.append(_no_group_named_gap(len(machines)))
+    elif blank or unreadable:
+        gaps.append(_some_groups_unnamed_gap(blank, unreadable, len(rows), len(machines)))
+    return [row], gaps
 
 
 def read(logons: Path | None, failures: Path | None = None, group_changes: Path | None = None,
          *, headings: Mapping[str, Mapping[str, Any]] | None = None,
+         group_number_base: object = None,
          ) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows and gaps for the three exports; each missing part is a gap of its own."""
     heads = headings or HEADINGS
@@ -264,7 +431,9 @@ def read(logons: Path | None, failures: Path | None = None, group_changes: Path 
         gaps.append(_no_signins_gap(ok_why or bad_why))
     grp, grp_why = _fi.rows(group_changes)
     if grp and group_changes is not None:
-        rows, g = group_rows(grp, heads["group_changes"], file_mtime_date(group_changes) or "")
+        base, problem = _wg.base_setting(group_number_base)
+        rows, g = group_rows(grp, heads["group_changes"], file_mtime_date(group_changes) or "",
+                             base=base, base_problem=problem)
         out += rows
         gaps += g
     else:
@@ -276,7 +445,8 @@ def step(ctx: Context) -> StepResult:
     """The plug-in's step: the exports' rows, and a gap for each part not read."""
     assets, gaps = read(ctx.input, _entra.newest(ctx, "failures"),
                         _entra.newest(ctx, "group_changes"),
-                        headings=_fi.headings(ctx, HEADINGS))
+                        headings=_fi.headings(ctx, HEADINGS),
+                        group_number_base=(ctx.settings or {}).get("group_number_base"))
     return StepResult(records=assets, gaps=gaps)
 
 

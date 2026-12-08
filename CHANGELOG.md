@@ -994,6 +994,20 @@ command line or a file format, and its entry says how.
   check (`counts.segments_superseded` says how many). `Segment` takes an
   optional `detail`, which a newer source's `cannot_see` is compared with.
 
+- **The `falcon_logon_events` reader says which group a change touched.** A
+  group change export that carries the group (its number as the sensor writes
+  it, eight hexadecimal digits, or its name) now gets, in the
+  `Local group membership changes` row, the additions and removals that
+  touched the Administrators group and the machines they were on, the same
+  for each other group Microsoft documents a name for (the built-in local
+  groups and the well-known domain groups, from Microsoft's list of
+  well-known security identifiers), and how many rows name a group with no
+  documented name. A number that is not on the list stays a number. A shorter
+  run of digits is not guessed as hexadecimal or decimal: it is counted as
+  unreadable until `settings: group_number_base` says which. A second gap says
+  how many rows name no group where only some do. An export without the group
+  reads as before. See `docs/COLLECTORS.md` § *falcon_logon_events*.
+
 ### Changed
 
 - **`vsphere_lists` grades more guest types.** A guest type no lifecycle line

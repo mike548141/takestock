@@ -3512,6 +3512,7 @@ plugins:
     settings:
       failures: inbox/falcon/logon-failures.csv
       group_changes: inbox/falcon/group-changes.csv
+      # group_number_base: hex    # only where numbers are not written as eight hex digits
 ```
 
 ```
@@ -3539,10 +3540,29 @@ in(field="#event_simpleName",
 | Export | Field | Default heading |
 |---|---|---|
 | sign-ins, failures | `sensor_id`, `machine`, `account`, `logon_type`, `count` | `aid`, `ComputerName`, `UserName`, `LogonType`, `_count` |
-| group changes | `event`, `sensor_id`, `machine`, `account`, `group`, `count` | `#event_simpleName`, `aid`, `ComputerName`, `UserRid`, `GroupRid`, `_count` |
+| group changes | `event`, `sensor_id`, `machine`, `account`, `group`, `group_name`, `count` | `#event_simpleName`, `aid`, `ComputerName`, `UserRid`, `GroupRid`, `GroupName`, `_count` |
 
 The exports are `logons`, `failures` and `group_changes` under `settings:
 columns:`.
+
+**Which group.** `group` is the group's number and `group_name` its name; an
+export may carry either, or both. The number is read as the sensor writes it:
+eight hexadecimal digits, so `00000220` is 544, and any value after `0x`. A
+shorter run of digits (`220`) could be hexadecimal or decimal, so it is not
+read, and the row counts it as a number it cannot read; `settings:
+group_number_base: hex` or `decimal` says how the export writes its numbers,
+and then every such value is read that way. A value with a character that is
+not a hexadecimal digit is a name, and a `BUILTIN\` prefix is dropped. Where
+a row gives both, the number is used. A number is named only where Microsoft's
+list of well-known security identifiers names it, 45 groups: the built-in local
+groups (`S-1-5-32-544` Administrators, 545 Users, 555 Remote Desktop Users and
+so on) and the domain groups (512 Domain Admins to 527, 553, 571 and 572). The
+list, with its address, is in `readers/_windows_groups.py`. A number it does
+not list, such as an
+account's (500, 501, 502) or a group someone created (1000 and above), stays a
+number and is never given a name. A name is matched to the list ignoring case.
+The export carries no domain identifier, so a number does not show whether the
+group is the machine's own or a domain's.
 
 **Rows** (data state `identity`, all `n/a`):
 
@@ -3551,11 +3571,12 @@ columns:`.
 | `Machines accepting remote interactive sign-ins` (logon type 10) | `remote-interactive-hosts:<n>`; the machines, accounts and events, and the machines with any sign-in |
 | `Machines receiving cleartext sign-ins` (logon type 8), written at zero too | `cleartext-logon-receivers:<n>`; the succeeded and failed events and the receiving machines by name |
 | `Sign-in event scope` | `scope-observed-not-enumerated`; the events per logon type, the machines that recorded a network logon (type 3), and the failures with no logon type |
-| `Local group membership changes` | `local-group-changes:<machines>`; the events and machines per event name, the rows identifying the account, whether any row names the group, and `standard` NZISM v3.9 16.6.10.C.02 (SHOULD: log "system user and group additions, deletions and modification to permissions") |
+| `Local group membership changes` | `local-group-changes:<machines>`; the events and machines per event name, the rows identifying the account, whether any row names the group, and `standard` NZISM v3.9 16.6.10.C.02 (SHOULD: log "system user and group additions, deletions and modification to permissions"). Where rows name the group, the notes say how many additions and removals touched Administrators (544) and on how many machines, then the same for each other documented group, then how many rows name a group with no documented name. In `extra`: `group_<number>_<event>_events` and `_hosts` and `group_<number>_hosts` for 544 and every other documented group that appears, `groups_documented`, `group_rows_documented`, `group_rows_undocumented`, `group_events_undocumented`, `groups_undocumented`, `group_rows_unidentified` (no group), `group_rows_unreadable` (a number whose base is not clear) and `group_number_base` |
 
 **Coverage gaps.** No sign-in export; no group change export; and a group
 change export in which no row names the group, since then how many changes
-touched an administrators group is unknown. **Cannot see.** Sign-ins to
+touched an administrators group is unknown. Where only some rows name it, the
+row and a second gap say how many do not, and the counts are a floor. **Cannot see.** Sign-ins to
 machines without the sensor or to cloud services; the time of each event
 (the exports hold counts, and the period is the query's).
 
