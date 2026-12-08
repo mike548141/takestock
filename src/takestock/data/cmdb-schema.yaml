@@ -935,6 +935,10 @@ relationships:
 # `expected_strength` is the strongest evidence an attribute can honestly
 # carry. A collector that claims more is capped to it: a grading is inferred
 # however directly the graded thing was read.
+#
+# `no_reading` lists the codes by which a source says it has no reading of the
+# attribute. One ranks with the absences and contests no source that has a
+# reading.
 
 attributes:
   name: {refresh_interval_days: 365, expected_strength: measured}
@@ -977,6 +981,7 @@ attributes:
   encryption_verdict:
     refresh_interval_days: 30
     expected_strength: inferred
+    no_reading: [unknown]
     note: >-
       The grade against takestock's algorithm baseline: weak, acceptable,
       strong or pqc, or unknown where nothing could be graded. For a
@@ -1063,6 +1068,7 @@ attributes:
   post_quantum_signature:
     refresh_interval_days: 30
     expected_strength: inferred
+    no_reading: [gap, n/a]
     note: >-
       Whether the signature is quantum-resistant: ready, hybrid or classical,
       or gap and n/a where there is no reading. Copied from the grading,

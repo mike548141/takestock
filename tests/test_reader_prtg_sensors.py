@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import os
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -40,7 +41,15 @@ TYPE_TEXT = {"ssl": "SSL Security Check", "sslcertificate": "SSL Certificate", "
              "udptrap": "SNMP Trap Receiver", "wmiservice": "WMI Service"}
 
 DEVICES = {"11": ("Shop front", "shop.example.test"), "12": ("Packing line", "192.0.2.20"),
-           "13": ("Label printer", "192.0.2.30"), "14": ("Spare rack", "192.0.2.40")}
+           "13": ("Label printer", "192.0.2.30"), "14": ("Spare rack", "192.0.2.40"),
+           # Two names for one address, one name on two addresses, a name that is an
+           # address, a name that is another device's address, and two probes' own devices.
+           "31": ("Oven", "192.0.2.50"), "32": ("Oven display", "192.0.2.50"),
+           "33": ("Till", "192.0.2.61"), "34": ("Till", "192.0.2.62"),
+           "35": ("198.51.100.7", "192.0.2.70"), "36": ("shop.example.test", "192.0.2.80"),
+           "37": ("Probe east", "127.0.0.1"), "38": ("Probe west", "127.0.0.1")}
+#: The devices most tests use.
+USUAL = ("11", "12", "13", "14")
 
 
 def _sensor(objid: str, parent: str, kind: str, status: str = "3", **over: str) -> dict:
@@ -89,7 +98,7 @@ def _device_rows(*ids: str) -> list[dict]:
 
 
 def _devices(tmp_path: Path, *ids: str) -> str:
-    return str(_csv(tmp_path / "devices.csv", _device_rows(*(ids or DEVICES)), DEVICE_COLUMNS))
+    return str(_csv(tmp_path / "devices.csv", _device_rows(*(ids or USUAL)), DEVICE_COLUMNS))
 
 
 def _run(path: Path | None, **settings: str):
@@ -98,6 +107,15 @@ def _run(path: Path | None, **settings: str):
 
 def _texts(out) -> str:
     return "\n".join(str(g) for g in out.gaps)
+
+
+def _read(out) -> list:
+    """The rows that hold what a certificate or protocol check read."""
+    return [r for r in out.records if r.data_state in ("certificate", "in-transit")]
+
+
+def _checks(out) -> list[str]:
+    return [r.name for r in _read(out)]
 
 
 def _graded(row):
@@ -165,7 +183,7 @@ def test_a_certificate_sensor_gives_the_days_left_and_the_certificate(tmp_path):
         _reading("22", "1,200 #", _cert_message("packing", PRINT_B), "1200.0000")])
     out = _run(path, readings=str(readings), devices=_devices(tmp_path))
     rows = by_name(out.records)
-    shop = rows["PRTG certificate check shop.example.test (sensor 21)"]
+    shop = rows["PRTG certificate check shop.example.test"]
     assert (shop.data_state, shop.protocol, shop.host, shop.verdict) == (
         "certificate", "tls", "shop.example.test", "unknown")
     assert shop.flags == ["expiry-soon", "not-assessed:certificate-key-and-signature"]
@@ -174,10 +192,11 @@ def test_a_certificate_sensor_gives_the_days_left_and_the_certificate(tmp_path):
     assert shop.extra["certificate_common_name"] == "shop.example.test"
     assert shop.extra["certificate_thumbprint"] == PRINT_A
     assert shop.collected_at == "2030-03-17"
-    packing = rows["PRTG certificate check 192.0.2.20 (sensor 22)"]
+    packing = rows["PRTG certificate check Packing line"]
+    assert (packing.host, packing.ip) == ("Packing line", "192.0.2.20")
     assert packing.flags == ["not-assessed:certificate-key-and-signature"]
     assert packing.extra["days_to_expiration"] == "1200"
-    assert packing.extra["device"] == "Packing line" and out.gaps == []
+    assert packing.extra["devices"] == "Packing line" and out.gaps == []
 
 
 def test_certificate_channels_in_alert_become_flags(tmp_path):
@@ -190,7 +209,7 @@ def test_certificate_channels_in_alert_become_flags(tmp_path):
     row = _run(path, readings=str(readings)).records[0]
     assert row.flags == ["cert-key-length-in-alert", "cert-name-mismatch", "cert-revoked",
                          "expired", "not-assessed:certificate-key-and-signature"]
-    assert "Public Key Length: Unsecure" in row.extra["channels_in_alert"]
+    assert "Public Key Length: Unsecure" in row.extra["sensor_readings"][0]["channels_in_alert"]
     # With no device table, the device's name stands for its address.
     assert row.host == "Shop front"
 
@@ -215,7 +234,7 @@ def test_an_accepted_old_protocol_is_graded_and_named(tmp_path):
                "— Warning caused by lookup value 'Accepted' in channel 'TLS 1.0 (Weak)'")
     readings = _xml(tmp_path / "r.xml", [_reading("21", "Weak Protocols Available", message, "2")])
     out = _run(path, readings=str(readings), devices=_devices(tmp_path, "11"))
-    row = _graded(by_name(out.records)["PRTG TLS protocol check shop.example.test (sensor 21)"])
+    row = _graded(by_name(out.records)["PRTG TLS protocol check shop.example.test"])
     assert (row.data_state, row.protocol, row.verdict) == ("in-transit", "tls", "weak")
     assert {"deprecated-protocol:SSLv3", "deprecated-protocol:TLSv1.0"} <= set(row.flags)
     assert row.extra["old_versions_accepted"] == "SSLv3 TLSv1.0"
@@ -264,8 +283,8 @@ def test_a_paused_check_is_not_a_reading_and_an_unwatched_address_is_a_gap(tmp_p
         _reading("23", "-", note), _reading("24", "-", note)])
     out = _run(path, readings=str(readings), devices=_devices(tmp_path))
     rows = by_name(out.records)
-    assert [n for n in rows if "(sensor" in n] == [
-        "PRTG certificate check shop.example.test (sensor 22)"]
+    assert _checks(out) == ["PRTG certificate check shop.example.test"]
+    assert [s["sensor_id"] for s in _read(out)[0].extra["sensor_readings"]] == ["22"]
     checks = rows["PRTG certificate and TLS checks"]
     assert (checks.extra["certificate_sensors"], checks.extra["protocol_sensors"]) == ("3", "1")
     assert checks.extra["paused"] == "3"
@@ -274,6 +293,139 @@ def test_a_paused_check_is_not_a_reading_and_an_unwatched_address_is_a_gap(tmp_p
     assert len(out.gaps) == 1 and "2 addresses" in str(out.gaps[0])
     # A pause note can name a person, so it is not copied.
     assert "a.person" not in repr(out.records) + _texts(out)
+
+
+# ── which asset a row is about ──────────────────────────────────────────────
+
+def _strong(tmp_path, *parents: str, target: dict | None = None, devices: bool = True):
+    """A run with one strong-only protocol check on each of ``parents``, numbered from 41."""
+    ids = [str(41 + i) for i in range(len(parents))]
+    path = _csv(tmp_path / "s.csv", [_sensor(i, p, "ssl") for i, p in zip(ids, parents, strict=True)])
+    readings = _xml(tmp_path / "r.xml", [_reading(i, "Only Strong Protocols Available") for i in ids])
+    settings = {"readings": str(readings)}
+    if devices:
+        settings["devices"] = _devices(tmp_path, *DEVICES)
+    context = ctx(reader.PLUGIN, path, settings)
+    if target:
+        context = replace(context, target={**context.target, **target})
+    return reader.step(context)
+
+
+@pytest.mark.parametrize("parent,host,ip", [
+    ("12", "Packing line", "192.0.2.20"),
+    ("11", "shop.example.test", ""),    # a host name is what other sources know it by
+    ("31", "192.0.2.50", ""),           # two names for the address: neither is picked
+    ("33", "192.0.2.61", ""),           # the name is on two addresses, so it names neither
+    ("35", "192.0.2.70", ""),           # an address is not a name
+    ("36", "192.0.2.80", ""),           # the name is another device's address
+])
+def test_the_name_prtg_holds_names_the_asset_when_it_means_one_device(tmp_path, parent, host, ip):
+    row = _read(_strong(tmp_path, parent))[0]
+    assert (row.host, row.ip) == (host, ip)
+    assert row.name == f"PRTG TLS protocol check {host}"
+    assert row.extra["devices"] == DEVICES[parent][0]
+
+
+def test_the_profiles_name_for_an_address_comes_first(tmp_path):
+    target = {"scan_targets": {"web": [{"host": "pack.example.test", "ip": "192.0.2.20"},
+                                       {"host": "pack.example.test", "ip": "192.0.2.30"}]}}
+    out = _strong(tmp_path, "12", "13", target=target)
+    assert [(r.host, r.ip) for r in _read(out)] == [
+        ("pack.example.test", "192.0.2.20"), ("pack.example.test", "192.0.2.30")]
+    assert len(set(_checks(out))) == 2
+
+
+def test_a_loopback_address_is_not_one_machine(tmp_path):
+    out = _strong(tmp_path, "37", "38")
+    assert [(r.host, r.ip) for r in _read(out)] == [("Probe east", ""), ("Probe west", "")]
+
+
+def test_without_a_device_table_one_name_on_two_devices_stays_two(tmp_path):
+    out = _strong(tmp_path, "33", "34", "12", devices=False)
+    assert [r.host for r in _read(out)] == [
+        "Till (PRTG device 33)", "Till (PRTG device 34)", "Packing line"]
+
+
+# ── several sensors on one endpoint ─────────────────────────────────────────
+
+def test_sensors_on_one_address_are_one_row_that_keeps_each_of_them(tmp_path):
+    out = _strong(tmp_path, "31", "32", "31")
+    (row,) = _read(out)
+    assert row.name == "PRTG TLS protocol check 192.0.2.50"
+    assert [(s["sensor_id"], s["device"]) for s in row.extra["sensor_readings"]] == [
+        ("41", "Oven"), ("42", "Oven display"), ("43", "Oven")]
+    assert row.extra["devices"] == "Oven; Oven display"
+    assert row.flags == ["prtg-tls-rating:strong-only"]
+    checks = by_name(out.records)["PRTG certificate and TLS checks"]
+    assert (checks.extra["protocol_sensors"], checks.hosts_count) == ("3", 1)
+
+
+def test_a_port_in_the_sensors_name_keeps_services_apart(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "12", "ssl", name="Web (Port 443)"),
+        _sensor("22", "12", "ssl", name="Admin (port 8443)"),
+        _sensor("23", "12", "ssl", name="Web again (Port 443)")])
+    readings = _xml(tmp_path / "r.xml", [
+        _reading(i, "Only Strong Protocols Available") for i in ("21", "22", "23")])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path))
+    assert {r.name: len(r.extra["sensor_readings"]) for r in _read(out)} == {
+        "PRTG TLS protocol check Packing line (port 443)": 2,
+        "PRTG TLS protocol check Packing line (port 8443)": 1}
+    # It is text someone can edit, so it does not become the row's port.
+    assert {r.port for r in _read(out)} == {""}
+
+
+def test_protocol_sensors_that_disagree_say_so_and_the_weak_reading_stands(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "12", "ssl"), _sensor("22", "12", "ssl", "4")])
+    message = "Warning caused by lookup value 'Accepted' in channel 'TLS 1.0 (Weak)'"
+    readings = _xml(tmp_path / "r.xml", [
+        _reading("21", "Only Strong Protocols Available"),
+        _reading("22", "Weak Protocols Available", message)])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path))
+    (row,) = [_graded(r) for r in _read(out)]
+    assert row.verdict == "weak"
+    assert {"prtg-readings-differ", "deprecated-protocol:TLSv1.0",
+            "prtg-tls-rating:strong-only"} <= set(row.flags)
+    assert "do not agree" in row.notes
+    assert "Sensor 21: Only Strong Protocols Available" in row.notes
+    assert "Sensor 22: Weak Protocols Available" in row.notes
+    assert model.is_informational_flag("prtg-readings-differ")
+
+
+def test_certificate_sensors_that_disagree_say_so_and_the_first_to_expire_leads(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "12", "sslcertificate"),
+                                     _sensor("22", "12", "sslcertificate")])
+    readings = _xml(tmp_path / "r.xml", [
+        _reading("21", "400 #", _cert_message("new", PRINT_A), "400.0000"),
+        _reading("22", "5 #", _cert_message("old", PRINT_B), "5.0000")])
+    (row,) = _read(_run(path, readings=str(readings), devices=_devices(tmp_path)))
+    assert {"prtg-readings-differ", "expiry-soon"} <= set(row.flags)
+    assert row.extra["days_to_expiration"] == "5"
+    assert row.extra["certificate_thumbprint"] == PRINT_B
+    assert [s["certificate_thumbprint"] for s in row.extra["sensor_readings"]] == [PRINT_A, PRINT_B]
+    assert "do not agree" in row.notes and "Sensor 21: 400 days left" in row.notes
+
+
+@pytest.mark.parametrize("second,differ", [("90 #", False), ("89 #", False), ("60 #", True)])
+def test_a_day_between_two_checks_of_one_certificate_is_not_a_disagreement(tmp_path, second, differ):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "12", "sslcertificate"),
+                                     _sensor("22", "12", "sslcertificate")])
+    readings = _xml(tmp_path / "r.xml", [
+        _reading("21", "90 #", _cert_message("pack", PRINT_A)),
+        _reading("22", second, _cert_message("pack", PRINT_A))])
+    (row,) = _read(_run(path, readings=str(readings), devices=_devices(tmp_path)))
+    assert ("prtg-readings-differ" in row.flags) is differ
+
+
+def test_a_sensor_with_no_value_beside_one_that_read_is_kept_and_counted(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "12", "ssl"), _sensor("22", "12", "ssl", "5")])
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "Only Strong Protocols Available"),
+                                         _reading("22", "-", "Connection refused")])
+    out = _run(path, readings=str(readings), devices=_devices(tmp_path))
+    (row,) = _read(out)
+    assert [s["reading"] for s in row.extra["sensor_readings"]] == ["Only Strong Protocols Available", ""]
+    assert "prtg-readings-differ" not in row.flags and "gave no value" in row.notes
+    assert "1 running certificate and TLS check " in _texts(out)
 
 
 # ── one table that holds everything ─────────────────────────────────────────
@@ -345,7 +497,7 @@ def test_running_checks_with_no_readable_value_are_a_gap_not_a_pass(tmp_path):
                                          _reading("23", "-", "Connection refused")])
     out = _run(path, readings=str(readings))
     assert "3 running certificate and TLS checks" in _texts(out)
-    assert not [r for r in out.records if "(sensor" in r.name]
+    assert _checks(out) == []
 
 
 @pytest.mark.parametrize("text", ["", "<html><body>Please log in</body></html>",

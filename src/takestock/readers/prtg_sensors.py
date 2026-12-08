@@ -9,8 +9,8 @@ which can be inside the network:
 * the **SSL Certificate** sensor reads the certificate a service presents:
   the days left on it, its common name and its thumbprint.
 
-This reader writes a row for each of those that is running, and counts every
-other sensor, so a paused or missing check shows as one.
+This reader writes a row for each endpoint where one of those is running, and
+counts every other sensor, so a paused or missing check shows as one.
 
 **The input** (``input:``) is the sensor table of PRTG's HTTP API, as XML
 (``/api/table.xml?content=sensors``) or CSV (``/api/table.csv``). The columns
@@ -41,7 +41,21 @@ headings are read in English.
   ID, and a sensor in one and not the other is a gap.
 * ``devices``: the device table (``content=devices``) with ``objid``,
   ``name`` and ``host``. It gives each check the address it watches, and
-  shows devices with no sensor at all.
+  shows devices with no sensor at all. Without it a device is known by its
+  name alone.
+
+**Which asset a row is about.** A device at an IP address is named by the
+target profile's name for it, else by the name PRTG holds, and the address is
+the row's ``ip``. PRTG's name is used only when it means one device
+(:func:`places`); otherwise the address names the row and PRTG's names stay in
+``extra.devices``. A device at a host name is named by the host name.
+
+**One endpoint, one row.** Sensors of one kind on one address are one row,
+with each in ``extra.sensor_readings``. The table has no port column, so only a port
+written in a sensor's name, as ``(Port 8443)``, tells two services at one
+address apart. Sensors that read different things are flagged
+``prtg-readings-differ`` and the notes give each reading: the row is weak if
+any is, and the certificate that expires first leads.
 
 **States.** The raw status numbers are PRTG's (:data:`STATUSES`). Up,
 Warning, Down and Unusual (and Down's acknowledged and partial forms) count
@@ -51,14 +65,14 @@ is counted nowhere and is a gap.
 
 **Rows.**
 
-* ``PRTG TLS protocol check <address> (sensor <id>)``: ``weak`` when the
-  sensor says an old version is accepted, with ``deprecated-protocol:`` for
+* ``PRTG TLS protocol check <host>``, with ``(port <n>)`` when a sensor's name
+  gives one: ``weak`` when a sensor says an old version is accepted, with ``deprecated-protocol:`` for
   each version its message names. Any other rating is ``unknown``: *Only
   Strong Protocols Available* names no version, and Paessler's pages differ
   on whether TLS 1.1 counts as strong (:data:`SSL_CHECK`, :data:`RATINGS`).
   The versions are not written to ``protocol_versions``, because the message
   names only those in alert and a partial list would read as the whole.
-* ``PRTG certificate check <address> (sensor <id>)``: ``unknown``, since the
+* ``PRTG certificate check <host>``, the same way: ``unknown``, since the
   table has no key type or signature algorithm, flagged ``expired`` or
   ``expiry-soon`` from the days left at the last check.
 * ``PRTG certificate and TLS checks``: how many there are and how many are
@@ -78,8 +92,11 @@ out are counted in a gap.
 **Cannot see.** The port a check connects to; the ciphers (*"It does not
 consider the used ciphers"*, :data:`SSL_CHECK`); a certificate's key,
 algorithm and issuer; the SNMP version and the accounts PRTG signs in with;
-devices nobody added to PRTG or the exporting account cannot see; and whether
-a table was saved from a filtered page. From a message, only the channels in
+devices nobody added to PRTG or the exporting account cannot see; a device
+kept only to copy sensors from, since PRTG's own device templates are files
+and not devices (:data:`TEMPLATES`) and no column marks such a device;
+whether one private address reached through two probes is two machines; and
+whether a table was saved from a filtered page. From a message, only the channels in
 alert and the certificate's name and thumbprint reach a row: a pause note can
 name a person.
 """
@@ -88,9 +105,10 @@ from __future__ import annotations
 
 import csv
 import html
+import ipaddress
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -101,7 +119,7 @@ from .. import coverage, identity, roles
 from ..model import CryptoAsset, cert_expiry_flag, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..policy import Policy
-from ..util import file_mtime_date
+from ..util import file_mtime_date, scan_address
 from . import _entra
 from ._falcon_platform import plural
 from .vsphere_lists import CERT_NOT_ASSESSED_FLAG
@@ -120,6 +138,8 @@ CERT_CHECK = "https://www.paessler.com/manuals/prtg/ssl_certificate_sensor"
 RATINGS = "https://helpdesk.paessler.com/en/support/solutions/articles/76000063558"
 #: What *No Secure Protocol Available* can mean.
 NONE_ACCEPTED = "https://helpdesk.paessler.com/en/support/solutions/articles/76000076549"
+#: What a device template is: a file of sensor settings, which does not hold the device.
+TEMPLATES = "https://www.paessler.com/manuals/prtg/create_device_template"
 #: The SNMP versions a device can be set to, and which of them encrypt.
 DEVICE_SETTINGS = "https://www.paessler.com/manuals/prtg/device_settings"
 
@@ -166,9 +186,10 @@ NAME_MISMATCH_FLAG = "cert-name-mismatch"
 NOT_TRUSTED_FLAG = "cert-root-not-trusted"
 REVOKED_FLAG = "cert-revoked"
 SHORT_KEY_FLAG = "cert-key-length-in-alert"
+DIFFER_FLAG = "prtg-readings-differ"
 
 register_informational_prefixes(SENSORS_FLAG, PAUSED_FLAG, CHECKS_FLAG, CHECKS_PAUSED_FLAG,
-                                METHOD_FLAG, RATING_FLAG, CERT_NOT_ASSESSED_FLAG)
+                                METHOD_FLAG, RATING_FLAG, DIFFER_FLAG, CERT_NOT_ASSESSED_FLAG)
 
 #: A CSV heading, in lower case without spaces, whose API column has another name.
 CSV_COLUMNS = {"id": "objid", "object": "name"}
@@ -179,6 +200,10 @@ _CERTIFICATE = re.compile(
 #: A count of days as the main channel shows it: a number with no unit, ``#`` or ``days``.
 _DAYS = re.compile(r"^-?\d[\d.,\s]*(?:#|days?|d)?$", re.IGNORECASE)
 _TAG = re.compile(r"<[^>]+>")
+#: A port written in a sensor's name, such as ``Web (Port 8443)``.
+_PORT = re.compile(r"\(port (\d{1,5})\)", re.IGNORECASE)
+#: A device name that is a full host name, so it can stand for an address the tables lack.
+_HOST_NAME = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\.?$")
 
 
 # ── reading a table ─────────────────────────────────────────────────────────
@@ -385,6 +410,86 @@ def _mismatch_gap(only_input: int, only_readings: int) -> coverage.Gap:
         nature=coverage.LOW_FIDELITY)
 
 
+# ── the devices ─────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Place:
+    """Where a device's checks connect, and how a row there is named.
+
+    ``key`` is the address, or the device's own ID when no address is known or
+    the address is a loopback one, which is a different machine on each probe.
+    ``shown`` is the address or, without one, the device's name.
+    """
+
+    key: str
+    host: str
+    ip: str
+    label: str
+    shown: str
+
+
+def _ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(scan_address(text))
+    except ValueError:
+        return None
+
+
+def _loopback(address: str) -> bool:
+    ip = _ip(address)
+    return ip.is_loopback if ip else address.lower() == "localhost"
+
+
+def places(held: dict[str, tuple[str, str]], profile: Mapping[str, str]) -> dict[str, Place]:
+    """The :class:`Place` of each device in ``held``, which gives its name and address by ID.
+
+    A device at a host name is named by it. One at an IP address is named by
+    the target profile's name for that address (``profile``), else by the name
+    PRTG holds, with the address kept as ``ip``. PRTG does not need device
+    names to be unique, so its name is used only when it can mean nothing
+    else: the address has no second name, the name has no second address, and
+    the name is neither an address nor another device's address. Otherwise the
+    row is named by the address.
+    """
+    key_of: dict[str, str] = {}
+    address_of: dict[str, str] = {}
+    names_at: dict[str, dict[str, str]] = {}
+    keys_of_name: dict[str, set[str]] = {}
+    for device, (name, address) in held.items():
+        if not address and (_ip(name) or _HOST_NAME.match(name)):
+            address = name
+        if not address or _loopback(address):
+            key_of[device] = f"device {device}"
+        else:
+            ip = _ip(address)
+            key_of[device] = ip.compressed if ip else address.lower().rstrip(".")
+            address_of.setdefault(key_of[device], address)
+            keys_of_name.setdefault(key_of[device], set()).add(key_of[device])
+        if name:
+            names_at.setdefault(key_of[device], {}).setdefault(name.lower(), name)
+            keys_of_name.setdefault(name.lower(), set()).add(key_of[device])
+
+    identities: dict[str, tuple[str, str]] = {}
+    for device, key in key_of.items():
+        names = list(names_at.get(key, {}).values())
+        clear = names[0] if (len(names) == 1 and not _ip(names[0])
+                             and len(keys_of_name[names[0].lower()]) == 1) else ""
+        address = address_of.get(key, "")
+        if not address:
+            name = held[device][0]
+            identities[key] = (clear or f"{name} (PRTG device {device})".strip(), "")
+        elif _ip(address):
+            named = profile.get(scan_address(address).lower(), "") or profile.get(key, "") or clear
+            identities[key] = identity.row_identity(named, address)
+        else:
+            identities[key] = (address, "")
+    shared = Counter(who[0] for who in identities.values())
+    return {device: Place(
+        key=key, host=host, ip=ip, shown=address_of.get(key) or host,
+        label=f"{host} at {ip}" if shared[host] > 1 and ip else host)
+        for device, key in key_of.items() for host, ip in [identities[key]]}
+
+
 # ── the checks ──────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -398,7 +503,7 @@ class Sensor:
     status: str
     device_key: str
     device: str
-    address: str
+    place: Place
     checked: str
     last_value: str
     last_raw: str
@@ -411,6 +516,12 @@ class Sensor:
     @property
     def paused(self) -> bool:
         return self.status in PAUSED
+
+    @property
+    def port(self) -> str:
+        """The port the sensor's name gives, or "". The table has no port column."""
+        m = _PORT.search(self.name)
+        return m.group(1) if m else ""
 
 
 def alerts(message: str) -> list[tuple[str, str]]:
@@ -455,58 +566,67 @@ def old_versions(found: list[tuple[str, str]]) -> list[str]:
     return sorted(out)
 
 
-def _base(sensor: Sensor, found: list[tuple[str, str]], names: dict[str, str]) -> dict[str, Any]:
-    host, ip = identity.row_identity(names.get(sensor.address.lower(), ""), sensor.address)
-    return {"host": host, "ip": ip, "protocol": "tls", "collected_at": sensor.checked,
-            "extra": {"sensor_id": sensor.objid, "sensor": sensor.name, "device": sensor.device,
-                      "sensor_status": STATUSES[sensor.status],
-                      "channels_in_alert": "; ".join(f"{c}: {v}" for c, v in found)}}
+@dataclass(frozen=True)
+class Reading:
+    """What one running sensor read. ``text`` is "" when it gave no value this reader knows."""
+
+    sensor: Sensor
+    text: str = ""
+    flags: frozenset[str] = frozenset()
+    alerts: str = ""
+    # A certificate sensor's.
+    days: int = 0
+    expires: str = ""
+    common_name: str = ""
+    thumbprint: str = ""
+    # A protocol sensor's.
+    weak: bool = False
+    versions: tuple[str, ...] = ()
+    said: str = ""
+
+    def evidence(self) -> dict[str, str]:
+        """This sensor's entry in its row's ``extra.sensor_readings``."""
+        s = self.sensor
+        out = {"sensor_id": s.objid, "sensor": s.name, "device": s.device,
+               "status": STATUSES[s.status], "checked": s.checked, "reading": self.text,
+               "channels_in_alert": self.alerts}
+        if s.kind == CERTIFICATE:
+            out |= {"expires_about": self.expires, "certificate_common_name": self.common_name,
+                    "certificate_thumbprint": self.thumbprint}
+        return out
 
 
-def certificate_row(sensor: Sensor, names: dict[str, str]) -> CryptoAsset | None:
-    """The row for a running SSL Certificate sensor, or None when it shows no days left."""
+def read_certificate(sensor: Sensor) -> Reading:
+    """What a running SSL Certificate sensor read."""
+    found = alerts(sensor.message)
+    in_alert = "; ".join(f"{c}: {v}" for c, v in found)
     days = days_left(sensor)
     if days is None:
-        return None
-    found = alerts(sensor.message)
-    base = _base(sensor, found, names)
-    expiry = cert_expiry_flag(days)
-    flags = certificate_flags(found) | {CERT_NOT_ASSESSED_FLAG} | ({expiry} if expiry else set())
+        return Reading(sensor, alerts=in_alert)
     m = _CERTIFICATE.search(sensor.message)
-    about = ""
+    expires = ""
     if sensor.checked:
         try:
-            about = (date.fromisoformat(sensor.checked) + timedelta(days=days)).isoformat()
+            expires = (date.fromisoformat(sensor.checked) + timedelta(days=days)).isoformat()
         except OverflowError:
-            about = ""
-    base["extra"] |= {"days_to_expiration": str(days), "expires_about": about,
-                      "certificate_common_name": m.group(1) if m else "",
-                      "certificate_thumbprint": m.group(2).upper() if m else ""}
-    in_alert = (f" The sensor also reports: {base['extra']['channels_in_alert']}."
-                if found else "")
-    return CryptoAsset(
-        name=f"PRTG certificate check {base['host']} (sensor {sensor.objid})",
-        role=roles.monitored_certificate(), data_state="certificate", verdict="unknown",
-        flags=sorted(flags),
-        notes=(f"PRTG read {plural(days, 'day')} left on the certificate"
-               + (f" for {m.group(1)}" if m else "")
-               + (f" on {sensor.checked}" if sensor.checked else "")
-               + (f", so it expires about {about}" if about else "") + f".{in_alert} The table "
-               "gives neither the port nor the key, signature algorithm or issuer, so the "
-               "certificate's strength is not assessed."),
-        **base)
+            expires = ""
+    return Reading(sensor, text=f"{plural(days, 'day')} left", alerts=in_alert,
+                   flags=frozenset(certificate_flags(found)), days=days, expires=expires,
+                   common_name=m.group(1) if m else "",
+                   thumbprint=m.group(2).upper() if m else "")
 
 
-def protocol_row(sensor: Sensor, policy: Policy, names: dict[str, str]) -> CryptoAsset | None:
-    """The row for a running SSL Security Check sensor, or None when its rating is not one known."""
+def read_protocol(sensor: Sensor, policy: Policy) -> Reading:
+    """What a running SSL Security Check sensor read."""
     rating = sensor.last_value.lower()
     found = alerts(sensor.message)
+    in_alert = "; ".join(f"{c}: {v}" for c, v in found)
     versions = old_versions(found)
-    verdict, flags = "unknown", set()
+    weak = False
     if versions or rating == WEAK_ACCEPTED:
         grades = {policy.grade("tls_versions", v) for v in versions or OLD_VERSIONS.values()}
         # With no version named, weak only if every version it could be is weak.
-        verdict = "weak" if (("weak" in grades) if versions else grades == {"weak"}) else "unknown"
+        weak = ("weak" in grades) if versions else grades == {"weak"}
         flags = ({f"deprecated-protocol:{v}" for v in versions
                   if policy.grade("tls_versions", v) == "weak"} or {OLD_PROTOCOL_FLAG})
         said = (f"The service accepts {', '.join(versions)}." if versions else
@@ -522,24 +642,130 @@ def protocol_row(sensor: Sensor, policy: Policy, names: dict[str, str]) -> Crypt
         said = ("The service accepted none of the versions PRTG tried. A firewall or a wrong "
                 "port gives the same result, so this does not say what the service offers.")
     else:
+        return Reading(sensor, alerts=in_alert)
+    return Reading(sensor, text=sensor.last_value, alerts=in_alert, flags=frozenset(flags),
+                   weak=weak, versions=tuple(versions), said=said)
+
+
+def _differ(readings: list[Reading]) -> bool:
+    """Whether sensors on one endpoint read different things.
+
+    Certificates differ by thumbprint, or by more than a day in when they
+    expire, since a count of whole days can move by one between two checks. A
+    channel one sensor has in alert and another does not is not a difference:
+    the message is silent about a channel that is off as well as one that is
+    well.
+    """
+    if readings[0].sensor.kind == PROTOCOL:
+        return len({(r.text.lower(), r.versions) for r in readings}) > 1
+    if len({r.thumbprint for r in readings if r.thumbprint}) > 1:
+        return True
+    ends = sorted(date.fromisoformat(r.expires) for r in readings if r.expires)
+    return bool(ends) and (ends[-1] - ends[0]).days > 1
+
+
+def _each(reading: Reading) -> str:
+    """One sensor's reading in words, for a row whose sensors do not agree."""
+    s = reading.sensor
+    about = ""
+    if reading.common_name:
+        about = f" on the certificate for {reading.common_name}"
+    elif reading.versions:
+        about = f", accepting {', '.join(reading.versions)}"
+    return (f"Sensor {s.objid}: {reading.text}{about}"
+            + (f", checked {s.checked}" if s.checked else "") + ".")
+
+
+def _endpoint(given: list[Reading], sensors: list[Reading]) -> dict[str, Any]:
+    """What certificate and protocol rows share: identity, evidence, and a closing sentence.
+
+    ``sensors`` is every running sensor on the endpoint and ``given`` those
+    that gave a reading.
+    """
+    first = given[0].sensor
+    place, port = first.place, first.port
+    devices = list(dict.fromkeys(r.sensor.device for r in sensors if r.sensor.device))
+    silent = len(sensors) - len(given)
+    notes = ""
+    if _differ(given):
+        notes += (f" The {len(given)} sensors that read this endpoint do not agree. "
+                  + " ".join(_each(r) for r in given)
+                  + " The table gives neither the port nor the server name a sensor asks for, so "
+                  "they may be reading different services at one address.")
+    elif len(given) > 1:
+        notes += f" {len(given)} sensors read this, and they agree."
+    if silent:
+        notes += f" {plural(silent, 'other sensor')} here gave no value this reader knows."
+    in_alert = [r for r in given if r.alerts]
+    if in_alert and first.kind == CERTIFICATE:
+        notes += (f" The sensor also reports: {in_alert[0].alerts}." if len(sensors) == 1 else
+                  "".join(f" Sensor {r.sensor.objid} also reports: {r.alerts}." for r in in_alert))
+    return {"suffix": place.label + (f" (port {port})" if port else ""), "notes": notes,
+            "row": {"host": place.host, "ip": place.ip, "protocol": "tls",
+                    "extra": {"sensor_readings": [r.evidence() for r in sensors],
+                              "devices": "; ".join(devices), "port_in_sensor_name": port}}}
+
+
+def certificate_row(sensors: list[Reading]) -> CryptoAsset | None:
+    """The row for the running SSL Certificate sensors on one endpoint, or None with no reading.
+
+    Where they differ, the certificate that expires first leads.
+    """
+    given = [r for r in sensors if r.text]
+    if not given:
         return None
-    base = _base(sensor, found, names)
-    base["extra"] |= {"security_rating": sensor.last_value,
-                      "old_versions_accepted": " ".join(versions)}
+    lead = min(given, key=lambda r: (not r.expires, r.expires, r.days))
+    shared = _endpoint(given, sensors)
+    expiry = cert_expiry_flag(lead.days)
+    flags = {CERT_NOT_ASSESSED_FLAG}.union(*(r.flags for r in given))
+    flags |= ({expiry} if expiry else set()) | ({DIFFER_FLAG} if _differ(given) else set())
+    shared["row"]["extra"] |= {"days_to_expiration": str(lead.days), "expires_about": lead.expires,
+                               "certificate_common_name": lead.common_name,
+                               "certificate_thumbprint": lead.thumbprint}
+    checked = lead.sensor.checked
     return CryptoAsset(
-        name=f"PRTG TLS protocol check {base['host']} (sensor {sensor.objid})",
-        role=roles.monitored_tls_service(), data_state="in-transit", verdict=verdict,
-        flags=sorted(flags),
-        notes=(f"{said}" + (f" Last checked {sensor.checked}." if sensor.checked else "")
+        name=f"PRTG certificate check {shared['suffix']}",
+        role=roles.monitored_certificate(), data_state="certificate", verdict="unknown",
+        flags=sorted(flags), collected_at=checked,
+        notes=(f"PRTG read {plural(lead.days, 'day')} left on the certificate"
+               + (f" for {lead.common_name}" if lead.common_name else "")
+               + (f" on {checked}" if checked else "")
+               + (f", so it expires about {lead.expires}" if lead.expires else "")
+               + f".{shared['notes']} The table gives neither the port nor the key, signature "
+               "algorithm or issuer, so the certificate's strength is not assessed."),
+        **shared["row"])
+
+
+def protocol_row(sensors: list[Reading]) -> CryptoAsset | None:
+    """The row for the running SSL Security Check sensors on one endpoint, or None with no reading.
+
+    It is weak when any of them says so.
+    """
+    given = [r for r in sensors if r.text]
+    if not given:
+        return None
+    shared = _endpoint(given, sensors)
+    flags = set().union(*(r.flags for r in given)) | ({DIFFER_FLAG} if _differ(given) else set())
+    lead = next((r for r in given if r.weak), given[0])
+    # The oldest of the checks, so that the row claims to be no fresher than they are.
+    checked = min(r.sensor.checked for r in given)
+    shared["row"]["extra"] |= {
+        "security_rating": "; ".join(dict.fromkeys(r.text for r in given)),
+        "old_versions_accepted": " ".join(sorted({v for r in given for v in r.versions}))}
+    return CryptoAsset(
+        name=f"PRTG TLS protocol check {shared['suffix']}",
+        role=roles.monitored_tls_service(), data_state="in-transit",
+        verdict="weak" if lead.weak else "unknown", flags=sorted(flags), collected_at=checked,
+        notes=(lead.said + shared["notes"] + (f" Last checked {checked}." if checked else "")
                + " The check does not read ciphers, and the table does not give the port."),
-        **base)
+        **shared["row"])
 
 
 def _not_running(sensors: list[Sensor], kind: str) -> list[str]:
     """The addresses with a ``kind`` check that is not running and no other that is."""
     of_kind = [s for s in sensors if s.kind == kind]
-    running = {s.address.lower() for s in of_kind if s.running}
-    return sorted({s.address for s in of_kind if s.address.lower() not in running})
+    running = {s.place.key for s in of_kind if s.running}
+    return sorted({s.place.shown for s in of_kind if s.place.key not in running})
 
 
 def checks_row(sensors: list[Sensor], unreadable: int) -> tuple[CryptoAsset, list[coverage.Gap]]:
@@ -566,15 +792,15 @@ def checks_row(sensors: list[Sensor], unreadable: int) -> tuple[CryptoAsset, lis
             f"{unreadable:,} running certificate and TLS check{'' if unreadable == 1 else 's'} "
             "in PRTG gave no value this reader could read",
             impact_kind=coverage.CHANGES_CONCLUSION,
-            impact=("Those services have no row here, so an expiring certificate or an old "
-                    "protocol on one of them does not show."),
+            impact=("Nothing was read from those checks, so an expiring certificate or an old "
+                    "protocol that only one of them would find does not show."),
             harvest=("Save the sensor table with the lastvalue and message columns, in English, "
                      "and with each sensor's main channel left at its default."),
             nature=coverage.NO_DATA))
     row = CryptoAsset(
         name="PRTG certificate and TLS checks", role=roles.monitoring_tls_checks(),
         data_state="discovery", verdict="n/a",
-        hosts_count=len({s.address.lower() for s in sensors}),
+        hosts_count=len({s.place.key for s in sensors}),
         flags=[f"{CHECKS_FLAG}{len(sensors)}", f"{CHECKS_PAUSED_FLAG}{paused}"],
         notes=(f"PRTG has {plural(count[CERTIFICATE], 'certificate sensor')} and "
                f"{plural(count[PROTOCOL], 'TLS protocol sensor')}: {running:,} running, "
@@ -678,9 +904,16 @@ def _second(ctx: Context, key: str, content: str, needed: tuple[tuple[str, ...],
     return table
 
 
-def _sensors(table: Table, readings: Table | None, devices: Table | None,
-             fallback_date: str) -> tuple[list[Sensor], Counter[str]]:
+def _sensors(table: Table, readings: Table | None, devices: Table | None, fallback_date: str,
+             profile: Mapping[str, str]) -> tuple[list[Sensor], Counter[str]]:
     """Every sensor with a known state, and the status numbers that are not known, counted."""
+    # Every device counts here, with a check or without: each can share a name or an address.
+    held = {i: (value(r, "name", "device"), value(r, "host"))
+            for i, r in (devices.rows if devices else {}).items()}
+    for row in table.rows.values():
+        parent, device = value(row, "parentid"), value(row, "device")
+        held.setdefault(parent or device, (device, ""))
+    where = places(held, profile)
     out: list[Sensor] = []
     unknown: Counter[str] = Counter()
     for objid, row in table.rows.items():
@@ -690,13 +923,12 @@ def _sensors(table: Table, readings: Table | None, devices: Table | None,
             continue
         second = readings.rows.get(objid, {}) if readings else {}
         parent, device = value(row, "parentid"), value(row, "device")
-        held = devices.rows.get(parent, {}) if devices else {}
         type_name = shown(row, "type")
         out.append(Sensor(
             objid=objid, name=value(row, "name", "sensor"),
             kind=CHECKS.get(value(row, "type").lower(), "") or CHECKS.get(type_name.lower(), ""),
             type_name=type_name, status=status, device_key=parent or device, device=device,
-            address=value(held, "host") or device or parent,
+            place=where[parent or device],
             checked=raw_date(row.get("lastcheck_raw", "")) or fallback_date,
             last_value=shown(row, "lastvalue") or shown(second, "lastvalue"),
             last_raw=value(row, "lastvalue") or value(second, "lastvalue"),
@@ -722,7 +954,8 @@ def step(ctx: Context) -> StepResult:
             gaps.append(_mismatch_gap(len(here - there), len(there - here)))
 
     when = file_mtime_date(ctx.input) or ""
-    sensors, unknown = _sensors(table, readings, devices, when)
+    sensors, unknown = _sensors(table, readings, devices, when,
+                                identity.names_by_address(ctx.target))
     if unknown:
         gaps.append(coverage.gap(
             coverage.NOT_MEASURED,
@@ -749,20 +982,20 @@ def step(ctx: Context) -> StepResult:
                         "devices with no sensor may be under-counted."),
                 harvest="Save both tables together.", nature=coverage.LOW_FIDELITY))
 
-    names = identity.names_by_address(ctx.target)
     rows: list[CryptoAsset] = []
     checks = [s for s in sensors if s.kind]
     unreadable = versionless = 0
+    endpoints: dict[tuple[str, str, str], list[Reading]] = {}
     for s in checks:
-        if not s.running:
-            continue
-        row = (certificate_row(s, names) if s.kind == CERTIFICATE
-               else protocol_row(s, ctx.policy, names))
-        if row is None:
-            unreadable += 1
-            continue
-        versionless += OLD_PROTOCOL_FLAG in row.flags
-        rows.append(row)
+        if s.running:
+            reading = read_certificate(s) if s.kind == CERTIFICATE else read_protocol(s, ctx.policy)
+            unreadable += not reading.text
+            versionless += OLD_PROTOCOL_FLAG in reading.flags
+            endpoints.setdefault((s.kind, s.place.key, s.port), []).append(reading)
+    for (kind, _key, _port), found_there in endpoints.items():
+        row = (certificate_row if kind == CERTIFICATE else protocol_row)(found_there)
+        if row is not None:
+            rows.append(row)
     if versionless:
         gaps.append(coverage.gap(
             coverage.NOT_MEASURED,

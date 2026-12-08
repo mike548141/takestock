@@ -492,6 +492,12 @@ The attribute is then marked **contested**, and every source's value is
 listed beside the published one. If nothing in that order separates the top
 two, the result is also marked a **tie**.
 
+Having no reading is not disagreeing. Where the schema lists codes under an
+attribute's `no_reading` (`unknown` for `encryption_verdict`; `gap` and `n/a`
+for `post_quantum_signature`), a source that gives one ranks with the
+absences and contests nothing. Its statement stays in the facts, and it is
+the published value when no source says more.
+
 Nothing is ever deleted. A fact is withdrawn by a new assertion that
 retracts it and states why.
 
@@ -803,6 +809,7 @@ refuses a schema in which:
 - an attribute has no `refresh_interval_days` or no valid `expected_strength`,
   or names a `vocabulary` that is not declared (an attribute that names one
   accepts only that vocabulary's codes);
+- an attribute's `no_reading` is not a list of codes;
 - the `evidence_strength`, `basis`, `lifecycle_state` or `actor_kind`
   vocabulary differs from the values the code uses;
 - a `cites:` entry names no key under `authorities:`.

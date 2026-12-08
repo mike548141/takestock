@@ -1746,14 +1746,39 @@ plugins:
 
 `readings:` is a second sensor table, joined on `objid`. `devices:` gives each
 check the address it watches and shows devices with no sensor. Without it, a
-device's name stands for its address.
+device is known by its name alone.
+
+**Which asset a row is about.** A device at a host name is named by the host
+name. A device at an IP address is named by the first of these, with the
+address in `ip`:
+
+1. the host name `scan_targets` pairs with the address in the target profile;
+2. the name PRTG holds, when it means one device. PRTG does not ask for names
+   to be unique, so a name is not used when the address has a second name,
+   when the name is on a second address, or when it is itself an address or
+   another device's address;
+3. the address.
+
+PRTG's names are in `extra.devices` either way. A loopback address is a
+different machine on each probe, so those devices are named by PRTG's name
+and never joined.
+
+**One endpoint, one row.** Certificate sensors on one address are one row, and
+so are protocol sensors, with every running sensor in `extra.sensor_readings`.
+The table has no port column, so only a port written in a sensor's name, as
+`(Port 8443)`, tells two services at one address apart. It is kept in
+`extra.port_in_sensor_name` and never becomes the row's port, because anyone
+can edit a name. Where the sensors read different things, the row is flagged
+`prtg-readings-differ` (a fact) and its notes give each reading. The row is
+`weak` if any of them is, and the certificate that expires first leads. Expiry
+dates a day apart are not a difference, because the sensor counts whole days.
 
 **Rows.**
 
 | Row | Verdict | Flags |
 |---|---|---|
-| `PRTG TLS protocol check <address> (sensor <id>)`, for a running SSL Security Check | `weak` when an old version is accepted, else `unknown` | `deprecated-protocol:<version>` for each version the message names, or `tls-old-protocol-accepted` when it names none; `prtg-tls-rating:strong-only` or `prtg-tls-rating:none-accepted` (facts) |
-| `PRTG certificate check <address> (sensor <id>)`, for a running SSL Certificate sensor | `unknown` | `expired` or `expiry-soon` from the days left at the last check; `cert-name-mismatch`, `cert-root-not-trusted`, `cert-revoked`, `cert-key-length-in-alert` from the channels in alert; `not-assessed:certificate-key-and-signature` |
+| `PRTG TLS protocol check <host>`, or `<host> (port <n>)`, for the running SSL Security Checks on one endpoint | `weak` when an old version is accepted, else `unknown` | `deprecated-protocol:<version>` for each version the message names, or `tls-old-protocol-accepted` when it names none; `prtg-tls-rating:strong-only` or `prtg-tls-rating:none-accepted` (facts) |
+| `PRTG certificate check <host>`, or `<host> (port <n>)`, for the running SSL Certificate sensors on one endpoint | `unknown` | `expired` or `expiry-soon` from the days left at the last check; `cert-name-mismatch`, `cert-root-not-trusted`, `cert-revoked`, `cert-key-length-in-alert` from the channels in alert; `not-assessed:certificate-key-and-signature` |
 | `PRTG certificate and TLS checks` | `n/a` | `prtg-tls-checks:<n>`, `prtg-tls-checks-paused:<n>` |
 | `PRTG monitoring over <method>` (SNMP, SSH, WMI, VMware, SQL), told from the sensor type's name | `n/a` | `prtg-method-devices:<n>` |
 | `PRTG sensor coverage`: sensors by state, devices with none running and devices with none | `n/a` | `prtg-sensors:<n>`, `prtg-sensors-paused:<n>` |
@@ -1788,10 +1813,15 @@ history of state changes, and no row here needs one.
 **Cannot see.** The port a check connects to, and the ciphers; a
 certificate's key, algorithm and issuer; the accounts PRTG signs in with;
 which of several services at one address a paused check was for; devices
-nobody added to PRTG or the exporting account cannot see; and whether a table
-was saved from a filtered page. From a message, only the channels in alert and
-the certificate's name and thumbprint reach a row, because a pause note can
-name a person.
+nobody added to PRTG or the exporting account cannot see; whether one private
+address reached through two probes is two machines; and whether a table was
+saved from a filtered page. Nor can it tell a device kept only to copy sensors
+from: PRTG's own
+[device templates](https://www.paessler.com/manuals/prtg/create_device_template)
+are files that do not hold the device, and no column marks a device as one, so
+its paused checks count like any other's. From a message, only the channels in
+alert and the certificate's name and thumbprint reach a row, because a pause
+note can name a person.
 
 ### The Microsoft Entra readers
 

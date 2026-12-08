@@ -32,13 +32,17 @@ command line or a file format, and its entry says how.
 
 - **The `prtg_sensors` reader reads PRTG Network Monitor's sensor table.**
   From the XML or CSV its HTTP API writes, with an optional second table of
-  readings and an optional device table, it writes a row for each running SSL
-  Security Check (old protocol versions accepted) and SSL Certificate sensor
-  (days left, common name, thumbprint), and counts every sensor by state,
+  readings and an optional device table, it writes a row for each endpoint with
+  a running SSL Security Check (old protocol versions accepted) or SSL
+  Certificate sensor (days left, common name, thumbprint), and counts every
+  sensor by state,
   the checks that are paused, the devices nothing is watching, and the
   devices reached over SNMP, SSH, WMI, VMware and SQL. A table that is short
   of its own total, stops at one of the API's item limits, lacks a needed
-  column or has rows cut short is a coverage gap. See `docs/COLLECTORS.md`
+  column or has rows cut short is a coverage gap. A device at an IP address is
+  named by the name PRTG holds when that name means one device. Several
+  sensors on one endpoint are one row that keeps each reading and is flagged
+  `prtg-readings-differ` when they do not agree. See `docs/COLLECTORS.md`
   § *prtg_sensors*.
 
 - **`takestock.estate_boxes.compose` turns an inventory into estate-map
@@ -1272,6 +1276,14 @@ command line or a file format, and its entry says how.
   read `declared`.
 
 ### Fixed
+
+- **A source with no reading no longer contests one that has.** In the
+  configuration register, an `encryption_verdict` of `unknown`, or a
+  `post_quantum_signature` of `gap` or `n/a`, was marked as disagreeing with
+  another source's grade, and replaced that grade when it was newer. It now
+  ranks with the absences and contests nothing. It stays in the facts, and is
+  published when no source says more. The schema lists these codes in a new
+  attribute field, `no_reading`. See `docs/CMDB.md` § *When sources disagree*.
 
 - **The zone-file reader no longer claims lookups it did not run.** Before,
   with `dig` missing, the `dns_zones` scope row still said its alias, mail

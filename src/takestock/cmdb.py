@@ -229,6 +229,9 @@ class Schema:
             if spec.get("vocabulary") and spec["vocabulary"] not in self.vocabularies:
                 out.append(f"attribute {name!r} takes its values from vocabulary "
                            f"{spec['vocabulary']!r}, which is not declared")
+            codes = spec.get("no_reading") or []
+            if not isinstance(codes, list) or not all(isinstance(c, str) for c in codes):
+                out.append(f"attribute {name!r} has a no_reading that is not a list of codes")
         for vocab in ("evidence_strength", "basis", "lifecycle_state", "actor_kind"):
             declared = set(self.vocabularies.get(vocab, {}))
             expected = set({"evidence_strength": EVIDENCE_STRENGTH, "basis": BASES,
@@ -285,6 +288,10 @@ class Schema:
         """The codes ``attribute`` may take, or None when it is not a controlled one."""
         vocabulary = (self.attributes.get(attribute) or {}).get("vocabulary")
         return frozenset(self.vocabularies.get(str(vocabulary), {})) if vocabulary else None
+
+    def no_reading(self, attribute: str) -> frozenset[str]:
+        """The codes by which a source says it has no reading of ``attribute``."""
+        return frozenset((self.attributes.get(attribute) or {}).get("no_reading") or ())
 
 
 def load_schema(overlay: Path | str | None = None) -> Schema:
@@ -612,13 +619,19 @@ def _invert_date(value: str) -> str:
     return "".join(str(9 - int(c)) if c.isdigit() else c for c in value)
 
 
-def resolve(assertions: Sequence[Assertion], attribute: str = "") -> Resolution:
+def resolve(assertions: Sequence[Assertion], attribute: str = "",
+            no_reading: frozenset[str] = frozenset()) -> Resolution:
     """Publish one value from ``assertions`` by a fixed order of preference.
 
     A decided value beats a proposed one; a value beats an absence; stronger
     evidence beats weaker; within those, the most recent ``valid_at`` wins.
     The result is contested when the live assertions disagree, and a tie
     when the top two differ and nothing in that order separates them.
+
+    ``no_reading`` is the attribute's codes for "this source has no reading"
+    (:meth:`Schema.no_reading`). Such a code ranks with the absences, and it
+    disagrees with nothing: it is kept, and published when nothing else is
+    stated. A code a person decided is a value like any other.
     """
     kept = live(assertions)
     if not kept:
@@ -626,14 +639,17 @@ def resolve(assertions: Sequence[Assertion], attribute: str = "") -> Resolution:
                           evidence_strength=INFERRED, valid_at="", actor="", basis=PROPOSED,
                           contested=False, tie=False, assertions=())
 
+    def silent(a: Assertion) -> bool:
+        return a.basis != DECIDED and isinstance(a.value, str) and a.value in no_reading
+
     def rank(a: Assertion) -> tuple[int, int, int, str]:
-        return (0 if a.basis == DECIDED else 1, 1 if is_absent(a.value) else 0,
+        return (0 if a.basis == DECIDED else 1, 1 if is_absent(a.value) or silent(a) else 0,
                 _STRENGTH_RANK[a.evidence_strength], _invert_date(a.valid_at))
 
     ordered = sorted(kept, key=rank)
     winner = ordered[0]
     contested = len({json.dumps(_encode(a.value), sort_keys=True, default=str)
-                     for a in kept}) > 1
+                     for a in kept if not silent(a)}) > 1
     runner = ordered[1] if len(ordered) > 1 else None
     tie = bool(runner is not None and contested and rank(winner) == rank(runner)
                and _encode(winner.value) != _encode(runner.value))
@@ -886,7 +902,8 @@ class Cmdb:
         by_item: dict[str, dict[str, list[Assertion]]] = {}
         for a in self.assertions:
             by_item.setdefault(a.item, {}).setdefault(a.attribute, []).append(a)
-        return {item: {attr: resolve(group, attr) for attr, group in attrs.items()}
+        return {item: {attr: resolve(group, attr, self.schema.no_reading(attr))
+                       for attr, group in attrs.items()}
                 for item, attrs in by_item.items()}
 
     def census(self) -> list[dict[str, Any]]:

@@ -241,6 +241,61 @@ def test_an_absence_never_beats_a_value_and_agreement_is_not_a_contest():
     assert cmdb.is_absent(nothing.value) and nothing.value.reason == "not-collected"
 
 
+def _grade(value, valid_at="2030-01-10"):
+    return _say(value, cmdb.INFERRED, valid_at)
+
+
+def test_a_source_with_no_reading_does_not_contest_or_replace_one_that_has():
+    silent = cmdb.load_schema().no_reading("encryption_verdict")
+    assert silent == {"unknown"}
+    log = [_grade("strong"), _grade("unknown", "2030-01-14")]
+    r = cmdb.resolve(log, no_reading=silent)
+    assert (r.value, r.valid_at) == ("strong", "2030-01-10")
+    assert not r.contested and not r.tie and len(r.assertions) == 2
+    # Two grades still contest, with or without a source that has none.
+    r = cmdb.resolve([*log, _grade("weak")], no_reading=silent)
+    assert r.contested and r.tie and len(r.assertions) == 3
+    # With nothing else to say, what the source wrote is published as it is.
+    alone = cmdb.resolve([_grade("unknown")], no_reading=silent)
+    assert alone.value == "unknown" and not alone.contested
+    # A person who decided on it has said something, so it stands and shows the contest.
+    decided = _say("unknown", cmdb.DECLARED, basis=cmdb.DECIDED)
+    r = cmdb.resolve([_grade("strong"), decided], no_reading=silent)
+    assert r.value == "unknown" and r.contested
+    # An attribute that declares no such code is compared as before.
+    assert cmdb.load_schema().no_reading("os") == frozenset()
+    assert cmdb.resolve(log).contested
+
+
+def test_a_certificate_one_source_cannot_grade_is_not_a_disagreement(tmp_path):
+    def row(source, **over):
+        return {"name": f"certificate {source}", "data_state": "certificate", "protocol": "tls",
+                "host": "web-01.example.test", "source": source, "source_name": source,
+                "flags": [], "extra": {}, **over}
+
+    obs = tmp_path / "2030-01-15T0000Z"
+    obs.mkdir()
+    (obs / "assets.json").write_text(json.dumps([
+        row("log", collected_at="2030-01-10", verdict="acceptable", pq_sig="classical"),
+        row("watcher", collected_at="2030-01-14", verdict="unknown", pq_sig="gap")]))
+    payload = cmdb.build_register(obs)
+    (item,) = [i for i in payload["items"] if i["class"] == "Certificate"]
+    cells = item["attributes"]
+    assert cells["encryption_verdict"]["value"] == "acceptable"
+    assert cells["post_quantum_signature"]["value"] == "classical"
+    assert not {"encryption_verdict", "post_quantum_signature"} & {
+        c["attribute"] for c in payload["conflicts"]}
+    # Both statements are still in the facts.
+    assert sorted(f["value"] for f in payload["facts"]
+                  if f["attribute"] == "encryption_verdict") == ["acceptable", "unknown"]
+
+
+def test_no_reading_must_be_a_list_of_codes():
+    raw = copy.deepcopy(cmdb.raw_schema())
+    raw["attributes"]["encryption_verdict"]["no_reading"] = "unknown"
+    assert any("no_reading" in p for p in cmdb.Schema(raw).problems())
+
+
 def test_a_strength_is_capped_at_what_the_attribute_can_carry():
     schema = cmdb.load_schema()
     assert cmdb.capped_strength(schema, "encryption_verdict", cmdb.MEASURED) == cmdb.INFERRED
