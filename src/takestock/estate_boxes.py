@@ -939,8 +939,10 @@ class _Composer:
 
     def _warnings(self) -> list[str]:
         """What was not read, and what the picture could not place or identify, one line each."""
-        out = [f"The vSphere list export {u} could not be read, so nothing in it is drawn."
+        out = [f"Nothing in one vSphere list export is drawn: {u}."
                for u in self.lists.get("unreadable") or []]
+        out += [f"Not everything in one vSphere list export is drawn: {g}."
+                for g in self.lists.get("gaps") or []]
         read = set(self.lists.get("vms") or {}) | set(self.lists.get("hosts") or {})
         for label in self.d.get("sites") or {}:
             if label not in read:

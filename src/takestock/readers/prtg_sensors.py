@@ -108,9 +108,10 @@ import html
 import ipaddress
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -120,7 +121,7 @@ from ..model import CryptoAsset, cert_expiry_flag, register_informational_prefix
 from ..plugins import Context, Plugin, StepResult
 from ..policy import Policy
 from ..util import file_mtime_date, scan_address
-from . import _entra
+from . import _entra, _table
 from ._falcon_platform import plural
 from .vsphere_lists import CERT_NOT_ASSESSED_FLAG
 
@@ -152,8 +153,28 @@ STATUSES: dict[str, str] = {
 RUNNING = frozenset({"3", "4", "5", "10", "13", "14"})
 PAUSED = frozenset({"7", "8", "9", "11", "12"})
 
+_COUNT = "Save the table again with count= above the number of objects."
 #: Row counts a table stops at: the API's default number of items and its documented most.
-ITEM_LIMITS = (500, 50_000)
+ITEM_LIMITS = (_table.Limit(500, "the number of items PRTG gives unless asked for more", MANUAL, _COUNT),
+               _table.Limit(50_000, "the most items PRTG gives at once", MANUAL, _COUNT))
+#: What each table must hold (:mod:`._table`), by the API's column names; this module reads them
+#: itself, from XML or CSV. A sensor table without its values or messages may have them in
+#: ``readings``, and a check with neither is counted in a gap of its own.
+READS: dict[str, _table.ReadSpec] = {
+    "sensors": _table.ReadSpec(
+        "PRTG sensor table", ITEM_LIMITS,
+        needed=("objid", "type", "status", ("parentid", "device")), keys=("objid",),
+        also=("name", "sensor", "lastcheck", "lastvalue", "message")),
+    "readings": _table.ReadSpec(
+        "PRTG sensor table named in settings: readings:", ITEM_LIMITS,
+        needed=("objid", "lastvalue", "message"), may_be_blank=("message",), keys=("objid",),
+        lost="Without it the reader lacks the values its certificate and TLS checks read."),
+    "devices": _table.ReadSpec(
+        "PRTG device table", ITEM_LIMITS, needed=("objid", "host"), keys=("objid",),
+        also=("name", "device"),
+        lost=("Without it the reader lacks the address behind each device's name, and the devices "
+              "with no sensor.")),
+}
 #: Day 0 of PRTG's raw dates.
 DAY_ZERO = date(1899, 12, 30)
 
@@ -222,6 +243,8 @@ class Table:
     cut: int = 0
     no_id: int = 0
     repeated: int = 0
+    #: The line a quoted cell opens on and is never closed, or 0.
+    unclosed: int = 0
 
     def has(self, *names: str) -> bool:
         return any(n in self.columns or f"{n}_raw" in self.columns for n in names)
@@ -229,11 +252,14 @@ class Table:
     @property
     def shortfall(self) -> str:
         """Why the table may not hold every object, or "" when nothing says so."""
+        if self.unclosed:
+            return (f"has a quoted cell that opens in the row at line {self.unclosed:,} and is never "
+                    "closed, so nothing from there on was read")
         if self.total is not None and self.held < self.total:
             return f"holds {self.held:,} of the {self.total:,} objects it says there are"
         if self.more:
             return f"holds {self.held:,} objects and says the list goes on"
-        if self.total is None and self.held in ITEM_LIMITS:
+        if self.total is None and any(x.rows == self.held for x in ITEM_LIMITS):
             return (f"holds exactly {self.held:,} objects, a number PRTG's table API stops at, "
                     "and a CSV table gives no total to check it against")
         return ""
@@ -297,9 +323,14 @@ def _read_xml(table: Table, content: str) -> None:
 
 def _read_csv(table: Table) -> None:
     with table.path.open(newline="", encoding="utf-8-sig") as fh:
-        reader = csv.reader(fh)
+        reader = csv.reader(chain(fh, [_table.END]))
         table.columns = [csv_column(h) for h in next(reader, [])]
+        line = reader.line_num
         for raw in reader:
+            first, line = line + 1, reader.line_num
+            if raw and raw[-1].endswith(_table.END):
+                table.unclosed = 0 if raw == [_table.END] else first
+                break
             if not any(c.strip() for c in raw):
                 continue
             table.held += 1
@@ -331,11 +362,14 @@ def read_table(path: Path, content: str) -> Table:
     return table
 
 
-def missing_columns(table: Table, needed: Iterable[tuple[str, ...]]) -> str:
-    """Why a table without some ``needed`` columns cannot be read, or ""."""
-    lacking = [" or ".join(names) for names in needed if not table.has(*names)]
+def missing_columns(table: Table, spec: _table.ReadSpec) -> str:
+    """Why a table without some of the columns ``spec`` needs cannot be read, or ""."""
+    needed = [(g, (g,) if isinstance(g, str) else g) for g in spec.needed]
+    lacking = [" or ".join(names) for _, names in needed if not table.has(*names)]
     if not lacking:
-        return ""
+        blank = [" or ".join(names) for g, names in needed if g not in spec.may_be_blank
+                 and not any(value(r, *names) for r in table.rows.values())]
+        return f"no row of it has a value under {' or '.join(blank)}" if blank else ""
     return (f"it has no {', '.join(lacking)} column (it has "
             f"{', '.join(c for c in table.columns if not c.endswith('_raw')) or 'none'})")
 
@@ -363,13 +397,11 @@ def _not_read(why: str) -> coverage.Gap:
 
 
 def _second_not_read(table: Table, key: str) -> coverage.Gap:
-    lost = ("the values its certificate and TLS checks read" if key == "readings"
-            else "the address behind each device's name, and the devices with no sensor")
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"the PRTG table named in settings: {key}:, {table.path.name}, was not used: "
         f"{table.problem}",
-        impact_kind=coverage.NARROWS_CONFIDENCE, impact=f"Without it the reader lacks {lost}.",
+        impact_kind=coverage.NARROWS_CONFIDENCE, impact=READS[key].lost,
         harvest=f"Save the table again and name it in settings: {key}:.",
         nature=coverage.NO_DATA)
 
@@ -886,8 +918,7 @@ def coverage_row(sensors: list[Sensor], table: Table, devices: Table | None) -> 
 
 # ── the step ────────────────────────────────────────────────────────────────
 
-def _second(ctx: Context, key: str, content: str, needed: tuple[tuple[str, ...], ...],
-            gaps: list[coverage.Gap]) -> Table | None:
+def _second(ctx: Context, key: str, content: str, gaps: list[coverage.Gap]) -> Table | None:
     """The optional table named in ``settings: <key>:``, with its gaps filed."""
     if not (ctx.settings or {}).get(key):
         return None
@@ -896,7 +927,7 @@ def _second(ctx: Context, key: str, content: str, needed: tuple[tuple[str, ...],
         table = Table(Path(str(ctx.settings[key])), problem="no file matches it")
     else:
         table = read_table(path, content)
-        table.problem = table.problem or missing_columns(table, needed)
+        table.problem = table.problem or missing_columns(table, READS[key])
     if table.problem:
         gaps.append(_second_not_read(table, key))
         return None
@@ -941,13 +972,12 @@ def step(ctx: Context) -> StepResult:
     if ctx.input is None:
         return StepResult(gaps=[_not_read("no input was given")])
     table = read_table(ctx.input, "sensors")
-    why = table.problem or missing_columns(
-        table, (("objid",), ("type",), ("status",), ("parentid", "device")))
+    why = table.problem or missing_columns(table, READS["sensors"])
     if why:
         return StepResult(gaps=[_not_read(f"{ctx.input.name} was not used, because {why}")])
     gaps = _table_gaps(table)
-    readings = _second(ctx, "readings", "sensors", (("objid",), ("lastvalue",), ("message",)), gaps)
-    devices = _second(ctx, "devices", "devices", (("objid",), ("host",)), gaps)
+    readings = _second(ctx, "readings", "sensors", gaps)
+    devices = _second(ctx, "devices", "devices", gaps)
     if readings and not (table.shortfall or readings.shortfall):
         here, there = set(table.rows), set(readings.rows)
         if here != there:
@@ -969,6 +999,17 @@ def step(ctx: Context) -> StepResult:
             nature=coverage.LOW_FIDELITY))
     if not sensors:
         return StepResult(gaps=gaps)
+    unnamed = sum(1 for r in table.rows.values() if not r.get("type", "").strip())
+    if unnamed:
+        gaps.append(coverage.gap(
+            coverage.NOT_MEASURED,
+            f"{plural(unnamed, 'sensor')} in the PRTG table {ctx.input.name} "
+            f"{'has' if unnamed == 1 else 'have'} no type name, only a raw type or none",
+            impact_kind=coverage.CHANGES_CONCLUSION,
+            impact=("How PRTG signs in to or queries the devices is told from that name, so those "
+                    "sensors count towards no method."),
+            harvest="Save the table with the type column as PRTG shows it, not only its raw value.",
+            nature=coverage.LOW_FIDELITY))
     if devices and table.has("parentid") and not devices.shortfall:
         absent = {s.device_key for s in sensors} - set(devices.rows)
         if absent:

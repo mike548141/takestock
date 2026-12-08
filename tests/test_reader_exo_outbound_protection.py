@@ -86,4 +86,4 @@ def test_missing_or_unreadable_export_is_one_gap(tmp_path):
     assert out.records == [] and len(out.gaps) == 1
     assert coverage.impact_kind_of(out.gaps[0]) == coverage.NARROWS_CONFIDENCE
     bad = write(tmp_path / "bad.csv", ("Date", "Count"), [{"Date": "2030-01-01", "Count": "1"}])
-    assert "no SecurityType column" in str(_run(bad).gaps[0])
+    assert "bad.csv has no SecurityType" in str(_run(bad).gaps[0])

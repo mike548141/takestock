@@ -7,8 +7,9 @@ query's; ``settings: columns:`` names an export's own (a heading, or a list
 tried in order):
 
 * ``name`` (``DomainName``): the name looked up;
-* ``lookups`` (``_count``): how many times. A blank or unreadable count is
-  read as 0 lookups; the name is still counted.
+* ``lookups`` (``_count``): how many times. A name whose count is blank or cannot
+  be read is still counted, its lookups are in no total, and a coverage gap says
+  how many names that is.
 
 **What a name is.** Each name is trimmed, lower-cased and stripped of a
 trailing dot (:func:`takestock.dnsnames.normalise`), then put in one of three
@@ -103,7 +104,6 @@ connection was made, that data flowed, or that anything was encrypted.
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,6 +114,8 @@ from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_platform as _fp
+from . import _table
+from ._falcon_traffic import LOGSCALE_LIMITS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_dns"
@@ -139,6 +141,11 @@ register_informational_prefixes(OBSERVED_FLAG, UNDECLARED_FLAG, NOT_OBSERVED_FLA
 
 #: Each field and its default heading, unless ``settings: columns:`` names another.
 HEADINGS: dict[str, str] = {"name": "DomainName", "lookups": "_count"}
+#: What the export must hold (:mod:`._table`). A blank name is a lookup of the DNS root.
+READS: dict[str, _table.ReadSpec] = {
+    "names": _table.ReadSpec("CrowdStrike Falcon DNS lookup export", LOGSCALE_LIMITS,
+                             needed=("name", "lookups"), counts=("lookups",)),
+}
 
 #: The vendor table categories that make an organisation a dependency, unless
 #: ``settings: dependency_categories:`` names others.
@@ -298,7 +305,7 @@ def _tally(rows: Iterable[Mapping[str, str]], att: Attribution) -> _Tally:
     for r in rows:
         t.rows += 1
         name = dnsnames.normalise(r.get("name"))
-        count = _lookups(r.get("lookups", ""))
+        count = _table.count(r.get("lookups", ""))
         if not dnsnames.is_public(name, att.non_public):
             t.names_nonpublic += 1
             t.lookups_nonpublic += count
@@ -326,13 +333,6 @@ def _tally(rows: Iterable[Mapping[str, str]], att: Attribution) -> _Tally:
         if category:
             agg["categories"].add(category)
     return t
-
-
-def _lookups(raw: object) -> int:
-    try:
-        return int(str(raw or "").strip() or 0)
-    except ValueError:
-        return 0
 
 
 def _base(source_name: str, collected_at: str) -> dict[str, Any]:
@@ -532,7 +532,7 @@ def gaps_for(assets: Sequence[CryptoAsset], att: Attribution) -> list:
     """The gaps the rows call for: undeclared organisations, no position, stale positions."""
     gaps: list = []
     undeclared = sorted(
-        ((str(a.extra.get("vendor", "")), _lookups(a.extra.get("lookups"))) for a in assets
+        ((str(a.extra.get("vendor", "")), _table.count(str(a.extra.get("lookups") or ""))) for a in assets
          if any(f.startswith(UNDECLARED_FLAG) for f in a.flags)),
         key=lambda kv: -kv[1])
     if undeclared:
@@ -660,22 +660,15 @@ def _setting_gap(key: str, why: str) -> coverage.Gap:
 def read(path: Path, heads: Mapping[str, Sequence[str]],
          att: Attribution) -> tuple[list[CryptoAsset], list]:
     """The rows and gaps for one export, or no rows and a gap when it cannot be read."""
-    try:
-        header = _fp.header_of(path)
-        missing = [f"`{heads[f][0]}`" for f in ("name", "lookups")
-                   if not _fp.has_column(header, heads[f])]
-        if missing:
-            return [], [_missing_gap(f"{path.name} has no {' or '.join(missing)} column")]
-        export = list(_fp.stream(path, heads))
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [_missing_gap(f"{path.name} could not be read: {exc}")]
-    if not export:
-        return [], [_missing_gap(f"{path.name} holds no rows")]
+    reading = _table.open_checked(path, READS["names"], heads)
+    export = list(_fp.by_field(reading, heads))
+    if reading.problem:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = (f"CrowdStrike Falcon DNS lookup export, file dated {when}" if when
                    else "CrowdStrike Falcon DNS lookup export, file date unavailable")
     assets = rows_for(export, att, source_name, when)
-    return assets, gaps_for(assets, att)
+    return assets, [*reading.gaps(), *gaps_for(assets, att)]
 
 
 def step(ctx: Context) -> StepResult:

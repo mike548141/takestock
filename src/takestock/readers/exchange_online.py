@@ -72,6 +72,7 @@ from .. import coverage
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "exchange_online"
@@ -103,6 +104,40 @@ LABELS = {
     "inbound-connector": "inbound connector",
     "outbound-connector": "outbound connector",
     "quarantine-policy": "quarantine policy",
+}
+
+_NAMED = ("Name", "Identity")
+_RULE = (_NAMED, "State", "Priority", "SentTo", "SentToMemberOf", "RecipientDomainIs",
+         "ExceptIfSentTo", "ExceptIfSentToMemberOf", "ExceptIfRecipientDomainIs")
+
+
+def _reads(what: str, *needed: _table.Fields) -> _table.ReadSpec:
+    return _table.ReadSpec(f"Exchange Online {what}", _table.NO_LIMIT_KNOWN, needed=needed,
+                           empty_is_an_answer=True)
+
+
+#: What each cmdlet's objects must hold (:mod:`._table`). An organisation can have no
+#: connector or rule of its own, so an empty list is an answer. An empty file is not one.
+READS: dict[str, _table.ReadSpec] = {
+    "Get-AcceptedDomain": _reads("accepted domains", ("DomainName", *_NAMED), "DomainType",
+                                 "InitialDomain"),
+    "Get-DkimSigningConfig": _reads("DKIM signing settings", ("Domain", *_NAMED), "Enabled",
+                                    "Status"),
+    "Get-AntiPhishPolicy": _reads(
+        "anti-phishing policies", _NAMED, "IsDefault", "HonorDmarcPolicy", "DmarcRejectAction",
+        "DmarcQuarantineAction", "AuthenticationFailAction", "EnableSpoofIntelligence",
+        "SpoofQuarantineTag"),
+    "Get-AntiPhishRule": _reads("anti-phishing rules", "AntiPhishPolicy", *_RULE),
+    "Get-EOPProtectionPolicyRule": _reads("preset security policy rules", *_RULE),
+    "Get-ATPProtectionPolicyRule": _reads("Defender preset security policy rules", *_RULE),
+    "Get-InboundConnector": _reads(
+        "inbound connectors", _NAMED, "Enabled", "ConnectorType", "EFSkipLastIP", "EFSkipIPs",
+        "EFUsers", "TlsSenderCertificateName", "SenderIPAddresses"),
+    "Get-OutboundConnector": _reads("outbound connectors", _NAMED, "Enabled", "UseMXRecord",
+                                    "SmartHosts", "RecipientDomains", "IsTransportRuleScoped"),
+    "Get-QuarantinePolicy": _reads(
+        "quarantine policies", _NAMED,
+        ("EndUserQuarantinePermissions", "EndUserQuarantinePermissionsValue")),
 }
 
 #: The host-name endings of Microsoft 365's own MX records (N: the legacy
@@ -157,6 +192,21 @@ def _objects(value: Any) -> list[dict]:
     return []
 
 
+def _fault(value: Any, spec: _table.ReadSpec, expected: Any) -> str:
+    """Why one cmdlet's file is not the whole of what the cmdlet gave, or ""."""
+    if value is None:
+        return "is empty: a cmdlet that found nothing writes an empty list"
+    objects = _objects(value)
+    if not isinstance(value, (dict, list)) or (
+            isinstance(value, list) and len(objects) != len(value)):
+        return "holds something other than the cmdlet's objects"
+    if isinstance(expected, int) and len(objects) != expected:
+        return (f"holds {len(objects):,} object(s), and the manifest says the cmdlet gave "
+                f"{expected:,}")
+    missing = _table.lacking(objects, spec)
+    return f"has no {', no '.join(missing)} in any object" if missing else ""
+
+
 def load(path: Path) -> Export:
     """Read an export. Raises ``OSError`` or ``ValueError`` when nothing can be read."""
     files = _files(path)
@@ -176,9 +226,14 @@ def load(path: Path) -> Export:
             export.missing.append(cmdlet)
             continue
         try:
-            export.readings[cmdlet] = _objects(_json(files[file]))
+            value = _json(files[file]) if files[file].strip() else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             export.failed[cmdlet] = f"{file} is not readable JSON ({exc})"
+            continue
+        if why := _fault(value, READS[cmdlet], (entry or {}).get("count")):
+            export.failed[cmdlet] = f"{file} {why}"
+        else:
+            export.readings[cmdlet] = _objects(value)
     if not export.readings:
         raise ValueError(f"{path.name} holds none of the readings this reader reads")
     return export

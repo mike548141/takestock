@@ -61,6 +61,7 @@ from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_platform as _fp
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_system_resources"
@@ -78,6 +79,14 @@ HEADINGS: dict[str, str] = {
     "os": "os_version",
     "bios_manufacturer": "bios_manufacturer",
     "bios_version": "bios_version",
+}
+
+#: What the export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "machines": _table.ReadSpec(
+        "CrowdStrike Falcon firmware export", _table.NO_LIMIT_KNOWN,
+        needed=("machine", "bios_manufacturer", "bios_version"), keys=("machine",),
+        optional={"os": "No firmware row says which operating systems its machines run."}),
 }
 
 NO_MAKER = "(manufacturer not reported)"
@@ -119,10 +128,10 @@ def _missing_gap(why: str) -> coverage.Gap:
 
 def read(path: Path, headings: Mapping[str, Sequence[str]]) -> tuple[list[CryptoAsset], list]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
-    rows, _, unreadable = _fp.load(path)
+    reading = _table.read_checked(path, READS["machines"], headings)
+    rows = reading.rows
     if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon firmware export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
@@ -133,8 +142,6 @@ def read(path: Path, headings: Mapping[str, Sequence[str]]) -> tuple[list[Crypto
     unversioned = 0
     for r in rows:
         machine = _fp.first(r, headings["machine"]).upper()
-        if not machine:
-            continue
         machines.add(machine)
         maker = _fp.first(r, headings["bios_manufacturer"])
         version = _fp.first(r, headings["bios_version"])
@@ -223,7 +230,7 @@ def read(path: Path, headings: Mapping[str, Sequence[str]]) -> tuple[list[Crypto
                "behind_estate_pairs": str(behind_versions),
                "behind_estate_hosts": str(behind_machines)},
         **base))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

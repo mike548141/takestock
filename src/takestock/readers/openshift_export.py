@@ -30,7 +30,7 @@ words separated by single spaces being one column and two or more spaces
 separating columns, and each row is cut at the columns' starting positions.
 A row whose cells start elsewhere (``oc`` can print a long list in parts of
 different widths) is read cell by cell when it has one per column. A line is
-a heading only when it names the columns the kind needs (:data:`NEEDED`), so a
+a heading only when it names the columns the kind needs (:data:`READS`), so a
 second table with no blank line before it is found, and the warnings ``oc``
 prints are passed over. Files may be UTF-8 or UTF-16, with or without a
 byte-order mark, and a table may be separated by tabs.
@@ -118,6 +118,7 @@ from .. import config, coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _table
 from .vsphere_lists import support, support_sentence
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -145,16 +146,29 @@ _TAG_VERSION = re.compile(r"v?(\d+(?:\.\d+)*)(?=$|[-_+])")
 _FILE = re.compile(r"^(?P<cluster>.+)-(?P<kind>" + "|".join(
     sorted((re.escape(k) for k in KINDS), key=len, reverse=True)) + r")\.txt$")
 
-#: The columns a table of each kind is recognised by; without them it is not read.
-NEEDED: dict[str, tuple[str, ...]] = {
-    "cluster": ("NAME", "VERSION"), "nodes": ("NAME", "STATUS"),
-    "node-sizes": ("NAME", "CPU", "MEMORY"), "pods": ("NAMESPACE", "POD", "STATUS"),
-    "workloads": ("NAMESPACE", "NAME"), "routes": ("NAMESPACE", "NAME"),
-    "services": ("NAMESPACE", "NAME"), "operators": ("NAME",),
-}
 
-#: Columns whose absence is reported though the table is still read.
-EXPECTED: dict[str, tuple[str, ...]] = {"pods": ("NODE", "OWNER", "CONTAINERS", "IMAGES")}
+
+def _file(needed: tuple[str, ...], keys: tuple[str, ...] = (),
+          expected: tuple[str, ...] = ()) -> _table.ReadSpec:
+    return _table.ReadSpec("OpenShift export", _table.NO_LIMIT_KNOWN, needed=needed, keys=keys,
+                           optional=dict.fromkeys(expected, "What it holds is missing."))
+
+
+#: What a table of each kind is recognised by (``needed``: without them it is not read), the columns
+#: that tell one row from another and must be filled (``keys``), and those whose absence is reported
+#: though the table is still read (``optional``). ``oc`` saves every row, so no limit applies.
+READS: dict[str, _table.ReadSpec] = {
+    "cluster": _file(("NAME", "VERSION")),
+    "nodes": _file(("NAME", "STATUS"), ("NAME",),
+                   ("ROLES", "VERSION", "INTERNAL-IP", "OS-IMAGE")),
+    "node-sizes": _file(("NAME", "CPU", "MEMORY")),
+    "pods": _file(("NAMESPACE", "POD", "STATUS"), ("NAMESPACE", "POD"),
+                  ("NODE", "OWNER", "CONTAINERS", "IMAGES")),
+    "workloads": _file(("NAMESPACE", "NAME"), ("NAMESPACE", "NAME"), ("IMAGES",)),
+    "routes": _file(("NAMESPACE", "NAME")),
+    "services": _file(("NAMESPACE", "NAME")),
+    "operators": _file(("NAME",)),
+}
 
 #: The kinds every cluster has something of, so an empty file is a failed export.
 NEVER_EMPTY = ("cluster", "nodes", "pods", "workloads")
@@ -424,11 +438,6 @@ def owner_workload(pod: dict, workloads: list[dict]) -> dict | None:
     return found[0] if len(found) == 1 else None
 
 
-#: The columns that tell one row of a kind from another, where they must all be filled.
-_KEYS: dict[str, tuple[str, ...]] = {"nodes": ("NAME",), "pods": ("NAMESPACE", "POD"),
-                                     "workloads": ("NAMESPACE", "NAME")}
-
-
 def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
     """One file's rows; the API URL (the cluster file's first line); why any part of it was
     not read; and whether nothing in it was."""
@@ -437,12 +446,14 @@ def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
         lines = [ln for ln in text.splitlines() if ln.strip() and not _MESSAGE.match(ln)]
         if lines and len(lines[0].split()) == 1:
             api, text = lines[0].strip(), "\n".join(lines[1:])
-    found, why, named = read_tables(text, NEEDED[kind])
+    spec = READS[kind]
+    keys = [str(k) for k in spec.keys]
+    found, why, named = read_tables(text, tuple(str(c) for c in spec.needed))
     rows: list[Row] = []
     seen: set[tuple[str, ...]] = set()
     blank = again = 0
     for r in (r for t in found for r in t):
-        key = tuple(r.get(k, "") for k in _KEYS.get(kind, ()))
+        key = tuple(r.get(k, "") for k in keys)
         if not all(key):
             blank += 1
         elif key and key in seen:
@@ -451,11 +462,11 @@ def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
             seen.add(key)
             rows.append(r)
     if blank:
-        why.append(f"{blank} row(s) not read, with no {' or no '.join(_KEYS[kind])}")
+        why.append(f"{blank} row(s) not read, with no {' or no '.join(keys)}")
     if again:
-        why.append(f"{again} row(s) not read, repeating an earlier row's {' and '.join(_KEYS[kind])}")
+        why.append(f"{again} row(s) not read, repeating an earlier row's {' and '.join(keys)}")
     if found:
-        absent = [c for c in EXPECTED.get(kind, ()) if c not in named]
+        absent = [str(c) for c in spec.optional if c not in named]
         if absent:
             why.append("no column " + ", ".join(absent))
     elif kind in NEVER_EMPTY and not why:
@@ -483,12 +494,22 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
                                                                                 files.values()),
                  "missing": [k for k in KINDS if k not in files], "unread": []}
     rows: dict[str, list[Row]] = {k: [] for k in KINDS}
+    reasons: dict[str, list[str]] = {}
+    nothing: dict[str, bool] = {}
     for kind in (k for k in KINDS if k in files):
         rows[kind], api, why, whole = _read_kind(kind, decode(files[kind].read_bytes()))
         out["api"] = out["api"] or api
+        reasons[kind], nothing[kind] = why, whole
+    if rows["nodes"]:
+        known = {r["NAME"] for r in rows["nodes"]}
+        absent = {r["NODE"] for r in rows["pods"] if r.get("NODE")} - known
+        if absent:
+            reasons["nodes"].append(f"it may be short: {len(absent)} node(s) that pods run on "
+                                    "are not in it")
+    for kind, why in reasons.items():
         if why:
             out["unread"].append({"kind": kind, "file": files[kind].name, "why": "; ".join(why),
-                                  "whole": whole})
+                                  "whole": nothing[kind]})
     out["version"] = next((r["VERSION"] for r in rows["cluster"] if r.get("VERSION")), "")
 
     sizes = {r.get("NAME", ""): r for r in rows["node-sizes"]}

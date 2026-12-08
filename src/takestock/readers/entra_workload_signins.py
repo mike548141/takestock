@@ -40,14 +40,13 @@ each identity is permitted to do; a credential's lifetime (the
 
 from __future__ import annotations
 
-import csv
 from pathlib import Path
 
 from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from ._entra import col
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -78,15 +77,44 @@ MANAGED_IDENTITIES = "managed identity sign-ins"
 NONINTERACTIVE = "non-interactive user sign-ins"
 
 
-def _scope_flags(first: str, last: str, rows: int) -> list[str]:
-    return [f"{WORKLOAD_SCOPE_FLAG}{_entra.window_days(first, last)}",
-            (f"{WORKLOAD_CEILING_FLAG}{rows}" if _entra.is_ceiling(rows)
-             else f"{WORKLOAD_SPAN_FLAG}{rows}")]
+_SERVICE = ("Service principal name", "Application")
+#: What each file must hold (:mod:`._table`). An application signing in with no
+#: credential leaves both credential columns blank, so they may be blank throughout.
+READS: dict[str, _table.ReadSpec] = {
+    "service_principals": _table.ReadSpec(
+        "Microsoft Entra application sign-in log", _entra.SIGNIN_LIMITS,
+        needed=("Date (UTC)", "Service principal ID", _SERVICE, "Application ID", "Status",
+                "Credential key ID", "Credential thumbprint", "Resource", "Conditional Access"),
+        may_be_blank=("Credential key ID", "Credential thumbprint", "Resource",
+                      "Conditional Access"),
+        dates=("Date (UTC)",)),
+    "managed_identities": _table.ReadSpec(
+        "Microsoft Entra managed identity sign-in log", _entra.SIGNIN_LIMITS,
+        needed=("Date (UTC)", ("Service principal ID", "Service principal name"), "Status",
+                "Resource"),
+        may_be_blank=("Resource",), dates=("Date (UTC)",)),
+    "noninteractive": _table.ReadSpec(
+        "Microsoft Entra non-interactive sign-in log", _entra.SIGNIN_LIMITS,
+        needed=("Date (UTC)", "Username", "Status", "Client app", "Client credential type",
+                "Application", "Application ID"),
+        may_be_blank=("Client credential type",), dates=("Date (UTC)",)),
+    "app_credentials": _table.ReadSpec(
+        "Microsoft Entra application credential export", _table.NO_LIMIT_KNOWN,
+        needed=("KeyId", "CredentialType"),
+        lost=("Reading a key with no thumbprint as a secret is not checked against the type "
+              "each credential was registered as.")),
+}
+
+
+def _scope_flags(win: _Window) -> list[str]:
+    return [f"{WORKLOAD_SCOPE_FLAG}{_entra.window_days(win.first, win.last)}",
+            (f"{WORKLOAD_CEILING_FLAG}{win.rows}" if win.ceiling
+             else f"{WORKLOAD_SPAN_FLAG}{win.rows}")]
 
 
 def _window(win: _Window) -> dict[str, str]:
     return {"window_first": win.first[:19], "window_last": win.last[:19],
-            "window_is_ceiling": "yes" if _entra.is_ceiling(win.rows) else "no"}
+            "window_is_ceiling": "yes" if win.ceiling else "no"}
 
 
 class _Window:
@@ -94,6 +122,8 @@ class _Window:
 
     def __init__(self) -> None:
         self.rows = 0
+        #: Whether the file stopped on a download limit.
+        self.ceiling = False
         self.first = ""
         self.last = ""
         self.failures = 0
@@ -101,7 +131,7 @@ class _Window:
 
     def see(self, row: dict) -> None:
         self.rows += 1
-        when = col(row, "Date (UTC)")
+        when = _entra.moment(col(row, "Date (UTC)"))
         if when:
             if not self.first or when < self.first:
                 self.first = when
@@ -114,10 +144,10 @@ class _Window:
 
     @property
     def period(self) -> str:
-        return _entra.span_minutes(self.first, self.last, _entra.is_ceiling(self.rows))
+        return _entra.span_minutes(self.first, self.last, self.ceiling)
 
 
-def _gap(log: str, why: str) -> str:
+def _gap(log: str, why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no Microsoft Entra {log} log was read: {why}",
@@ -127,67 +157,50 @@ def _gap(log: str, why: str) -> str:
         harvest=f"Download the {log} log as CSV from the admin centre and name it in the profile.")
 
 
-def _why(path: Path | None, unreadable: str = "", how: str = "") -> str:
-    if path is None:
-        return f"none was named{how}"
-    if unreadable:
-        return f"{path.name} could not be read ({unreadable})"
-    if not path.exists():
-        return f"{path.name} does not exist"
-    return f"{path.name} holds no rows"
-
-
-def registered_types(path: Path | None) -> dict[str, str]:
+def registered_types(path: Path | None) -> tuple[dict[str, str], list[coverage.Gap]]:
     """Key ID → credential type (lower case) from a credential export, read only to test
     the secret inference; nothing from it is written."""
-    if path is None or not path.exists():
-        return {}
-    try:
-        return {col(r, "KeyId").lower(): col(r, "CredentialType").lower()
-                for r in _entra.stream(path) if col(r, "KeyId")}
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return {}
+    reading = _entra.read_rows(path, READS["app_credentials"])
+    return ({col(r, "KeyId").lower(): col(r, "CredentialType").lower()
+             for r in reading.rows if col(r, "KeyId")}, reading.gaps())
 
 
 def service_principals(path: Path | None,
-                       registered: dict[str, str]) -> tuple[list[CryptoAsset], list[str]]:
+                       registered: dict[str, str]) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """Rows from the application sign-in log."""
-    if path is None or not path.exists():
-        return [], [_gap(SERVICE_PRINCIPALS, _why(path, how=" as the reader's input"))]
+    reading = _entra.open_log(path, READS["service_principals"])
     win = _Window()
     apps: dict[str, dict] = {}
     agree = disagree = 0
     checked: set[str] = set()
-    try:
-        for row in _entra.stream(path):
-            win.see(row)
-            key = col(row, "Service principal ID") or "(unidentified)"
-            slot = apps.setdefault(key, {
-                "name": (col(row, "Service principal name") or col(row, "Application")
-                         or "(unnamed application)"),
-                "app_id": col(row, "Application ID"), "kinds": {}, "keys": set(),
-                "resources": set(), "signins": 0})
-            slot["signins"] += 1
-            kid = col(row, "Credential key ID").lower()
-            thumb = col(row, "Credential thumbprint")
-            kind = CERTIFICATE if thumb else SECRET if kid else NO_CREDENTIAL
-            slot["kinds"][kind] = slot["kinds"].get(kind, 0) + 1
-            if kid:
-                slot["keys"].add(kid)
-                if kid in registered and kid not in checked:
-                    checked.add(kid)
-                    expected = "certificate" if kind == CERTIFICATE else "password"
-                    if registered[kid] == expected:
-                        agree += 1
-                    else:
-                        disagree += 1
-            resource = col(row, "Resource")
-            if resource:
-                slot["resources"].add(resource)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [_gap(SERVICE_PRINCIPALS, _why(path, str(exc)))]
-    if not win.rows:
-        return [], [_gap(SERVICE_PRINCIPALS, _why(path))]
+    for row in reading:
+        win.see(row)
+        key = col(row, "Service principal ID") or "(unidentified)"
+        slot = apps.setdefault(key, {
+            "name": (col(row, "Service principal name") or col(row, "Application")
+                     or "(unnamed application)"),
+            "app_id": col(row, "Application ID"), "kinds": {}, "keys": set(),
+            "resources": set(), "signins": 0})
+        slot["signins"] += 1
+        kid = col(row, "Credential key ID").lower()
+        thumb = col(row, "Credential thumbprint")
+        kind = CERTIFICATE if thumb else SECRET if kid else NO_CREDENTIAL
+        slot["kinds"][kind] = slot["kinds"].get(kind, 0) + 1
+        if kid:
+            slot["keys"].add(kid)
+            if kid in registered and kid not in checked:
+                checked.add(kid)
+                expected = "certificate" if kind == CERTIFICATE else "password"
+                if registered[kid] == expected:
+                    agree += 1
+                else:
+                    disagree += 1
+        resource = col(row, "Resource")
+        if resource:
+            slot["resources"].add(resource)
+    win.ceiling = reading.limit is not None
+    if path is None or reading.problem or not win.rows:
+        return [], [_gap(SERVICE_PRINCIPALS, reading.problem or "none was named as the reader's input")]
 
     when = file_mtime_date(path) or ""
     source_name = ("Microsoft Entra application sign-in log, "
@@ -230,12 +243,12 @@ def service_principals(path: Path | None,
         for kind in slot["kinds"]:
             by_kind[kind] += 1
     signins = {k: sum(s["kinds"].get(k, 0) for s in apps.values()) for k in by_kind}
-    ceiling = _entra.is_ceiling(win.rows)
+    ceiling = win.ceiling
     out.append(CryptoAsset(
         name="Application sign-in evidence scope", data_state="discovery", protocol="inventory",
         role=roles.workload_signin_scope("applications signing in as themselves"),
         source=NAME, source_class="private", source_name=source_name, collected_at=when,
-        verdict="n/a", flags=_scope_flags(win.first, win.last, win.rows),
+        verdict="n/a", flags=_scope_flags(win),
         hosts_count=len(apps), usage_count=win.rows,
         notes=(f"{win.rows:,} sign-in(s) by {len(apps)} application(s) signing in as "
                f"themselves, {win.period}. {by_kind[SECRET]} presented a key read as a secret "
@@ -264,27 +277,24 @@ def service_principals(path: Path | None,
                "signins_no_credential": str(signins[NO_CREDENTIAL]),
                "inference_agrees": str(agree), "inference_disagrees": str(disagree),
                "failed": str(win.failures), **_window(win)}))
-    return out, []
+    return out, reading.gaps()
 
 
-def managed_identities(path: Path | None) -> tuple[list[CryptoAsset], list[str]]:
+def managed_identities(path: Path | None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The scope row from the managed identity sign-in log."""
-    how = " under settings: managed_identities"
-    if path is None or not path.exists():
-        return [], [_gap(MANAGED_IDENTITIES, _why(path, how=how))]
+    reading = _entra.open_log(path, READS["managed_identities"])
     win = _Window()
     identities: set[str] = set()
     resources: dict[str, int] = {}
-    try:
-        for row in _entra.stream(path):
-            win.see(row)
-            identities.add(col(row, "Service principal ID") or col(row, "Service principal name"))
-            resource = col(row, "Resource") or "(unrecorded)"
-            resources[resource] = resources.get(resource, 0) + 1
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [_gap(MANAGED_IDENTITIES, _why(path, str(exc)))]
-    if not win.rows:
-        return [], [_gap(MANAGED_IDENTITIES, _why(path))]
+    for row in reading:
+        win.see(row)
+        identities.add(col(row, "Service principal ID") or col(row, "Service principal name"))
+        resource = col(row, "Resource") or "(unrecorded)"
+        resources[resource] = resources.get(resource, 0) + 1
+    win.ceiling = reading.limit is not None
+    if path is None or reading.problem or not win.rows:
+        return [], [_gap(MANAGED_IDENTITIES, reading.problem
+                          or "none was named under settings: managed_identities")]
     when = file_mtime_date(path) or ""
     top = ", ".join(f"{k} {v:,}" for k, v in sorted(resources.items(), key=lambda kv: -kv[1])[:6])
     return [CryptoAsset(
@@ -295,7 +305,7 @@ def managed_identities(path: Path | None) -> tuple[list[CryptoAsset], list[str]]
         source_name=("Microsoft Entra managed identity sign-in log, "
                      + (f"file dated {when}" if when else "file date unavailable")),
         collected_at=when, verdict="n/a",
-        flags=_scope_flags(win.first, win.last, win.rows)
+        flags=_scope_flags(win)
         + [f"{MANAGED_IDENTITY_FLAG}{len(identities)}"],
         hosts_count=len(identities), usage_count=win.rows,
         notes=(f"{win.rows:,} sign-in(s) by {len(identities)} managed identit(ies) "
@@ -305,52 +315,48 @@ def managed_identities(path: Path | None) -> tuple[list[CryptoAsset], list[str]]
                "not graded. What each identity is permitted to do is not in this log. "
                f"{win.failures:,} sign-in(s) failed. "
                + ("The row count is not a download limit, so this is the whole period "
-                  "downloaded. " if not _entra.is_ceiling(win.rows) else "")
+                  "downloaded. " if not win.ceiling else "")
                + f"{EVIDENCE_LIMIT}."),
         extra={"signins": str(win.rows), "identities": str(len(identities)),
                "resources": str(len(resources)), "failed": str(win.failures),
-               **_window(win)})], []
+               **_window(win)})], reading.gaps()
 
 
-def noninteractive(path: Path | None) -> tuple[list[CryptoAsset], list[str]]:
+def noninteractive(path: Path | None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """Rows from the non-interactive user sign-in log."""
-    how = " under settings: noninteractive"
-    if path is None or not path.exists():
-        return [], [_gap(NONINTERACTIVE, _why(path, how=how))]
+    reading = _entra.open_log(path, READS["noninteractive"])
     win = _Window()
     principals: set[str] = set()
     client_apps: dict[str, dict] = {}
     credential_types: dict[str, int] = {}
     secret_apps: dict[str, dict] = {}
-    try:
-        for row in _entra.stream(path):
-            win.see(row)
-            upn = col(row, "Username").lower()
+    for row in reading:
+        win.see(row)
+        upn = col(row, "Username").lower()
+        if upn:
+            principals.add(upn)
+        client = col(row, "Client app") or "(unrecorded)"
+        slot = client_apps.setdefault(client, {"count": 0, "principals": set()})
+        slot["count"] += 1
+        if upn:
+            slot["principals"].add(upn)
+        ctype = col(row, "Client credential type") or "(unrecorded)"
+        credential_types[ctype] = credential_types.get(ctype, 0) + 1
+        if ctype.lower() == "clientsecret":
+            app = col(row, "Application") or "(unnamed application)"
+            a = secret_apps.setdefault(app, {"count": 0, "app_id": col(row, "Application ID"),
+                                             "principals": set()})
+            a["count"] += 1
             if upn:
-                principals.add(upn)
-            client = col(row, "Client app") or "(unrecorded)"
-            slot = client_apps.setdefault(client, {"count": 0, "principals": set()})
-            slot["count"] += 1
-            if upn:
-                slot["principals"].add(upn)
-            ctype = col(row, "Client credential type") or "(unrecorded)"
-            credential_types[ctype] = credential_types.get(ctype, 0) + 1
-            if ctype.lower() == "clientsecret":
-                app = col(row, "Application") or "(unnamed application)"
-                a = secret_apps.setdefault(app, {"count": 0, "app_id": col(row, "Application ID"),
-                                                 "principals": set()})
-                a["count"] += 1
-                if upn:
-                    a["principals"].add(upn)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [_gap(NONINTERACTIVE, _why(path, str(exc)))]
-    if not win.rows:
-        return [], [_gap(NONINTERACTIVE, _why(path))]
+                a["principals"].add(upn)
+    win.ceiling = reading.limit is not None
+    if path is None or reading.problem or not win.rows:
+        return [], [_gap(NONINTERACTIVE, reading.problem or "none was named under settings: noninteractive")]
 
     when = file_mtime_date(path) or ""
     source_name = ("Microsoft Entra non-interactive sign-in log, "
                    + (f"file dated {when}" if when else "file date unavailable"))
-    ceiling = _entra.is_ceiling(win.rows)
+    ceiling = win.ceiling
     out: list[CryptoAsset] = [_entra.legacy_client_row(
         client_apps, win.rows, source=NAME, source_name=source_name, collected_at=when,
         period=win.period, population="non-interactive sign-ins", limit=NONINTERACTIVE_LIMIT,
@@ -383,7 +389,7 @@ def noninteractive(path: Path | None) -> tuple[list[CryptoAsset], list[str]]:
         protocol="inventory",
         role=roles.workload_signin_scope("sessions renewed without a sign-in page"),
         source=NAME, source_class="private", source_name=source_name, collected_at=when,
-        verdict="n/a", flags=_scope_flags(win.first, win.last, win.rows),
+        verdict="n/a", flags=_scope_flags(win),
         hosts_count=len(principals), usage_count=win.rows,
         notes=(f"{win.rows:,} non-interactive sign-in(s) by {len(principals)} account(s) "
                f"{win.period}. "
@@ -398,14 +404,13 @@ def noninteractive(path: Path | None) -> tuple[list[CryptoAsset], list[str]]:
                "secret_applications": str(len(secret_apps)), "failed": str(win.failures),
                **_window(win),
                **{f"credential_{k.lower()}": str(v) for k, v in credential_types.items()}}))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:
     """The plug-in's step: the three logs, each with its rows or its gap."""
-    registered = registered_types(_entra.newest(ctx, "app_credentials"))
+    registered, gaps = registered_types(_entra.newest(ctx, "app_credentials"))
     assets: list[CryptoAsset] = []
-    gaps: list[str] = []
     for rows, found in (service_principals(ctx.input, registered),
                         managed_identities(_entra.newest(ctx, "managed_identities")),
                         noninteractive(_entra.newest(ctx, "noninteractive"))):

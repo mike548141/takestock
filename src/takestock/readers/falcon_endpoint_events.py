@@ -47,10 +47,10 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
 from . import _falcon_traffic as _ft
-from ._falcon_traffic import COUNT_HEADING
+from ._falcon_traffic import COUNT_HEADING, LOGSCALE_LIMITS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_endpoint_events"
@@ -72,6 +72,18 @@ HEADINGS: dict[str, dict[str, Any]] = {
                 "count": COUNT_HEADING},
     "sensor_events": {"event": "#event_simpleName", "machine": "ComputerName",
                       "sensor_id": "aid", "count": COUNT_HEADING},
+}
+_MACHINE = ("machine", "sensor_id")
+_NO_DEVICE = "Which devices were connected, and how many makers they have, is not known."
+#: What each export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "devices": _table.ReadSpec(
+        "CrowdStrike Falcon export of USB devices and removable storage", LOGSCALE_LIMITS,
+        needed=("event", _MACHINE, "count"), keys=("event",), counts=("count",),
+        optional={"manufacturer": _NO_DEVICE, "product": _NO_DEVICE}),
+    "sensor_events": _table.ReadSpec(
+        "CrowdStrike Falcon export of sensor events", LOGSCALE_LIMITS,
+        needed=("event", _MACHINE, "count"), keys=("event",), counts=("count",)),
 }
 
 
@@ -130,27 +142,29 @@ def _no_devices_gap(why: str) -> coverage.Gap:
 
 
 def sensor_event_gaps(path: Path | None, h: Mapping[str, Any]) -> list[coverage.Gap]:
-    """The one gap for the tampering and credential-store counts (none when neither event is there)."""
-    rows, why = _fi.rows(path)
+    """The gap for the tampering and credential-store counts, if any, and what was not read of them."""
+    reading = _table.read_checked(path, READS["sensor_events"], h)
+    rows = reading.rows
     if not rows:
-        return [_no_sensor_events_gap(why or ("the file named holds no rows" if path else ""))]
+        return [_no_sensor_events_gap(reading.problem)]
 
     def tally(event: str) -> tuple[int, int] | None:
         hit = [r for r in rows if _fi.value(r, h["event"]) == event]
         if not hit:
             return None
         machines = {_fi.machine(r, h) for r in hit} - {""}
-        return sum(_fi.events(_fi.value(r, h["count"])) for r in hit), len(machines)
+        return sum(_table.count(_fi.value(r, h["count"])) for r in hit), len(machines)
 
     tamper, lsass = tally(TAMPER), tally(LSASS)
-    return [_held_gap(tamper, lsass)] if (tamper or lsass) else []
+    return ([_held_gap(tamper, lsass)] if (tamper or lsass) else []) + reading.gaps()
 
 
 def device_rows(path: Path | None, h: Mapping[str, Any]) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The removable storage and USB rows, or a gap when the export holds none."""
-    rows, why = _fi.rows(path)
+    reading = _table.read_checked(path, READS["devices"], h)
+    rows = reading.rows
     if not rows or path is None:
-        return [], [_no_devices_gap(why or ("the file named holds no rows" if path else ""))]
+        return [], [_no_devices_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     base: dict[str, Any] = {"data_state": "discovery", "protocol": "endpoint-event",
                             "source": NAME,
@@ -160,8 +174,8 @@ def device_rows(path: Path | None, h: Mapping[str, Any]) -> tuple[list[CryptoAss
     usb = [r for r in rows if _fi.value(r, h["event"]) == USB]
     mount_hosts = {_fi.machine(r, h) for r in mounts} - {""}
     usb_hosts = {_fi.machine(r, h) for r in usb} - {""}
-    mount_events = sum(_fi.events(_fi.value(r, h["count"])) for r in mounts)
-    usb_events = sum(_fi.events(_fi.value(r, h["count"])) for r in usb)
+    mount_events = sum(_table.count(_fi.value(r, h["count"])) for r in mounts)
+    usb_events = sum(_table.count(_fi.value(r, h["count"])) for r in usb)
     makers = {_fi.value(r, h["manufacturer"]) for r in usb} - {""}
     named = sum(1 for r in mounts
                 if _fi.value(r, h["manufacturer"]) or _fi.value(r, h["product"]))
@@ -195,7 +209,7 @@ def device_rows(path: Path | None, h: Mapping[str, Any]) -> tuple[list[CryptoAss
                    "manufacturers": str(len(makers))},
             **base),
     ]
-    return out, []
+    return out, reading.gaps()
 
 
 def read(devices: Path | None, sensor_events: Path | None = None, *,

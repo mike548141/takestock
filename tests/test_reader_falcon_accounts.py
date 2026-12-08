@@ -109,6 +109,25 @@ def test_age_limits_date_format_and_headings_are_settings(tmp_path):
 
 
 def test_an_unreadable_date_is_unknown_never_old(tmp_path):
-    path = _export(tmp_path / "a.csv", [_acct("Domain", "Interactive", "not a date", "Yes")])
-    age = by_name(reader.step(ctx(reader.PLUGIN, path)).records)["Privileged account credential age"]
-    assert age.verdict == "acceptable" and age.extra["age_unknown"] == "1"
+    fresh = _acct("Domain", "Interactive", "2030-06-01", "Yes")
+    path = _export(tmp_path / "a.csv",
+                   [fresh, _acct("Domain", "Interactive", "not a date", "Yes")])
+    out = reader.step(ctx(reader.PLUGIN, path))
+    assert by_name(out.records)["Privileged account credential age"].extra["age_unknown"] == "1"
+    assert len(out.gaps) == 1
+    assert "1 cell under password_last_set does not hold a date that can be read" in out.gaps[0]
+
+
+def test_an_export_whose_dates_cannot_be_read_is_not_used(tmp_path):
+    path = _export(tmp_path / "a.csv", [_acct("Domain", "Interactive", "31.05.2030", "Yes")])
+    out = reader.step(ctx(reader.PLUGIN, path))
+    assert out.records == [] and len(out.gaps) == 1
+    assert "no row of a.csv has a value that can be read under password_last_set" in out.gaps[0]
+
+
+def test_privilege_under_another_heading_is_not_no_privilege(tmp_path):
+    path = _export(tmp_path / "a.csv", [_acct("Local", "Interactive", "2030-06-01", "Yes")])
+    path.write_text(path.read_text().replace("admin", "privileged", 1))
+    out = reader.step(ctx(reader.PLUGIN, path))
+    assert out.records == [] and len(out.gaps) == 1
+    assert "a.csv has no admin column (it has " in out.gaps[0]

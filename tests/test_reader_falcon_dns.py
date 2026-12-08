@@ -115,7 +115,7 @@ def test_an_export_without_the_name_column_is_a_gap_not_an_empty_answer(tmp_path
     path = _export(tmp_path / "dns.csv", [("a.orbita.example.com", 3)], ("host", "_count"))
     out = _run(tmp_path, path)
     assert out.records == [] and len(out.gaps) == 1
-    assert "`DomainName`" in str(out.gaps[0])
+    assert "dns.csv has no DomainName column" in str(out.gaps[0])
 
 
 def test_a_vendor_table_named_and_missing_is_a_gap(tmp_path):
@@ -192,8 +192,9 @@ def test_rows_flags_and_verdicts(tmp_path):
 
 def test_gaps_name_the_undeclared_the_unpositioned_and_the_stale(tmp_path):
     out = _run(tmp_path, _export(tmp_path / "dns.csv", EXPORT), positions=POSITIONS)
-    assert len(out.gaps) == 3
-    undeclared, unpositioned, stale = out.gaps
+    assert len(out.gaps) == 4
+    uncounted, undeclared, unpositioned, stale = out.gaps
+    assert "1 cell under _count does not hold a number" in uncounted
     assert coverage.kind_of(undeclared) == coverage.EXTENT_UNKNOWN
     assert coverage.impact_kind_of(undeclared) == coverage.CHANGES_CONCLUSION
     assert coverage.nature_of(undeclared) == coverage.NO_DATA
@@ -209,7 +210,7 @@ def test_gaps_name_the_undeclared_the_unpositioned_and_the_stale(tmp_path):
 
 def test_no_stale_gap_when_every_position_shown_is_current(tmp_path):
     out = _run(tmp_path, _export(tmp_path / "dns.csv", EXPORT), positions=POSITIONS[:1])
-    assert len(out.gaps) == 2
+    assert not [g for g in out.gaps if "re-check date" in g]
 
 
 def test_settings_change_what_counts(tmp_path):

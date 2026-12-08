@@ -88,14 +88,13 @@ already in the run.
 
 **Failure is cheap.** A missing manifest or output file is a ``not-collected``
 gap and no rows: the observation completes, and the register's software
-releases read *not collected* for support exactly as without this reader. A
-malformed number is read as zero rather than raised on, so the population it
-would have carried is visibly absent from the row.
+releases read *not collected* for support exactly as without this reader. So
+is a file without a column the answer rests on (:data:`READS`). A number that
+cannot be read adds nothing to a population, and a gap says how many there were.
 """
 
 from __future__ import annotations
 
-import csv
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -106,6 +105,7 @@ import yaml
 from .. import config, coverage
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
+from . import _table
 
 #: The plug-in's name, and the ``source`` of every row it writes.
 NAME = "software_support"
@@ -134,6 +134,41 @@ PRODUCT_COLUMNS = ("product", "version", "hosts_open", "cves_open", "kev_listed_
                    "kev_detail")
 CATALOGUE_COLUMNS = ("cve", "catalogue_vendor", "catalogue_product", "known_ransomware_use",
                      "hosts_open")
+
+_RELEASE = "The register's software releases are missing "
+#: What each file must hold (:mod:`._table`). A census can leave a cell blank: a product with
+#: no version or no vendor line, or a count it does not have.
+READS: dict[str, _table.ReadSpec] = {
+    "census": _table.ReadSpec(
+        "software census", _table.NO_LIMIT_KNOWN,
+        needed=("source", "product", "version", ("population", "installs")),
+        may_be_blank=("version",), keys=("product",),
+        numbers=("population", "installs"),
+        optional={"population_unit": _RELEASE + "how many machines run each one.",
+                  "source_date": _RELEASE + "the date each count was taken."},
+        also=("seen_within_90_days",)),
+    "support": _table.ReadSpec(
+        "software census support file", _table.NO_LIMIT_KNOWN,
+        needed=("source", "product", "version", "line", "band_at_as_of", "condition_at_as_of"),
+        may_be_blank=("version", "line", "band_at_as_of", "condition_at_as_of"), keys=("product",),
+        optional={"holds_until": _RELEASE + "the date each band holds until.",
+                  "vendor_sources": _RELEASE + "the vendor page each band was read from."},
+        also=("as_of", "matched_by")),
+    "products_output": _table.ReadSpec(
+        "software census vulnerability file", _table.NO_LIMIT_KNOWN,
+        needed=("product", "version", "hosts_open", "kev_listed_cves", "kev_detail"),
+        may_be_blank=("version", "kev_detail"), keys=("product",),
+        numbers=("hosts_open", "kev_listed_cves", "cves_open"),
+        optional={"cves_open": _RELEASE + "how many defects of any kind are open on each."},
+        empty_is_an_answer=True),
+    "kev_output": _table.ReadSpec(
+        "software census exploited-defect file", _table.NO_LIMIT_KNOWN,
+        needed=("cve", "known_ransomware_use", "hosts_open"),
+        may_be_blank=("known_ransomware_use",), keys=("cve",), numbers=("hosts_open",),
+        optional={("catalogue_vendor", "catalogue_product"):
+                  _RELEASE + "the product the catalogue itself names for each defect."},
+        empty_is_an_answer=True),
+}
 
 #: Vendor bands that mean the support date has passed.
 PAST_BANDS = frozenset({"end-of-support", "end-of-life"})
@@ -167,20 +202,12 @@ def _tidy(value: object) -> str:
 
 
 def _int(value: object) -> int:
-    try:
-        return int(str(value or "").strip() or 0)
-    except ValueError:
-        return 0
+    return _table.count(str(value or ""))
 
 
 def spelling_key(product: str, version: str) -> tuple[str, str]:
     """The identity of one release spelling: product and version as written, folded."""
     return _fold(product), _fold(version)
-
-
-def _read_csv(path: Path) -> Table:
-    with path.open(encoding="utf-8", newline="") as handle:
-        return list(csv.DictReader(handle))
 
 
 def manifest_path_for_target(target: Mapping[str, Any]) -> Path | None:
@@ -719,6 +746,13 @@ def _gap(text: str, harvest: str):
                         nature=coverage.NO_DATA)
 
 
+def _not_read(manifest: Path, why: str) -> coverage.Gap:
+    return _gap(
+        f"software census outputs named by {manifest.name} could not be read ({why}): no vendor "
+        "support band or exploited-defect count reaches the configuration register",
+        "Re-run the census, support and vulnerability analyses the manifest names.")
+
+
 def collect(target: Mapping[str, Any], dataset: Mapping[str, Any]) -> tuple[list[CryptoAsset], list]:
     """The census's rows and gaps: ``([], [gap])`` where an input is missing or unreadable."""
     manifest_path = manifest_path_for_target(target)
@@ -734,23 +768,24 @@ def collect(target: Mapping[str, Any], dataset: Mapping[str, Any]) -> tuple[list
         base = manifest_path.parent
         support_spec = manifest.get("support") or {}
         vulnerability_spec = manifest.get("vulnerabilities") or {}
-        census = _read_csv(base / str(manifest["output"]))
-        support = _read_csv(base / str(support_spec["output"]))
-        vulnerabilities = _read_csv(base / str(vulnerability_spec["products_output"]))
-        catalogue = _read_csv(base / str(vulnerability_spec["kev_output"]))
-    except (OSError, KeyError, TypeError, AttributeError, csv.Error, yaml.YAMLError) as exc:
-        return [], [_gap(
-            f"software census outputs named by {manifest_path.name} could not be read "
-            f"({type(exc).__name__}: {exc}): no vendor support band or exploited-defect "
-            "count reaches the configuration register",
-            "Re-run the census, support and vulnerability analyses the manifest names.")]
+        named = {"census": manifest["output"], "support": support_spec["output"],
+                 "products_output": vulnerability_spec["products_output"],
+                 "kev_output": vulnerability_spec["kev_output"]}
+    except (OSError, KeyError, TypeError, AttributeError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return [], [_not_read(manifest_path, f"{type(exc).__name__}: {exc}")]
+    read = {k: _table.read_checked(base / str(name), READS[k]) for k, name in named.items()}
+    problems = [r.problem for r in read.values() if r.problem]
+    if problems:
+        return [], [_not_read(manifest_path, "; ".join(problems))]
     as_of = str(support_spec.get("as_of") or "")
     releases, scope = fold(
-        census, support, vulnerabilities, catalogue, dataset, as_of=as_of,
+        read["census"].rows, read["support"].rows, read["products_output"].rows,
+        read["kev_output"].rows, dataset, as_of=as_of,
         export_date=str(vulnerability_spec.get("dated") or ""),
         supersede=support_spec.get("superseded_by_measurement") or [],
         declaration_notes=support_spec.get("declaration_notes") or [])
-    return rows(releases, scope, collected_at=as_of), []
+    return (rows(releases, scope, collected_at=as_of),
+            [g for reading in read.values() for g in reading.gaps()])
 
 
 def _dataset(settings: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:

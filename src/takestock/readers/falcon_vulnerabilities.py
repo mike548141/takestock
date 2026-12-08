@@ -82,7 +82,6 @@ impact to order a queue by.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -92,6 +91,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _entra, _table
 from . import _falcon_platform as _fp
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -127,6 +127,35 @@ HEADINGS: dict[str, str] = {
     "kev_due": "cve.cisa_info.due_date",
     "product": "app.product_name_normalized",
     "versions": "app.product_name_version",
+}
+
+
+
+def _score(text: str) -> bool:
+    """Whether a cell holds a score from 0 to 10."""
+    return bool(re.fullmatch(r"\d{1,2}(\.\d+)?", text)) and float(text) <= 10
+
+
+#: What the export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "vulnerabilities": _table.ReadSpec(
+        "CrowdStrike Falcon vulnerability export", _table.NO_LIMIT_KNOWN,
+        needed=("machine", "os", "status", "cve", "description", "exploit", "kev", "product"),
+        # A flaw with no known exploit, or outside the catalogue, can leave these blank.
+        may_be_blank=("description", "exploit", "kev"),
+        keys=("machine", "status"), dates=("created", "kev_due"), forms={"score": _score},
+        optional={
+            "machine_type": "Servers and workstations on one operating system are counted as one.",
+            "created": ("The period the records cover is not known, and a due date is compared "
+                        "with the file's own date."),
+            "severity": "No row says how severe its worst defect is.",
+            "score": "No row gives a published score.",
+            "kev_due": ("The date each catalogued defect was due to be fixed by is not known, so "
+                        "none is shown as overdue."),
+            "versions": "No row names the versions that carry the defects.",
+            "criticality": ("Defects can be ordered by how bad each one is, not by what is lost "
+                            "if the machine holding it fails."),
+        }),
 }
 
 OPEN_STATUSES = ("open",)
@@ -285,7 +314,7 @@ class Tally:
             self.os_machines.setdefault(key, set()).add(machine)
         crit = r.get("criticality", "") or "(blank)"
         self.criticality[crit] = self.criticality.get(crit, 0) + 1
-        created = r.get("created", "")[:10]
+        created = _entra.moment(r.get("created", ""))[:10]
         if created:
             if not self.first_seen or created < self.first_seen:
                 self.first_seen = created
@@ -337,7 +366,7 @@ class Tally:
                 "product": product, "in_use": False})
             if machine:
                 c["machines"].add(machine)
-            c["due"] = c["due"] or r.get("kev_due", "")[:10]
+            c["due"] = c["due"] or _entra.moment(r.get("kev_due", ""))[:10]
             c["severity"] = worst(c["severity"], severity)
             c["score"] = max(c["score"], score)
             c["in_use"] = c["in_use"] or in_use
@@ -463,17 +492,13 @@ def _os_rows(t: Tally, base: Mapping[str, Any]) -> list[CryptoAsset]:
 
 def read(path: Path, s: Settings) -> tuple[list[CryptoAsset], list]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
-    if not path.exists():
-        return [], [_missing_gap("the file named does not exist")]
     t = Tally(s)
-    try:
-        for row in _fp.stream(path, s.headings):
-            t.add(row)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+    reading = _table.open_checked(path, READS["vulnerabilities"], s.headings, date=_entra.moment)
+    for row in _fp.by_field(reading, s.headings):
+        t.add(row)
+    if reading.problem:
         # A partial tally would look like an answer, so none is given.
-        return [], [_missing_gap(f"the file could not be read: {exc}")]
-    if not t.rows:
-        return [], [_missing_gap("the file holds no rows")]
+        return [], [_missing_gap(reading.problem)]
 
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon vulnerability export, "
@@ -510,10 +535,10 @@ def read(path: Path, s: Settings) -> tuple[list[CryptoAsset], list]:
                   for k, v in t.criticality.items()}},
         **base))
 
-    gaps = []
+    gaps = reading.gaps()
     unset = sum(v for k, v in t.criticality.items()
                 if k == "(blank)" or k.lower() in s.criticality_unset)
-    if unset:
+    if unset and reading.has("criticality"):
         gaps.append(coverage.gap(
             coverage.NOT_MEASURED,
             f"how critical each machine is: the vulnerability export's criticality field is "

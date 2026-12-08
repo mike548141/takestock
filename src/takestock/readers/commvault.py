@@ -46,7 +46,6 @@ any policy or copy missing from the export.
 
 from __future__ import annotations
 
-import csv
 from pathlib import Path
 
 from .. import coverage, roles
@@ -87,6 +86,19 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "key_management": ("key_management", "key_location", "key_storage", "kms", "kms_name"),
 }
 
+
+#: What the export must hold (:mod:`._table`). With neither an encryption setting nor a cipher,
+#: every copy would read as not encrypted.
+READS: dict[str, _table.ReadSpec] = {
+    "copies": _table.ReadSpec(
+        "Commvault backup encryption export", _table.NO_LIMIT_KNOWN,
+        needed=(("storage_policy", "storage_pool"), ("enabled", "cipher")),
+        optional={
+            "cipher": "Which algorithm encrypts the backups is not known, so none is graded.",
+            "key_length": "AES is graded without its key length.",
+            "key_management": "Who holds the backups' keys is not known."},
+        also=("copy_name",)),
+}
 
 def _field(row: dict[str, str], key: str) -> str:
     return _table.value(row, *COLUMNS[key])
@@ -184,18 +196,17 @@ def read(ctx: Context) -> StepResult:
     if ctx.input is None:
         return StepResult(gaps=[_none_read("no input was given")])
     path: Path = ctx.input
-    try:
-        rows = _table.read(path)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return StepResult(gaps=[_none_read(f"{path.name} could not be read as CSV ({exc})")])
+    reading = _table.read_checked(path, READS["copies"], COLUMNS)
+    rows = reading.rows
     if not rows:
-        return StepResult(gaps=[_none_read(f"{path.name} holds no rows")])
+        return StepResult(gaps=[_none_read(reading.problem)])
     # The settings carry no date of their own, so the file's date stands for
     # when they were recorded.
     when = file_mtime_date(path)
     source_name = ("Commvault storage policy encryption settings, "
                    + (f"file dated {when}" if when else "file date unavailable"))
-    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in rows])
+    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in rows],
+                      gaps=reading.gaps())
 
 
 def _none_read(why: str) -> coverage.Gap:

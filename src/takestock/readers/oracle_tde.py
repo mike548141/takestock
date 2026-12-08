@@ -53,7 +53,6 @@ export.
 
 from __future__ import annotations
 
-import csv
 from pathlib import Path
 
 from .. import coverage, roles
@@ -98,12 +97,23 @@ COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _count(text: str) -> int | None:
-    try:
-        return int(text)
-    except ValueError:
-        return None
-
+#: What the export must hold (:mod:`._table`). Without the keystore's status, or any sign of an
+#: encrypted tablespace, every database would read as not encrypted; a database can leave each
+#: blank.
+READS: dict[str, _table.ReadSpec] = {
+    "databases": _table.ReadSpec(
+        "Oracle Transparent Data Encryption export", _table.NO_LIMIT_KNOWN,
+        needed=(("db_unique_name", "db_name", "host"), "wallet_status",
+                ("encrypted", "algorithm")),
+        may_be_blank=("wallet_status", ("encrypted", "algorithm")),
+        numbers=("encrypted", "tablespaces"),
+        optional={
+            "algorithm": "Which algorithm encrypts the tablespaces is not known, so none is graded.",
+            "encrypted": "How many tablespaces are encrypted is not known.",
+            "tablespaces": "A database with only some tablespaces encrypted is not shown as such.",
+            "wallet_type": "Where each database's keys are held is not known."},
+        also=("pdb_name", "wallet_order", "wrl_parameter")),
+}
 
 def _field(row: dict[str, str], key: str) -> str:
     return _table.value(row, *COLUMNS[key])
@@ -174,8 +184,8 @@ def row_for(row: dict[str, str], source_name: str, collected_at: str,
     order = _field(row, "wallet_order")
     location = _field(row, "wrl_parameter")
     algorithms = _field(row, "algorithm")
-    encrypted = _count(_field(row, "encrypted"))
-    tablespaces = _count(_field(row, "tablespaces"))
+    encrypted = _table.number(_field(row, "encrypted"))
+    tablespaces = _table.number(_field(row, "tablespaces"))
     ident = unique or db or host or "oracle-db"
     verdict, tokens, flags = grade(status, algorithms, encrypted, tablespaces, policy)
     held = custody(wallet_type)
@@ -204,18 +214,17 @@ def read(ctx: Context) -> StepResult:
     if ctx.input is None:
         return StepResult(gaps=[_none_read("no input was given")])
     path: Path = ctx.input
-    try:
-        rows = _table.read(path)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return StepResult(gaps=[_none_read(f"{path.name} could not be read as CSV ({exc})")])
+    reading = _table.read_checked(path, READS["databases"], COLUMNS)
+    rows = reading.rows
     if not rows:
-        return StepResult(gaps=[_none_read(f"{path.name} holds no rows")])
+        return StepResult(gaps=[_none_read(reading.problem)])
     # The export carries no date of its own, so the file's date stands for
     # when the query was run.
     when = file_mtime_date(path)
     source_name = ("Oracle TDE export (V$ENCRYPTION_WALLET, V$ENCRYPTED_TABLESPACES), "
                    + (f"file dated {when}" if when else "file date unavailable"))
-    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in rows])
+    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in rows],
+                      gaps=reading.gaps())
 
 
 def _none_read(why: str) -> coverage.Gap:

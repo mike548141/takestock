@@ -21,8 +21,8 @@ field           default heading   what it holds
 ``count``       ``_count``        the matching events on that machine
 ==============  ================  ==========================================
 
-A blank or unreadable count is read as 1, since a grouped row stands for one
-event or more. Machines are matched by name ignoring case and any domain
+The events of a row whose count is blank or cannot be read are in no total, and
+a coverage gap says how many rows that is. Machines are matched by name ignoring case and any domain
 suffix (the first label of a dotted name).
 
 **One row for the whole export**, ``Software signed with SHA-1, loaded on
@@ -50,7 +50,7 @@ how much of the Windows estate the reading reaches is measured on each run.
 from __future__ import annotations
 
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from .. import coverage, roles
@@ -59,6 +59,7 @@ from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_platform as _fp
 from . import _falcon_traffic as _ft
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_sha1_signed_modules"
@@ -74,6 +75,17 @@ HEADINGS: dict[str, str] = {
     "count": _ft.COUNT_HEADING,
 }
 
+_MACHINE = ("machine", "agent_id")
+#: What each export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "events": _table.ReadSpec(
+        "CrowdStrike Falcon module-signature export", _ft.LOGSCALE_LIMITS,
+        needed=(_MACHINE, "count"), keys=(_MACHINE,), counts=("count",)),
+    "platforms": _fp.platforms_spec(
+        "How many of the machines run Windows, and what share of the Windows machines this "
+        "reading reaches, are not known."),
+}
+
 TOP_MACHINES = 10
 
 
@@ -82,26 +94,18 @@ def short_name(name: str) -> str:
     return name.strip().lower().split(".")[0]
 
 
-def platforms(ctx: Context, machines: set[str]) -> tuple[int, int, int, int]:
+def platforms(rows: Iterable[tuple[str, str]], machines: set[str]) -> tuple[int, int, int, int]:
     """(of ``machines``: Windows, other, not listed; Windows machines the platform export lists).
 
     All four are 0 except "not listed", which is every machine, when no
     platform export is read.
     """
-    conf = _fp.nested(ctx, "platforms")
-    rows, _, _ = _fp.load(_fp.file_setting(ctx, conf))
-    if not rows:
-        return 0, 0, len(machines), 0
-    hosts = _fp.heading_list(conf.get("host_column"), ("hostname",))
-    os_cols = _fp.heading_list(conf.get("os_column"), ("os_version",))
     windows: set[str] = set()
     other: set[str] = set()
     fleet_windows: set[str] = set()
-    for r in rows:
-        name = short_name(_fp.first(r, hosts))
-        if not name:
-            continue
-        is_windows = _fp.first(r, os_cols).lower().startswith("windows")
+    for machine, os_name in rows:
+        name = short_name(machine)
+        is_windows = os_name.lower().startswith("windows")
         if is_windows:
             fleet_windows.add(name)
         if name in machines and name not in windows | other:
@@ -144,30 +148,24 @@ def _position_gap(machines: int) -> coverage.Gap:
 def read(path: Path, headings: Mapping[str, Sequence[str]], ctx: Context,
          top: int) -> tuple[list[CryptoAsset], list]:
     """The row and gap for one export, or no row and a gap when it cannot be read or is empty."""
-    rows, header, unreadable = _fp.load(path)
-    if rows and not _fp.has_column(header, (*headings["machine"], *headings["agent_id"])):
-        rows, unreadable = [], "the header has no column for the machine or its sensor"
-    if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+    reading = _table.read_checked(path, READS["events"], headings)
+    if not reading.rows:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon module-signature export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
 
     per_machine: dict[str, int] = {}
-    for r in rows:
-        name = short_name(_fp.first(r, headings["machine"]) or _fp.first(r, headings["agent_id"]))
-        if name:
-            per_machine[name] = per_machine.get(name, 0) + _ft.count(
-                _fp.first(r, headings["count"]))
-    if not per_machine:
-        return [], [_missing_gap("no row names a machine")]
+    for r in _fp.by_field(reading.rows, headings):
+        name = short_name(r["machine"] or r["agent_id"])
+        per_machine[name] = per_machine.get(name, 0) + _table.count(r["count"])
     events = sum(per_machine.values())
     counts = sorted(per_machine.values())
     median = int(statistics.median(counts))
     busiest = sorted(per_machine.items(), key=lambda kv: (-kv[1], kv[0]))
     machines = set(per_machine)
-    windows, other, unlisted, fleet_windows = platforms(ctx, machines)
+    platform_rows, platform_reading = _fp.platforms(ctx, READS["platforms"])
+    windows, other, unlisted, fleet_windows = platforms(platform_rows, machines)
     if fleet_windows:
         population = (f"By the platform export, {windows:,} of these machines run Windows, "
                       f"{other:,} run something else and {unlisted:,} are not listed there. It "
@@ -201,7 +199,7 @@ def read(path: Path, headings: Mapping[str, Sequence[str]], ctx: Context,
                "census_windows_machines": str(fleet_windows),
                "busiest_machines": "; ".join(f"{m}={n}" for m, n in busiest[:top]),
                "match": "substring sha1RSA anywhere in ModuleCertificateInfo2"})
-    return [row], [_position_gap(len(machines))]
+    return [row], [*reading.gaps(), *platform_reading.gaps(), _position_gap(len(machines))]
 
 
 def step(ctx: Context) -> StepResult:

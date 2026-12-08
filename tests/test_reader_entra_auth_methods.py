@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from entra_helpers import by_name, ctx, guid, write
+from entra_helpers import by_name, ctx, guid, stop_at, write
 
 from takestock import coverage, plugin_kinds
 from takestock.readers import entra_auth_methods, library
@@ -94,11 +94,12 @@ def test_both_populations(tmp_path):
     assert "Authentication methods used — non-interactive sign-ins" in by_name(result.records)
 
 
-def test_a_download_at_its_limit(tmp_path):
-    rows = [_step(i, "Previously satisfied") for i in range(1_000)]
+def test_a_download_at_its_limit(tmp_path, monkeypatch):
+    stop_at(monkeypatch, entra_auth_methods, "interactive", 20)
+    rows = [_step(i, "Previously satisfied") for i in range(20)]
     path = write(tmp_path / "i.csv", COLUMNS, rows)
     mix = entra_auth_methods.step(ctx(entra_auth_methods.PLUGIN, path)).records[0]
-    assert "authmethod-scope-ceiling:1000" in mix.flags
+    assert "authmethod-scope-ceiling:20" in mix.flags
     assert mix.extra["window_is_ceiling"] == "yes"
 
 
@@ -106,4 +107,4 @@ def test_nothing_given(tmp_path):
     result = entra_auth_methods.step(ctx(entra_auth_methods.PLUGIN, None))
     assert result.records == [] and len(result.gaps) == 2
     result = entra_auth_methods.step(ctx(entra_auth_methods.PLUGIN, tmp_path / "missing.csv"))
-    assert "missing.csv does not exist" in result.gaps[0]
+    assert "missing.csv was named and not found" in result.gaps[0]

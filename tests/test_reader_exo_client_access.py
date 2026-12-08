@@ -225,3 +225,16 @@ def test_the_scope_row_labels_both_dates(tmp_path):
     plain = by_name(_run(_mailboxes(tmp_path / "plain.csv")).records)[
         "Mailbox access settings — scope"]
     assert "by its file name" not in plain.notes and "last modified 2020-06-30" in plain.notes
+
+
+def test_a_policy_file_that_cannot_be_read_is_not_taken_as_no_policy(tmp_path):
+    mailboxes = write(tmp_path / "mailboxes-2030-03-01.csv", ("ImapEnabled",),
+                      [{"ImapEnabled": "True"}])
+    write(tmp_path / "transport.csv", ("SmtpClientAuthenticationDisabled",),
+          [{"SmtpClientAuthenticationDisabled": "False"}])
+    (tmp_path / "policies.csv").write_text("", encoding="utf-8")
+    out = reader.step(ctx(reader.PLUGIN, mailboxes, {"transport": str(tmp_path / "transport.csv"),
+                                                     "policies": str(tmp_path / "policies.csv")}))
+    [smtp] = [r for r in out.records if r.protocol == "smtp-submission"]
+    assert smtp.verdict == "unknown"
+    assert len([g for g in out.gaps if "policies.csv is empty" in g]) == 1

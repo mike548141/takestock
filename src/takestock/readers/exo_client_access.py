@@ -92,7 +92,6 @@ Access policies that would block a legacy sign-in. Each is a coverage gap.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections import Counter
 from pathlib import Path
@@ -101,7 +100,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "exo_client_access"
@@ -217,15 +216,30 @@ def state(value: str) -> str:
     return "unrecorded"
 
 
-def read_csv(path: Path | None) -> tuple[list[dict], str]:
-    """Rows, or (``[]``, why); a byte-order mark is removed."""
-    if path is None or not path.exists():
-        return [], ""
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            return list(csv.DictReader(fh)), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
+#: What each file must hold (:mod:`._table`). A switch or an override can be blank on a mailbox.
+READS: dict[str, _table.ReadSpec] = {
+    "mailboxes": _table.ReadSpec(
+        "Exchange Online mailbox access export", _table.NO_LIMIT_KNOWN,
+        needed=(tuple(p[0] for p in PROTOCOLS),),
+        forms={c: lambda text: state(text) != "unrecorded"
+               for c in (*(p[0] for p in PROTOCOLS), _OVERRIDE)},
+        optional={**{p[0]: "A protocol whose switch is missing has no row." for p in PROTOCOLS},
+                  "RecipientTypeDetails": "The mailboxes are not split by kind."},
+        also=("Cmdlet", _OVERRIDE)),  # without the override the reader files a gap of its own
+    "transport": _table.ReadSpec(
+        "Exchange Online organisation export", _table.NO_LIMIT_KNOWN,
+        needed=(_OVERRIDE,), may_be_blank=(_OVERRIDE,)),
+    "policies": _table.ReadSpec(
+        "Exchange Online authentication policy export", _table.NO_LIMIT_KNOWN,
+        needed=("Name",), keys=("Name",),
+        lost=("Whether a policy blocks sending mail with a password alone is not known, so that "
+              "setting is not graded as weak.")),
+}
+
+
+def read_csv(path: Path | None, spec: _table.ReadSpec) -> _table.Reading:
+    """One of the script's files, read against ``spec``."""
+    return _table.read_checked(path, spec, key=str.strip)
 
 
 def date_in_name(path: Path) -> str:
@@ -251,10 +265,11 @@ def files(ctx: Context) -> tuple[Path | None, Path | None, Path | None]:
 
     def partner(key: str) -> Path | None:
         found = _entra.paths(ctx, key)
+        if found and _plain(settings.get(key)):
+            return found[0]
+        found = [p for p in found if p.exists()]  # a pattern may match nothing: no file was written
         if not found:
             return None
-        if _plain(settings.get(key)):
-            return found[0]
         if stamp:
             same = [p for p in found if date_in_name(p) == stamp]
             return same[-1] if same else None
@@ -273,6 +288,8 @@ def protocol_rows(rows: list[dict], name: str, when: str) -> list[CryptoAsset]:
     total = len(rows)
     out: list[CryptoAsset] = []
     for column, key, what, verdict, flagged, sentence in PROTOCOLS:
+        if not any(column in r for r in rows):
+            continue  # the reading's gap says so
         basis, sign_in = SIGN_IN.get(key, RETIRED)
         by_kind: dict[str, Counter[str]] = {}
         for r in rows:
@@ -311,7 +328,7 @@ def smtp_row(transport: list[dict], policies: list[dict], mailboxes: list[dict],
     """The organisation's authenticated SMTP switch, graded; None without the organisation file.
 
     ``dated`` is the export's date for the cut-off (default ``when``);
-    ``policies_named`` says whether the profile named a policy file at all.
+    ``policies_named`` is false when the profile names no policy file, or one that was not read.
     """
     dated = dated or when
     if not transport:
@@ -354,7 +371,7 @@ def smtp_row(transport: list[dict], policies: list[dict], mailboxes: list[dict],
                    "it.")
         elif not policies_named:
             verdict = "unknown"
-            why = ("no authentication policy file was named, so whether a policy blocks "
+            why = ("no authentication policy file was named or read, so whether a policy blocks "
                    "password-only submission was not read, the same doubt as when a policy is "
                    "read but its coverage is not known.")
         elif dated and dated > SMTP_BASIC_DEFAULT_OFF:
@@ -406,7 +423,7 @@ def scope_row(rows: list[dict], mailbox: Path, transport: Path | None, policy: P
                 f"read from {policy.name}" if policy is not None and policies else
                 ("no authentication policy file was found; the export script writes one only "
                  "when a policy exists, so this is read as no policy" if policies_named else
-                 "no authentication policy file was named, so policies were not read"))
+                 "no authentication policy file was named or read, so policies were not read"))
     named_date = date_in_name(mailbox)
     dates = ((f"dated {named_date} by its file name" if named_date else "")
              + (" and " if named_date and when else "")
@@ -435,7 +452,7 @@ def scope_row(rows: list[dict], mailbox: Path, transport: Path | None, policy: P
                "pull_date_in_file_name": date_in_name(mailbox) or "none"})
 
 
-def _mailbox_gap(why: str) -> str:
+def _mailbox_gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no Exchange Online mailbox access export was read: per mailbox, whether IMAP, POP, "
@@ -450,15 +467,16 @@ def _mailbox_gap(why: str) -> str:
                  "and name its files in the profile."))
 
 
-def gaps_for(rows: list[dict], smtp: CryptoAsset | None) -> list[str]:
-    """What the export leaves unread, beside its rows."""
-    out: list[str] = []
+def gaps_for(rows: list[dict], smtp: CryptoAsset | None, why: str = "") -> list[coverage.Gap]:
+    """What the export leaves unread, beside its rows; ``why`` the organisation file was not read."""
+    out: list[coverage.Gap] = []
     if smtp is None:
         out.append(coverage.gap(
             coverage.NOT_COLLECTED,
             f"the organisation's authenticated SMTP switch ({_OVERRIDE}, from "
             "Get-TransportConfig) for the same export as the mailbox file: whether a program "
-            "can send mail as a mailbox by signing in with its password alone",
+            "can send mail as a mailbox by signing in with its password alone"
+            + (f"; {why}" if why else ""),
             impact=("The one mailbox path on which Microsoft still accepts a password alone "
                     "cannot be graded, so the reading of mail sign-in is incomplete."),
             impact_kind=coverage.CHANGES_CONCLUSION, nature=coverage.NO_DATA,
@@ -501,28 +519,28 @@ def gaps_for(rows: list[dict], smtp: CryptoAsset | None) -> list[str]:
 def step(ctx: Context) -> StepResult:
     """The plug-in's step: the protocol rows, the SMTP row and the scope row, or a gap."""
     mailbox, transport, policy = files(ctx)
-    rows, unreadable = read_csv(mailbox)
-    if not rows:
-        why = ("none was named, as the reader's input or under settings: mailboxes"
-               if mailbox is None else
-               f"{mailbox.name} could not be read ({unreadable})" if unreadable else
-               f"{mailbox.name} does not exist" if not mailbox.exists() else
-               f"{mailbox.name} holds no rows")
-        return StepResult(gaps=[_mailbox_gap(why)])
-    assert mailbox is not None
+    reading = read_csv(mailbox, READS["mailboxes"])
+    rows = reading.rows
+    if mailbox is None or not rows:
+        return StepResult(gaps=[_mailbox_gap(
+            reading.problem
+            or "none was named, as the reader's input or under settings: mailboxes")])
     when = file_mtime_date(mailbox) or ""
     name = source_name(mailbox, when)
-    transport_rows, _ = read_csv(transport)
-    policy_rows, _ = read_csv(policy)
+    organisation = read_csv(transport, READS["transport"])
+    policies = read_csv(policy, READS["policies"])
+    transport_rows, policy_rows = organisation.rows, policies.rows
     assets = protocol_rows(rows, name, when)
-    named = bool((ctx.settings or {}).get("policies"))
+    named = bool((ctx.settings or {}).get("policies")) and not policies.problem
     smtp = smtp_row(transport_rows, policy_rows, rows, name, when,
                     dated=date_in_name(mailbox) or when, policies_named=named)
     if smtp is not None:
         assets.append(smtp)
     assets.append(scope_row(rows, mailbox, transport if transport_rows else None, policy,
                             policy_rows, name, when, policies_named=named))
-    return StepResult(records=assets, gaps=gaps_for(rows, smtp))
+    return StepResult(records=assets, gaps=[
+        *reading.gaps(), *organisation.gaps(), *policies.gaps(),
+        *gaps_for(rows, smtp, organisation.problem)])
 
 
 #: The declaration. It names no default input: with none given, the step

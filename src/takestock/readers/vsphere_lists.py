@@ -71,6 +71,11 @@ blank, a bundled prefix keeps its placement and any other is counted as on
 disks inside a host. A table without the ``prefix`` and ``maker`` columns is
 not used.
 
+**A list that is missing.** Each list is checked as it is read
+(:data:`READS`). A list that is in the folder for one site and not for another
+is a coverage gap. ``settings: sites:`` names the sites there should be, so one
+with no file at all is a gap too.
+
 **Dates.** The exports carry no date, so every row is dated by the oldest
 file's modification date, and certificate expiry is counted from that date,
 never from today, so a later run gives the same answer.
@@ -83,9 +88,9 @@ certificate's key, algorithm and issuer.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections import Counter
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -95,6 +100,7 @@ from .. import config, coverage, lifecycle, roles
 from ..model import CryptoAsset, cert_expiry_flag, register_informational_prefixes, worst
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "vsphere_lists"
@@ -181,8 +187,6 @@ DEVICE_MAKERS: dict[str, str] = {
 _NAA = re.compile(r"naa\.[56]([0-9a-f]{6})")
 _OUI = re.compile(r"[0-9a-f]{6}")
 _OUI_SEPARATORS = str.maketrans("", "", ":-. ")
-#: The columns a maker table must have; ``array`` is optional.
-MAKER_COLUMNS = frozenset({"prefix", "maker"})
 #: How a maker table may write ``array``, in any case.
 _YES = frozenset({"yes", "true", "y", "1"})
 _NO = frozenset({"no", "false", "n", "0"})
@@ -200,22 +204,18 @@ def heading(name: object) -> str:
     return " ".join(str(name or "").split()).casefold()
 
 
-def read_list(path: Path) -> Rows:
-    """The rows of one list export, keyed by folded heading (the first of two equal headings wins)."""
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        out = []
-        for raw in csv.DictReader(fh):
-            row: dict[str, str] = {}
-            for k, v in raw.items():
-                if k is None:
-                    continue
-                row.setdefault(heading(k), str(v or "").strip())
-            out.append(row)
-        return out
+def read_list(path: Path, spec: _table.ReadSpec) -> _table.Reading:
+    """One list export, its rows keyed by folded heading (the first of two equal headings wins)."""
+    return _table.read_checked(path, spec, key=heading, date=_cert_date)
 
 
 def field(row: dict[str, str], name: str) -> str:
     return row.get(heading(name), "")
+
+
+def _has(rows: Rows, name: str) -> bool:
+    """Whether any of ``rows`` came from a list with the column ``name``."""
+    return any(heading(name) in r for r in rows)
 
 
 def _field_containing(row: dict[str, str], word: str) -> str:
@@ -278,6 +278,39 @@ def capacity_gb(text: str) -> float:
     return float(m.group(1).replace(",", "")) * _GB_PER[m.group(2).upper()]
 
 
+#: What each list must hold (:mod:`._table`), by the Client's own headings. The person
+#: exporting chooses the columns on screen, so only what the counts of machines, hosts and
+#: datastores rest on is needed.
+READS: dict[str, _table.ReadSpec] = {
+    VM_LIST: _table.ReadSpec(
+        "vSphere Client virtual machine list", _table.NO_LIMIT_KNOWN,
+        # Without Managed By, a Site Recovery Manager placeholder counts as a machine.
+        needed=("Name", "State", "Managed By"), may_be_blank=("Managed By",), keys=("Name",),
+        optional={
+            "Guest OS": "Which operating systems the machines are set up for is not known.",
+            "Encryption": "Whether vSphere encrypts each machine is not known.",
+            "TPM": "Which machines have no virtual TPM is not known.",
+            "VBS": "Which Windows machines have virtualisation-based security is not known."},
+        every_column=True),
+    HOST_LIST: _table.ReadSpec(
+        "vSphere Client host list", _table.NO_LIMIT_KNOWN, needed=("Name", "Version"),
+        keys=("Name",), dates=("Certificate Valid To",),
+        optional={"Certificate Valid To": "When each host's certificate expires is not known.",
+                  "Cluster": "Which cluster each host is in is not known."},
+        every_column=True),
+    DATASTORE_LIST: _table.ReadSpec(
+        "vSphere Client datastore list", _table.NO_LIMIT_KNOWN,
+        # Without Device, no datastore can be told to be on disks inside a host.
+        needed=("Name", "Type", "Device"), may_be_blank=("Device",), keys=("Name",),
+        forms={"Capacity": _SIZE.match},
+        optional={"Capacity": "How much the disks inside hosts hold is not known.",
+                  "Access": "How many datastores one host alone can reach is not known."},
+        every_column=True),
+    "makers": _table.ReadSpec("maker table", _table.NO_LIMIT_KNOWN, needed=("prefix", "maker"),
+                              also=("array",)),
+}
+
+
 def read_folder(folder: Path | None) -> dict:
     """Every list export in ``folder``, parsed: ``{"vms": {site: rows}, "hosts": {site: rows},
     "datastores": {site: rows}, "files": [names], "date": oldest file date or ""}``.
@@ -285,19 +318,23 @@ def read_folder(folder: Path | None) -> dict:
     Rows are keyed by folded heading (:func:`heading`), as :func:`read_list`
     gives them, blank-named rows left out. Placeholders are kept: a caller
     that draws machines decides what to make of them (:func:`is_placeholder`).
-    An export that cannot be read is listed under ``"unreadable"``.
+    An export that cannot be read, or has no ``Name`` column, is listed under
+    ``"unreadable"``, and what was not read of the others under ``"gaps"``, as
+    coverage gaps.
     """
-    out: dict = {"vms": {}, "hosts": {}, "datastores": {}, "files": [], "unreadable": []}
+    out: dict = {"vms": {}, "hosts": {}, "datastores": {}, "files": [], "unreadable": [],
+                 "gaps": []}
     keys = {VM_LIST: "vms", HOST_LIST: "hosts", DATASTORE_LIST: "datastores"}
     dates = []
     for name, key in keys.items():
         for p in list_files(folder, name):
-            try:
-                rows = [r for r in read_list(p) if field(r, "Name")]
-            except (OSError, UnicodeDecodeError, csv.Error) as exc:
-                out["unreadable"].append(f"{p.name} ({exc})")
+            # A caller uses whichever columns are there, so only the name is needed.
+            got = read_list(p, replace(READS[name], needed=("Name",), optional={}))
+            if got.problem:
+                out["unreadable"].append(got.problem)
                 continue
-            out[key].setdefault(site_of(p, name), []).extend(rows)
+            out["gaps"] += got.gaps()
+            out[key].setdefault(site_of(p, name), []).extend(got.rows)
             out["files"].append(p.name)
             d = file_mtime_date(p)
             if d:
@@ -466,44 +503,60 @@ def merge_makers(rows: list[dict[str, str]]) -> tuple[dict[str, str], dict[str, 
     return arrays, devices, refused
 
 
-def _maker_table_headings(path: Path) -> set[str]:
-    """The folded headings of a maker table's first row."""
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        return {heading(h) for h in next(csv.reader(fh), [])}
-
-
-def _maker_tables(ctx: Context) -> tuple[dict[str, str], dict[str, str], coverage.Gap | None]:
+def _maker_tables(ctx: Context) -> tuple[dict[str, str], dict[str, str], list[coverage.Gap]]:
     named = (ctx.settings or {}).get("makers")
     if not named:
-        return dict(ARRAY_MAKERS), dict(DEVICE_MAKERS), None
+        return dict(ARRAY_MAKERS), dict(DEVICE_MAKERS), []
     path = ctx.inbox_path(str(named))
-    try:
-        missing = sorted(MAKER_COLUMNS - _maker_table_headings(path))
-        rows = read_list(path)
-        problem = (f"has no {' or '.join(missing)} column: {path.name}" if missing else "")
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        problem = f"could not be read: {path.name} ({exc})"
-    if problem:
-        return dict(ARRAY_MAKERS), dict(DEVICE_MAKERS), coverage.gap(
+    table = read_list(path, READS["makers"])
+    if table.problem:
+        return dict(ARRAY_MAKERS), dict(DEVICE_MAKERS), [coverage.gap(
             coverage.NOT_COLLECTED,
-            f"the maker table named in the vsphere_lists settings {problem}",
+            f"the maker table named in the vsphere_lists settings was not used: {table.problem}",
             impact_kind=coverage.NARROWS_CONFIDENCE,
             impact=("Datastores are placed and their makers named from the bundled tables "
                     "alone."),
             harvest=("Correct the makers: setting or the table's heading row, or remove the "
                      "setting to use the bundled tables."),
-            nature=coverage.NO_DATA)
-    arrays, devices, refused = merge_makers(rows)
+            nature=coverage.NO_DATA)]
+    arrays, devices, refused = merge_makers(table.rows)
     if not refused:
-        return arrays, devices, None
-    return arrays, devices, coverage.gap(
+        return arrays, devices, table.gaps()
+    return arrays, devices, [*table.gaps(), coverage.gap(
         coverage.NOT_COLLECTED,
         f"rows of the maker table {path.name} that could not be used: " + "; ".join(refused),
         impact_kind=coverage.NARROWS_CONFIDENCE,
         impact=("Those prefixes are placed and named from the bundled tables, or shown as "
                 "the prefix itself."),
         harvest="Correct those rows of the maker table.",
-        nature=coverage.NO_DATA)
+        nature=coverage.NO_DATA)]
+
+
+def _sites_gap(ctx: Context, files: dict[str, list[Path]]) -> list[coverage.Gap]:
+    """The gap for a list that is there for one site and not for another.
+
+    A site is one ``settings: sites:`` names, or one any file is labelled
+    with. Only a list exported at all, or any list once sites are named, is
+    looked for.
+    """
+    raw = (ctx.settings or {}).get("sites") or []
+    named = [raw] if isinstance(raw, str) else [str(s) for s in raw]
+    have = {name: {site_of(p, name) for p in paths} for name, paths in files.items()}
+    sites = {s for found in have.values() for s in found} | set(named)
+    short = [f"{READS[name].what.removeprefix('vSphere Client ')} for {', '.join(lacking)}"
+             for name, found in have.items() if (found or named)
+             and (lacking := sorted(sites - found))]
+    if not short:
+        return []
+    return [coverage.gap(
+        coverage.NOT_COLLECTED,
+        "vSphere Client lists are there for some sites and not others: no " + "; no ".join(short),
+        impact_kind=coverage.CHANGES_CONCLUSION,
+        impact=("The counts of machines, hosts and datastores leave those out, so a total "
+                "across sites is too low."),
+        harvest=("Export the list from that site's vCenter into the folder, with the site after "
+                 "the list name in the file name."),
+        nature=coverage.NO_DATA)]
 
 
 # ── the step ──
@@ -511,29 +564,32 @@ def _maker_tables(ctx: Context) -> tuple[dict[str, str], dict[str, str], coverag
 def read(ctx: Context) -> StepResult:
     """The plug-in's step: rows for every list export in the input folder.
 
-    With no input, or a folder holding none of the three lists, nothing is
-    written: the list exports are one way of answering the virtual estate's
+    With no input, or a folder holding none of the three lists and no site
+    named in ``settings:``, nothing is written: the list exports are one way of answering the virtual estate's
     questions, and the ``vmware`` reader's gap covers their absence.
     """
     folder = ctx.input
     files = {name: list_files(folder, name) for name in LISTS}
     if not any(files.values()):
-        return StepResult()
+        return StepResult(gaps=_sites_gap(ctx, files) if folder is not None else [])
     gaps: list[coverage.Gap] = []
     lists: dict[str, list[tuple[str, Path, Rows]]] = {name: [] for name in LISTS}
     unreadable = []
     for name, paths in files.items():
         for p in paths:
-            try:
-                lists[name].append((site_of(p, name), p, read_list(p)))
-            except (OSError, UnicodeDecodeError, csv.Error) as exc:
-                unreadable.append(f"{p.name} ({exc})")
+            got = read_list(p, READS[name])
+            if got.problem:
+                unreadable.append(got.problem)
+            else:
+                lists[name].append((site_of(p, name), p, got.rows))
+                gaps += got.gaps()
+    gaps += _sites_gap(ctx, files)
     if unreadable:
         gaps.append(coverage.gap(
             coverage.NOT_COLLECTED,
-            "vSphere Client list exports that could not be read: " + "; ".join(unreadable),
-            impact_kind=coverage.NARROWS_CONFIDENCE,
-            impact=("These rows cover only the exports that could be read, so every count "
+            "vSphere Client list exports that were not used: " + "; ".join(unreadable),
+            impact_kind=coverage.CHANGES_CONCLUSION,
+            impact=("These rows cover only the exports that were used, so every count "
                     "below may be short of the whole virtual estate."),
             harvest="Export the list again from the vSphere Client and replace the file.",
             nature=coverage.NO_DATA))
@@ -553,8 +609,6 @@ def read(ctx: Context) -> StepResult:
         t = tally.setdefault(site, {"rows": 0, "placeholders": 0, "machines": 0, "on": 0,
                                     "protected": 0})
         for r in rows:
-            if not field(r, "Name"):
-                continue
             t["rows"] += 1
             if _field_containing(r, PROTECTED_ATTRIBUTE):
                 t["protected"] += 1
@@ -570,9 +624,8 @@ def read(ctx: Context) -> StepResult:
         out += _site_rows(site, members, source_name, stamp, ctx)
     out += _guest_os_rows(machines, source_name, stamp, dates_text, table)
     out += _host_rows(lists[HOST_LIST], source_name, stamp, dates_text, table)
-    arrays, devices, makers_gap = _maker_tables(ctx)
-    if makers_gap is not None:
-        gaps.append(makers_gap)
+    arrays, devices, makers_gaps = _maker_tables(ctx)
+    gaps += makers_gaps
     out += _datastore_rows(lists[DATASTORE_LIST], source_name, stamp, gaps, arrays, devices)
     out.append(_scope_row(lists, tally, source_name, stamp, dates_text))
     return StepResult(records=out, gaps=gaps)
@@ -628,26 +681,27 @@ def _site_rows(site: str, members: Rows, source_name: str, stamp: str,
                "encryption_off": str(n_off),
                "encryption_other": ", ".join(f"{v}={c}" for v, c in sorted(other.items()))}))
 
-    no_tpm = [r for r in members if field(r, "TPM").casefold() != "true"]
-    no_tpm_windows = sum(1 for r in no_tpm if _windows(field(r, "Guest OS")))
-    tpm_flags = {f"{VM_CENSUS_FLAG}{n}"} | ({f"{VTPM_ABSENT_FLAG}{len(no_tpm)}"} if no_tpm else set())
-    rows.append(_asset(
-        name=f"Virtual TPM, {site} vCenter", role=roles.virtual_tpm_population(n),
-        data_state="platform-integrity", protocol="firmware", source_name=source_name,
-        collected_at=stamp, verdict="n/a", flags=sorted(tpm_flags), hosts_count=n,
-        notes=(f"{len(no_tpm)} of the {n} machines in {where} have no virtual TPM, "
-               f"{no_tpm_windows} of them configured as Windows. vSphere can add a virtual "
-               f"TPM only once a key provider is configured ({VTPM_SOURCE}), the same "
-               "precondition VM encryption has. A machine without a TPM cannot keep its "
-               "disk-encryption key, or a measured record of how it started, in one: "
-               "BitLocker there needs a password or a startup key at each start instead of "
-               "the TPM an unattended server would use, and nothing can attest to how it "
-               "started. Nothing inside the guests is read here."),
-        extra={"site": site, "vms": str(n), "no_vtpm": str(len(no_tpm)),
-               "no_vtpm_windows": str(no_tpm_windows), "vtpm_precondition_source": VTPM_SOURCE}))
+    if _has(members, "TPM"):
+        no_tpm = [r for r in members if field(r, "TPM").casefold() != "true"]
+        no_tpm_windows = sum(1 for r in no_tpm if _windows(field(r, "Guest OS")))
+        tpm_flags = {f"{VM_CENSUS_FLAG}{n}"} | ({f"{VTPM_ABSENT_FLAG}{len(no_tpm)}"} if no_tpm else set())
+        rows.append(_asset(
+            name=f"Virtual TPM, {site} vCenter", role=roles.virtual_tpm_population(n),
+            data_state="platform-integrity", protocol="firmware", source_name=source_name,
+            collected_at=stamp, verdict="n/a", flags=sorted(tpm_flags), hosts_count=n,
+            notes=(f"{len(no_tpm)} of the {n} machines in {where} have no virtual TPM, "
+                   f"{no_tpm_windows} of them configured as Windows. vSphere can add a virtual "
+                   f"TPM only once a key provider is configured ({VTPM_SOURCE}), the same "
+                   "precondition VM encryption has. A machine without a TPM cannot keep its "
+                   "disk-encryption key, or a measured record of how it started, in one: "
+                   "BitLocker there needs a password or a startup key at each start instead of "
+                   "the TPM an unattended server would use, and nothing can attest to how it "
+                   "started. Nothing inside the guests is read here."),
+            extra={"site": site, "vms": str(n), "no_vtpm": str(len(no_tpm)),
+                   "no_vtpm_windows": str(no_tpm_windows), "vtpm_precondition_source": VTPM_SOURCE}))
 
     windows = [r for r in members if _windows(field(r, "Guest OS"))]
-    if windows:
+    if windows and _has(members, "VBS"):
         vbs = [r for r in windows if field(r, "VBS").casefold() == "true"]
         vbs_on = sum(_on(r) for r in vbs)
         vbs_elsewhere = sum(1 for r in members if not _windows(field(r, "Guest OS"))
@@ -713,8 +767,6 @@ def _host_rows(hosts: list[tuple[str, Path, Rows]], source_name: str, stamp: str
     for site, _p, entries in hosts:
         for r in entries:
             host = field(r, "Name")
-            if not host:
-                continue
             version = field(r, "Version") or "(not reported)"
             versions.setdefault(version, []).append((site, host))
             written = field(r, "Certificate Valid To")

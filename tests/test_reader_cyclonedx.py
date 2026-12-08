@@ -179,3 +179,36 @@ def test_the_declaration():
     p = cyclonedx.PLUGIN
     assert (p.name, p.kind, p.input, p.gap_prefix, p.date_rows) == (
         "sbom", "general", "inbox/sbom", False, False)
+
+
+def _changed(tmp_path: Path, change) -> Path:
+    doc = json.loads(FIXTURE.read_text())
+    change(doc)
+    path = tmp_path / "bom.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    (lambda d: d.pop("components"), "it lists no component"),
+    (lambda d: d.update(components=[{"title": "example-crypto", "version": "1"}]),
+     "has no name property"),
+])
+def test_an_sbom_whose_components_cannot_be_read_is_not_an_application_without_any(
+        tmp_path, change, why):
+    out = cyclonedx.read(_ctx(_changed(tmp_path, change)))
+    assert out.records == []
+    [gap] = out.gaps
+    assert "bom.json" in gap and why in gap
+
+
+def test_components_with_no_name_are_left_out_and_said_and_so_are_missing_versions(tmp_path):
+    out = cyclonedx.read(_ctx(_changed(tmp_path, lambda d: d["components"].append({"version": "1"}))))
+    assert "of its 9 objects, 1 object with nothing under name was left out" in out.gaps[0]
+    assert _by_name(out.records)["Application-layer SBOM scope"].extra["components"] == "8"
+
+    def unversioned(doc):
+        doc["components"] = [{"name": c["name"]} for c in doc["components"]]
+
+    out = cyclonedx.read(_ctx(_changed(tmp_path, unversioned)))
+    assert len(out.gaps) == 2 and "bom.json has no version property" in out.gaps[0]

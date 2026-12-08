@@ -71,7 +71,7 @@ last match in name order is read.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +79,8 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
+from . import _falcon_platform as _fp
 from . import _falcon_traffic as _ft
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -101,6 +102,23 @@ HEADINGS: dict[str, str] = {
     "version": "TlsVersion",
     "program": "ImageFileName",
     "count": _ft.COUNT_HEADING,
+}
+
+_MACHINE = ("machine", "agent_id")
+#: What each export must hold (:mod:`._table`). The values placed are added to the first when it
+#: is read.
+READS: dict[str, _table.ReadSpec] = {
+    "handshakes": _table.ReadSpec(
+        "CrowdStrike Falcon outbound TLS handshake export", _ft.LOGSCALE_LIMITS,
+        needed=(_MACHINE, "version", "count"), counts=("count",),
+        optional={"program": "Which program asked for each version is not known.",
+                  "server_name": "What the programs reached is not known."}),
+    "distribution": _table.ReadSpec(
+        "distribution export of TLS handshakes", _ft.LOGSCALE_LIMITS,
+        needed=("count",), counts=("count",),
+        lost=("Whether the handshake export holds every machine that produced the event, or a "
+              "selection, is not checked.")),
+    "platforms": _fp.platforms_spec("The machines' operating systems are not given."),
 }
 
 #: The version values placed by default, lowest first: the values CrowdStrike's
@@ -137,38 +155,23 @@ def version_names(ctx: Context) -> dict[str, str]:
     return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(v).strip()}
 
 
-def _first(row: Mapping[str, str], columns: Sequence[str]) -> str:
-    for c in columns:
-        v = _ft.cell(row, c)
-        if v:
-            return v
-    return ""
-
-
-def platforms(path: Path | None, host_columns: Sequence[str], os_column: str,
-              machines: set[str]) -> dict[str, int]:
+def platforms(rows: Iterable[tuple[str, str]], machines: set[str]) -> dict[str, int]:
     """The operating systems of ``machines`` (lower-cased names), counted, from a platform export.
 
     A machine is matched by its full name or by the first label of a dotted
     name. Machines the export does not match are counted under
-    ``(no operating system recorded)``. Empty when the file holds no rows.
+    ``(no operating system recorded)``.
     """
-    rows, _ = _ft.load(path)
-    if not rows:
-        return {}
     out: dict[str, int] = {}
     matched: set[str] = set()
-    for r in rows:
-        name = _first(r, host_columns).lower()
-        if not name:
-            continue
+    for host, os_name in rows:
+        name = host.lower()
         short = name.split(".")[0]
         hit = name if name in machines else short if short in machines else ""
         if not hit or hit in matched:
             continue
         matched.add(hit)
-        os_name = _ft.cell(r, os_column) or "unknown"
-        out[os_name] = out.get(os_name, 0) + 1
+        out[os_name or "unknown"] = out.get(os_name or "unknown", 0) + 1
     if len(machines) > len(matched):
         out["(no operating system recorded)"] = len(machines) - len(matched)
     return out
@@ -176,7 +179,7 @@ def platforms(path: Path | None, host_columns: Sequence[str], os_column: str,
 
 # ── gaps ────────────────────────────────────────────────────────────────────
 
-def _missing_gap(why: str) -> str:
+def _missing_gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no CrowdStrike Falcon export of outbound TLS handshakes was read"
@@ -192,7 +195,7 @@ def _missing_gap(why: str) -> str:
         nature=coverage.NO_DATA)
 
 
-def _unnamed_gap() -> str:
+def _unnamed_gap() -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_MEASURED,
         "The TLS version each client asked for is recorded by the endpoint sensor as a number, "
@@ -217,16 +220,17 @@ def _label(value: str, names: Mapping[str, str]) -> str:
 
 def read(path: Path, *, headings: dict[str, str] | None = None,
          values: Sequence[str] = VALUES, names: Mapping[str, str] | None = None,
-         distribution: Path | None = None, platform_file: Path | None = None,
-         platform_hosts: Sequence[str] = (), platform_os: str = "",
-         ) -> tuple[list[CryptoAsset], list[str]]:
+         distribution: Path | None = None,
+         platform: tuple[list[tuple[str, str]], _table.Reading] | None = None,
+         ) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows for one export and the reader's gaps, or a gap when it cannot be read or is empty."""
     h = headings or dict(HEADINGS)
     names = dict(names or {})
-    rows, unreadable = _ft.load(path)
+    reading = _table.read_checked(path, dataclasses.replace(
+        READS["handshakes"], forms={"version": lambda text: text in values}), h)
+    rows = reading.rows
     if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon outbound TLS handshake export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
@@ -244,7 +248,7 @@ def read(path: Path, *, headings: dict[str, str] | None = None,
         if machine:
             machines.add(machine)
         value = _ft.cell(r, h["version"])
-        n = _ft.count(_ft.cell(r, h["count"]))
+        n = _table.count(_ft.cell(r, h["count"]))
         server = _ft.cell(r, h["server_name"]).lower()
         if server:
             dest_names.add(server)
@@ -304,8 +308,8 @@ def read(path: Path, *, headings: dict[str, str] | None = None,
                    "named_destinations": str(len(e["names"]))},
             **base))
 
-    dist_rows, _ = _ft.load(distribution)
-    dist_total = sum(_ft.count(_ft.cell(r, h["count"])) for r in dist_rows)
+    spread_reading = _table.read_checked(distribution, READS["distribution"], {"count": h["count"]})
+    dist_total = sum(_table.count(_ft.cell(r, h["count"])) for r in spread_reading.rows)
     whole = bool(dist_total) and abs(total / dist_total - 1) <= RECONCILE_TOLERANCE
     if dist_total:
         ratio = total / dist_total
@@ -324,15 +328,12 @@ def read(path: Path, *, headings: dict[str, str] | None = None,
         population = ("No distribution export was read, so whether these machines are every "
                       "machine that produced the event, or a selection, is not checked here.")
 
-    if platform_file is not None and platform_os:
-        spread = platforms(platform_file, platform_hosts or (h["machine"],), platform_os,
-                           machines)
-        if spread:
-            listed = ", ".join(f"{k}: {v:,}" for k, v in
-                               sorted(spread.items(), key=lambda kv: (-kv[1], kv[0])))
-            platform_note = f"By the platform export, the machines here run: {listed}."
-        else:
-            platform_note = "The platform export named in the settings held no rows."
+    platform_rows, platform_reading = platform or ([], _table.read_checked(None, READS["platforms"]))
+    if platform_rows:
+        spread = platforms(platform_rows, machines)
+        listed = ", ".join(f"{k}: {v:,}" for k, v in
+                           sorted(spread.items(), key=lambda kv: (-kv[1], kv[0])))
+        platform_note = f"By the platform export, the machines here run: {listed}."
     else:
         platform_note = "No platform export was read, so the machines' operating systems are not given."
 
@@ -361,33 +362,20 @@ def read(path: Path, *, headings: dict[str, str] | None = None,
                "programs_in_lower_tier": str(len(lower_programs)),
                "unfiltered_export_handshakes": str(dist_total)},
         **base))
-    return out, ([] if names else [_unnamed_gap()])
+    return out, [*reading.gaps(), *spread_reading.gaps(), *platform_reading.gaps(),
+                 *([] if names else [_unnamed_gap()])]
 
 
 def step(ctx: Context) -> StepResult:
     """The plug-in's step: the export's rows and gaps, or a gap saying none was read."""
     if ctx.input is None:
         return StepResult(gaps=[_missing_gap("")])
-    conf = (ctx.settings or {}).get("platforms") or {}
-    if isinstance(conf, str):
-        conf = {"file": conf}
-    hosts = conf.get("host_column") or ()
-    platform_file = None
-    if conf.get("file"):
-        found = _entra.paths(_ctx_with(ctx, {"file": conf["file"]}), "file")
-        platform_file = found[-1] if found else None
+    heads = _ft.headings(ctx, HEADINGS)
     assets, gaps = read(
-        ctx.input, headings=_ft.headings(ctx, HEADINGS), values=placed_values(ctx),
+        ctx.input, headings=heads, values=placed_values(ctx),
         names=version_names(ctx), distribution=_entra.newest(ctx, "distribution"),
-        platform_file=platform_file,
-        platform_hosts=(hosts,) if isinstance(hosts, str) else tuple(str(c) for c in hosts),
-        platform_os=str(conf.get("os_column") or ""))
+        platform=_fp.platforms(ctx, READS["platforms"], host_column=heads["machine"]))
     return StepResult(records=assets, gaps=gaps)
-
-
-def _ctx_with(ctx: Context, settings: dict) -> Context:
-    """``ctx`` with other settings, to resolve a nested file setting as a top-level one is."""
-    return dataclasses.replace(ctx, settings=settings)
 
 
 #: The declaration. It names no default input: with none given, the step still

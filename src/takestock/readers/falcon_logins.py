@@ -45,7 +45,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -62,6 +62,21 @@ _LOGIN_FIELDS = {"account": "account", "account_type": "account_type",
 HEADINGS: dict[str, dict[str, Any]] = {
     "successful": dict(_LOGIN_FIELDS),
     "failed": {**_LOGIN_FIELDS, "suspicious": "suspicious"},
+}
+
+#: What each export must hold (:mod:`._table`). An account with no name is counted as one.
+READS: dict[str, _table.ReadSpec] = {
+    "successful": _table.ReadSpec(
+        "CrowdStrike Falcon list of successful sign-ins", _table.NO_LIMIT_KNOWN,
+        needed=("account", "account_type", "logon_type", "attempts"), counts=("attempts",),
+        lost=("Where sign-ins concentrate, whether they use local or domain accounts, and "
+              "whether one that worked handed over a readable password are not known.")),
+    "failed": _table.ReadSpec(
+        "CrowdStrike Falcon list of failed sign-ins", _table.NO_LIMIT_KNOWN,
+        needed=("account", "logon_type", "attempts"), counts=("attempts",),
+        optional={"suspicious": "The product's own reading of which failures are suspicious is lost."},
+        lost=("Failed sign-ins are not counted, nor is one that handed a machine a password it "
+              "could read.")),
 }
 
 NOT_RECORDED = "(not recorded)"
@@ -89,7 +104,7 @@ def _tally(rows: list[dict[str, str]], heads: Mapping[str, Any], field: str) -> 
     out: dict[str, int] = {}
     for r in rows:
         key = _fi.value(r, heads[field]) or NOT_RECORDED
-        out[key] = out.get(key, 0) + _fi.number(_fi.value(r, heads["attempts"]))
+        out[key] = out.get(key, 0) + _table.count(_fi.value(r, heads["attempts"]))
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
@@ -108,12 +123,11 @@ def read(successful: Path | None, failed: Path | None = None, *,
     """The rows for the two exports, or one gap when neither holds a row."""
     heads = headings or HEADINGS
     sh, fh = heads["successful"], heads["failed"]
-    ok, ok_why = _fi.rows(successful)
-    bad, bad_why = _fi.rows(failed)
+    worked = _table.read_checked(successful, READS["successful"], sh)
+    refused = _table.read_checked(failed, READS["failed"], fh)
+    ok, bad = worked.rows, refused.rows
     if not ok and not bad:
-        why = ok_why or bad_why or ("the files named hold no rows" if (successful or failed)
-                                    else "")
-        return [], [_missing_gap(why)]
+        return [], [_missing_gap("; ".join(r.problem for r in (worked, refused) if r.problem))]
 
     dated = successful if ok else failed
     when = (file_mtime_date(dated) if dated else None) or ""
@@ -128,8 +142,8 @@ def read(successful: Path | None, failed: Path | None = None, *,
     ct_bad = [r for r in bad
               if _fi.logon_type(_fi.value(r, fh["logon_type"])) == _fi.NETWORK_CLEARTEXT]
     if ct_ok or ct_bad:
-        attempts = (sum(_fi.number(_fi.value(r, sh["attempts"])) for r in ct_ok)
-                    + sum(_fi.number(_fi.value(r, fh["attempts"])) for r in ct_bad))
+        attempts = (sum(_table.count(_fi.value(r, sh["attempts"])) for r in ct_ok)
+                    + sum(_table.count(_fi.value(r, fh["attempts"])) for r in ct_bad))
         records = len(ct_ok) + len(ct_bad)
         outcome = (f"{len(ct_ok):,} of them succeeded, so a working password was handed over."
                    if ct_ok else
@@ -211,7 +225,7 @@ def read(successful: Path | None, failed: Path | None = None, *,
 
     if bad:
         # ── failed sign-ins, and the export's own reading of them ──
-        failed_total = sum(_fi.number(_fi.value(r, fh["attempts"])) for r in bad)
+        failed_total = sum(_table.count(_fi.value(r, fh["attempts"])) for r in bad)
         suspicious = sum(1 for r in bad if _fi.is_yes(_fi.value(r, fh["suspicious"])))
         by_failed = _tally(bad, fh, "account")
         two = sum(list(by_failed.values())[:2])
@@ -241,7 +255,7 @@ def read(successful: Path | None, failed: Path | None = None, *,
                "record."),
         extra={"successful_records": str(len(ok)), "failed_records": str(len(bad))},
         **base))
-    return out, []
+    return out, [*worked.gaps(), *refused.gaps()]
 
 
 def step(ctx: Context) -> StepResult:

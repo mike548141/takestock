@@ -20,10 +20,8 @@ A name is compared with case, spaces, hyphens and underscores ignored, so
 
 from __future__ import annotations
 
-import csv
 import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from ..plugins import Context
@@ -102,34 +100,6 @@ def value(row: Mapping[str, str], heading: Any) -> str:
         if v and v != "--":
             return v
     return ""
-
-
-def rows(path: Path | None) -> tuple[list[dict[str, str]], str]:
-    """The file's rows and, when it could not be read, why ("" when read, or when not named)."""
-    if path is None:
-        return [], ""
-    if not path.exists():
-        return [], f"{path.name} was named and not found"
-    try:
-        return _table.read(path), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], f"{path.name} could not be read ({exc})"
-
-
-def number(raw: str) -> int:
-    """A count; blank or unreadable is 0."""
-    try:
-        return int((raw or "").strip() or 0)
-    except ValueError:
-        return 0
-
-
-def events(raw: str) -> int:
-    """A grouped row's event count; blank or unreadable is read as 1, since the row is at least one."""
-    try:
-        return int((raw or "").strip())
-    except ValueError:
-        return 1
 
 
 def machine(row: Mapping[str, str], heads: Mapping[str, Any]) -> str:

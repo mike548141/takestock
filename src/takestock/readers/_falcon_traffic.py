@@ -12,15 +12,28 @@ so an export written by another query is read without editing it.
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Mapping
-from pathlib import Path
 
 from ..plugins import Context
 from . import _table
 
 #: The heading ``count()`` writes when the query gives it no name.
 COUNT_HEADING = "_count"
+
+# CrowdStrike's public pages, each read on 2026-12-09.
+GROUPBY_URL = "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
+SORT_URL = "https://library.humio.com/crowdstrike-query-language/functions-sort.html"
+_PAST = ("Run the query again with limit=max in every function that takes a limit, and check the "
+         "file's total against the number of events the search found.")
+#: The row counts a LogScale query stops on. An operator can change each, so a file that
+#: stops on another number may be cut as well; these are the published values.
+LOGSCALE_LIMITS: tuple[_table.Limit, ...] = (
+    _table.Limit(200, "the number sort() and table() keep unless limit= says otherwise",
+                 SORT_URL, _PAST),
+    _table.Limit(20_000, "the number of groups groupBy() keeps unless limit= says otherwise",
+                 GROUPBY_URL, _PAST),
+    _table.Limit(200_000, "the most that sort() and table() keep", SORT_URL, _PAST),
+    _table.Limit(1_000_000, "the most groups that groupBy() keeps", GROUPBY_URL, _PAST))
 
 
 def headings(ctx: Context, defaults: Mapping[str, str]) -> dict[str, str]:
@@ -34,27 +47,9 @@ def headings(ctx: Context, defaults: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-def load(path: Path | None) -> tuple[list[dict[str, str]], str]:
-    """A CSV's rows (headings normalised), or ([], why) when it cannot be read; ([], "") when absent."""
-    if path is None or not path.exists():
-        return [], ""
-    try:
-        return _table.read(path), ""
-    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
-        return [], str(exc)
-
-
 def cell(row: Mapping[str, str], heading: str) -> str:
     """The value under ``heading`` ("" when the export has no such column)."""
     return _table.value(row, heading).strip()
-
-
-def count(raw: str) -> int:
-    """A row's event count; blank or unreadable is read as 1, since a grouped row is at least one event."""
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return 1
 
 
 def program(image: str) -> str:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from entra_helpers import ROLE_COLUMNS, SIGNIN_COLUMNS, by_name, ctx, guid, write
+from entra_helpers import ROLE_COLUMNS, SIGNIN_COLUMNS, by_name, ctx, guid, stop_at, write
 
 from takestock import coverage, plugin_kinds, roles
 from takestock.readers import entra_signins, library
@@ -186,14 +186,45 @@ def test_downloads_merge_with_duplicates_counted_once(tmp_path):
     assert scope.data_state == "discovery"
 
 
-def test_a_download_at_its_limit_is_a_ceiling(tmp_path):
-    rows = [_signin(i, 1 + i // 400, "user-00@example.test") for i in range(1_000)]
+def test_a_download_at_its_limit_is_a_ceiling(tmp_path, monkeypatch):
+    stop_at(monkeypatch, entra_signins, "signins", 20)
+    rows = [_signin(i, 1 + i // 8, "user-00@example.test") for i in range(20)]
     log = write(tmp_path / "s.csv", SIGNIN_COLUMNS, rows)
     result = entra_signins.step(ctx(entra_signins.PLUGIN, log, {"roles": _roles(tmp_path)}))
     scope = by_name(result.records)["Sign-in evidence scope"]
-    assert "signin-scope-ceiling:1000" in scope.flags
+    assert "signin-scope-ceiling:20" in scope.flags
     assert scope.extra["window_is_ceiling"] == "yes"
     assert [coverage.kind_of(g) for g in result.gaps] == [coverage.EXTENT_UNKNOWN]
+    assert "s.csv holds exactly 20 rows" in result.gaps[0]
+    # Two files at the limit are still one gap, and a later one does not move the record's start.
+    early = write(tmp_path / "early.csv", SIGNIN_COLUMNS, [
+        _signin(90, 1, "user-00@example.test", **{"Date (UTC)": "2029-12-31T08:00:00Z"})])
+    other = write(tmp_path / "t.csv", SIGNIN_COLUMNS,
+                  [_signin(100 + i, 4, "user-00@example.test") for i in range(20)])
+    result = entra_signins.step(ctx(entra_signins.PLUGIN, log, {
+        "roles": _roles(tmp_path), "also": [str(other), str(early)]}))
+    assert by_name(result.records)["Sign-in evidence scope"].extra["window_is_ceiling"] == "no"
+    [said] = result.gaps
+    assert "s.csv, t.csv each hold exactly 20 rows" in said
+
+
+def test_a_file_that_fails_part_way_is_left_out_whole(tmp_path):
+    a, _ = _logs(tmp_path)
+    alone = entra_signins.step(ctx(entra_signins.PLUGIN, a))
+    bad = write(tmp_path / "bad.csv", SIGNIN_COLUMNS,
+                [_signin(500 + i, 2, "user-77@example.test") for i in range(3)])
+    bad.write_bytes(bad.read_bytes() + b"\xff\xfe\n")
+    both = entra_signins.step(ctx(entra_signins.PLUGIN, a, {"also": str(bad)}))
+    assert [r.extra for r in both.records] == [r.extra for r in alone.records]
+    [said] = [g for g in both.gaps if "bad.csv" in g]
+    assert "bad.csv could not be read" in said
+
+
+def test_a_pattern_that_matches_nothing_is_said(tmp_path):
+    a, _ = _logs(tmp_path)
+    out = entra_signins.step(ctx(entra_signins.PLUGIN, a, {
+        "roles": _roles(tmp_path), "also": str(tmp_path / "none-*.csv")}))
+    assert [g for g in out.gaps if "none-*.csv was named and not found" in g]
 
 
 def test_without_a_roster_no_role_rows_and_a_gap(tmp_path):

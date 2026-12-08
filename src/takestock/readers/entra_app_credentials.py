@@ -70,7 +70,6 @@ service principal with no local registration), its credential at all.
 
 from __future__ import annotations
 
-import csv
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -78,7 +77,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "entra_app_credentials"
@@ -103,19 +102,45 @@ _PASSWORD = "Password"
 _CERTIFICATE = "Certificate"
 
 
-def _read(path: Path | None) -> list[dict]:
-    if path is None or not path.exists():
-        return []
-    with path.open(newline="", encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
+_PERMISSIONS = "The permissions an application holds are not shown."
+#: What each export must hold (:mod:`._table`). A date that is blank or cannot be read has a
+#: gap of its own, so the date columns are not checked again here.
+READS: dict[str, _table.ReadSpec] = {
+    "credentials": _table.ReadSpec(
+        "Microsoft Entra application credential export", _table.NO_LIMIT_KNOWN,
+        needed=("AppId", "AppDisplayName", "CredentialType", "StartDateTimeUtc",
+                "EndDateTimeUtc"),
+        may_be_blank=("StartDateTimeUtc", "EndDateTimeUtc"), keys=("AppId",),
+        optional={
+            "CredentialDisplayName": "One certificate used by several applications is not found.",
+            "CredentialOwner": "Where each credential is registered is not shown.",
+            "PermissionsOfInterest": _PERMISSIONS}),
+    "applications": _table.ReadSpec(
+        "Microsoft Entra application list", _table.NO_LIMIT_KNOWN,
+        # The two dates tell an application registered elsewhere from one registered here.
+        needed=("AppId", "AppDisplayName", "ApplicationCreatedDateUtc",
+                "ServicePrincipalCreatedDateUtc"),
+        may_be_blank=("ApplicationCreatedDateUtc", "ServicePrincipalCreatedDateUtc"),
+        keys=("AppId",), optional={"PermissionsOfInterest": _PERMISSIONS},
+        lost="An application with no credential in the credential export has no row."),
+    "permissions": _table.ReadSpec(
+        "Microsoft Entra application permission list", _table.NO_LIMIT_KNOWN,
+        needed=("AppId", "PermissionValue"), keys=("AppId", "PermissionValue"),
+        optional={"ResourceName": "What each permission is to is not shown."},
+        lost="Each application's permissions are not shown in detail."),
+}
 
 
-def _col(row: dict, *names: str) -> str:
-    for n in names:
-        for k, v in row.items():
-            if k and k.strip().lower() == n.lower():
-                return (v or "").strip()
-    return ""
+def _heading(name: str) -> str:
+    return name.strip().lower()
+
+
+def _read(path: Path | None, name: str) -> _table.Reading:
+    return _table.read_checked(path, READS[name], key=_heading)
+
+
+def _col(row: dict, name: str) -> str:
+    return row.get(_heading(name), "")
 
 
 def parse_date(value: str, fmt: str = "") -> datetime | None:
@@ -361,12 +386,13 @@ def step(ctx: Context) -> StepResult:
     settings = ctx.settings or {}
     creds_path = ctx.input
     apps_path = _entra.newest(ctx, "applications")
-    cred_rows = _read(creds_path)
-    app_rows = _read(apps_path)
-    perm_rows = _read(_entra.newest(ctx, "permissions"))
-    if not cred_rows and not app_rows:
-        why = ("no input was given" if creds_path is None and apps_path is None else
-               "the files named hold no rows or do not exist")
+    credentials = _read(creds_path, "credentials")
+    applications = _read(apps_path, "applications")
+    permissions = _read(_entra.newest(ctx, "permissions"), "permissions")
+    cred_rows, app_rows, perm_rows = credentials.rows, applications.rows, permissions.rows
+    # Without the credentials, every application on the list would read as holding none.
+    if not cred_rows:
+        why = credentials.problem or "no input was given"
         return StepResult(gaps=[coverage.gap(
             coverage.NOT_COLLECTED,
             f"no Microsoft Entra application credential export was read: {why}. Without it, "
@@ -415,7 +441,7 @@ def step(ctx: Context) -> StepResult:
         seen.add(aid)
     assets.append(scope_row(cred_rows, app_rows, run))
 
-    gaps = [coverage.gap(
+    gaps = [*credentials.gaps(), *applications.gaps(), *permissions.gaps(), coverage.gap(
         coverage.COULD_NOT_TEST,
         "application credential key strength: the export gives each credential's type and "
         "validity dates but no key algorithm, key size or key storage, so no credential is "

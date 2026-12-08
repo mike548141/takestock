@@ -127,7 +127,6 @@ types queried, so the storage answer is not the database answer.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections import Counter
 from pathlib import Path
@@ -183,6 +182,29 @@ HEADINGS: dict[str, str] = {
     "disk_encryption": "encryptionType",
     "disk_encryption_set": "diskEncryptionSetId",
     "rbac": "enableRbacAuthorization",
+}
+
+#: Where Microsoft gives the two row limits (read 2026-12-09).
+RESULT_SIZE_URL = ("https://learn.microsoft.com/en-us/azure/governance/resource-graph/concepts/"
+                   "work-with-data")
+LIMITS = (
+    _table.Limit(1_000, "which is what a Resource Graph query returns when it asks for no more",
+                 RESULT_SIZE_URL, "Run the query again and follow every page of its results."),
+    _table.Limit(55_000, "the most the Azure portal puts in one CSV download", RESULT_SIZE_URL,
+                 "Run the query once for each subscription, or with the Azure CLI, page by page."),
+)
+#: What each export must hold (:mod:`._table`). A property a resource does not set is a blank
+#: cell and means Azure's default, so a column that is missing would read as a setting.
+READS: dict[str, _table.ReadSpec] = {
+    "resources": _table.ReadSpec(
+        "Azure Resource Graph export", LIMITS, needed=tuple(HEADINGS),
+        may_be_blank=tuple(f for f in HEADINGS if f not in ("name", "type", "subscription")),
+        keys=("name", "type")),
+    "subscriptions": _table.ReadSpec(
+        "Azure subscription list", LIMITS, needed=("subscriptionId", "name"),
+        keys=("subscriptionId",),
+        lost=("Subscriptions are shown by ID, and whether the export covers every one of them "
+              "is not known.")),
 }
 
 STORAGE, DISK, SNAPSHOT, BACKUP_VAULT, KEY_VAULT = (
@@ -294,23 +316,14 @@ def split_disk_name(name: str, shapes: list[re.Pattern[str]]) -> tuple[str, str,
     return None
 
 
-def _subscriptions(path: Path | None) -> dict[str, str]:
-    """Subscription ID → name from the companion export; empty when none was read."""
-    if path is None or not path.exists():
-        return {}
-    try:
-        rows = _table.read(path)
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return {}
-    out: dict[str, str] = {}
-    for r in rows:
-        sid = _table.value(r, "subscriptionId").strip()
-        if sid:
-            out[sid] = _table.value(r, "name").strip()
-    return out
+def _subscriptions(path: Path | None) -> tuple[dict[str, str], list[coverage.Gap]]:
+    """Subscription ID → name from the companion export (empty when none was read), and its gaps."""
+    reading = _table.read_checked(path, READS["subscriptions"])
+    return ({_table.value(r, "subscriptionId"): _table.value(r, "name") for r in reading.rows},
+            reading.gaps())
 
 
-def _missing_gap(why: str) -> str:
+def _missing_gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no Azure Resource Graph export of storage, disk and vault encryption settings was "
@@ -327,7 +340,7 @@ def _missing_gap(why: str) -> str:
         nature=coverage.NO_DATA)
 
 
-def _database_gap() -> str:
+def _database_gap() -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "Azure databases' transparent data encryption: the Resource Graph export covers "
@@ -539,32 +552,25 @@ def _scope_row(base: dict, kinds: Counter[str], subs_seen: Counter[str], subs: d
 
 def read(path: Path, *, subscriptions: Path | None = None, headings: dict[str, str] | None = None,
          shapes: list[re.Pattern[str]] | None = None,
-         unusable_shapes: list[str] | None = None) -> tuple[list[CryptoAsset], list[str]]:
+         unusable_shapes: list[str] | None = None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows and gaps for one export."""
-    if not path.exists():
-        return [], [_missing_gap("")]
-    try:
-        rows = _table.read(path)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [_missing_gap(f"the file named could not be read ({exc})")]
-    if not rows:
-        return [], [_missing_gap("the file named holds no rows")]
     heads = headings or HEADINGS
+    reading = _table.read_checked(path, READS["resources"], heads)
+    if not reading.rows:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     base: dict = {"source": NAME, "source_class": "private", "collected_at": when,
             "source_name": ("Azure Resource Graph export, "
                             + (f"file dated {when}" if when else "file date unavailable"))}
-    subs = _subscriptions(subscriptions)
+    subs, subs_gaps = _subscriptions(subscriptions)
     tally: dict = {"custody": Counter(), "floor_below": 0, "net_open": 0, "net_unset": 0,
                    "blob_public": 0}
     kinds: Counter[str] = Counter()
     subs_seen: Counter[str] = Counter()
     out: list[CryptoAsset] = []
-    for r in rows:
+    for r in reading.rows:
         cell = {field: _cell(r, heading) for field, heading in heads.items()}
         name = cell["name"]
-        if not name:
-            continue
         rtype = cell["type"].lower()
         kind = KINDS.get(rtype, "")
         sub = subs.get(cell["subscription"], cell["subscription"])
@@ -601,7 +607,7 @@ def read(path: Path, *, subscriptions: Path | None = None, headings: dict[str, s
                        "reader does not place. Recorded rather than dropped."),
                 extra=extra, **base))
     out.append(_scope_row(base, kinds, subs_seen, subs, tally, unusable_shapes or [], when))
-    return out, [_database_gap()]
+    return out, [*reading.gaps(), *subs_gaps, _database_gap()]
 
 
 def step(ctx: Context) -> StepResult:

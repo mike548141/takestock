@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from entra_helpers import ctx, write
 
 from takestock import coverage
@@ -156,3 +157,64 @@ def test_other_headings_and_state_words_are_settings(tmp_path):
                       "on": ["on"], "off": ["off"]})
     row = _by_name(out.records)["Windows platform protection — Boot check"]
     assert (row.extra["enabled"], row.extra["disabled"]) == ("1", "1")
+
+
+COMPARE = {"host_field": "name", "signals_field": "signals", "pairs": {"vbs": "iso_on"}}
+SECOND = [{"name": "ws-01", "signals": {"iso_on": "yes"}},
+          {"name": "ws-02", "signals": {"iso_on": "no"}}]
+
+
+def _compared(tmp_path: Path, text: str | None, **compare: str) -> list:
+    path = _export(tmp_path / "w.csv", [_row("ws-01"), _row("ws-02", vbs="Disabled")])
+    other = tmp_path / "other.json"
+    other.unlink(missing_ok=True)
+    if text is not None:
+        other.write_text(text, encoding="utf-8")
+    return _run(path, {"compare": {"file": str(other), **COMPARE, **compare}}).gaps
+
+
+def test_a_whole_second_reading_says_nothing(tmp_path):
+    assert _compared(tmp_path, json.dumps(SECOND)) == []
+    # A machine with no name matches nothing, and the rows say how many matched.
+    assert _compared(tmp_path, json.dumps([*SECOND, {"name": "", "signals": {}}])) == []
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    (None, "other.json was named and not found"),
+    ("", "other.json could not be read as JSON"),
+    (json.dumps(SECOND)[:-9], "other.json could not be read as JSON"),
+    ("{}", "other.json is not a JSON array"),
+    ("[]", "other.json holds no rows"),
+    (json.dumps([{"host": "ws-01", "signals": {"iso_on": "yes"}}]), "other.json has no name property"),
+    (json.dumps([{"name": "ws-01", "checks": {"iso_on": "yes"}}]),
+     "other.json has no signals property"),
+    (json.dumps([{"name": "ws-01", "signals": {"iso": "yes"}}]), "other.json has no iso_on property"),
+    (json.dumps([*SECOND, "text"]), "1 object not in the form the reader knows was left out"),
+])
+def test_a_second_reading_with_one_thing_wrong_is_one_gap(tmp_path, text, said):
+    gaps = _compared(tmp_path, text)
+    assert len(gaps) == 1 and said in gaps[0]
+
+
+def test_a_second_reading_with_no_host_field_named_is_one_gap(tmp_path):
+    gaps = _compared(tmp_path, json.dumps(SECOND), host_field="")
+    assert len(gaps) == 1 and "names no host_field" in gaps[0]
+
+
+def test_a_state_no_setting_names_is_counted_and_said(tmp_path):
+    out = _run(_export(tmp_path / "w.csv", [_row("ws-01"), _row("ws-02", vbs="Ready")]))
+    assert len(out.gaps) == 1 and "1 cell under vbs does not hold a value" in out.gaps[0]
+
+
+def test_a_column_named_as_unidentified_and_missing_is_one_gap(tmp_path):
+    out = _run(_export(tmp_path / "w.csv", [_row("ws-01")]), {"unidentified": ["Widget status"]})
+    assert len(out.gaps) == 1 and "has no Widget status column" in out.gaps[0]
+
+
+def test_a_platform_export_this_one_covers_is_said_to_be_covered(tmp_path):
+    path = _export(tmp_path / "w.csv", [_row("ws-01")])
+    platforms = write(tmp_path / "p.csv", ("hostname", "os_version"),
+                      [{"hostname": "ws-01", "os_version": "Windows 99"}])
+    scope = _by_name(_run(path, {"platforms": str(platforms)}).records)[
+        "Windows platform protection scope"]
+    assert "Each of the 1 machine in the platform export" in scope.notes

@@ -36,6 +36,9 @@ grades nothing: every row is ``n/a``, so a cleartext sign-in graded by
   many of the changes touched an administrators group is unknown; when only
   some do, a gap says how many rows do not.
 
+Each export is checked as it is read (:data:`READS`): one that lacks a needed
+column is not used, and a count that cannot be read is left out and said.
+
 Logon types are read by Microsoft's number or name (:mod:`._falcon_identity`).
 A machine is counted by its name ignoring case, or by its sensor ID where a
 row has no name.
@@ -51,10 +54,10 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
 from . import _windows_groups as _wg
-from ._falcon_traffic import COUNT_HEADING
+from ._falcon_traffic import COUNT_HEADING, LOGSCALE_LIMITS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_logon_events"
@@ -76,6 +79,26 @@ HEADINGS: dict[str, dict[str, Any]] = {
     "group_changes": {"event": "#event_simpleName", "machine": "ComputerName",
                       "sensor_id": "aid", "account": "UserRid", "group": "GroupRid",
                       "group_name": "GroupName", "count": COUNT_HEADING},
+}
+_MACHINE = ("machine", "sensor_id")
+#: What each export must hold (:mod:`._table`). The group's columns are not
+#: here: a row without them has gaps of its own.
+READS: dict[str, _table.ReadSpec] = {
+    "logons": _table.ReadSpec(
+        "CrowdStrike Falcon export of successful sign-ins", LOGSCALE_LIMITS,
+        needed=("account", _MACHINE, "logon_type", "count"), counts=("count",),
+        lost=("Which machines accept remote interactive sign-ins is not known, and a "
+              "successful NetworkCleartext sign-in is not counted.")),
+    "failures": _table.ReadSpec(
+        "CrowdStrike Falcon export of failed sign-ins", LOGSCALE_LIMITS,
+        needed=(_MACHINE, "count"), counts=("count",),
+        optional={"logon_type": ("A failed NetworkCleartext sign-in cannot be told from any "
+                                 "other failure, so none is counted.")},
+        lost=("The failed sign-ins are not counted: a zero for them here is not a "
+              "measurement.")),
+    "group_changes": _table.ReadSpec(
+        "CrowdStrike Falcon export of local group membership changes", LOGSCALE_LIMITS,
+        needed=("event", _MACHINE, "count"), counts=("count",)),
 }
 
 
@@ -171,7 +194,7 @@ def signin_rows(ok: list[dict[str, str]], bad: list[dict[str, str]],
         ri = [r for r in ok if kind(r, oh) == _fi.REMOTE_INTERACTIVE]
         ri_hosts = {_fi.machine(r, oh) for r in ri} - {""}
         ri_users = {_fi.value(r, oh["account"]).casefold() for r in ri} - {""}
-        ri_events = sum(_fi.events(_fi.value(r, oh["count"])) for r in ri)
+        ri_events = sum(_table.count(_fi.value(r, oh["count"])) for r in ri)
         all_hosts = {_fi.machine(r, oh) for r in ok} - {""}
         out.append(_row(
             "Machines accepting remote interactive sign-ins",
@@ -190,8 +213,8 @@ def signin_rows(ok: list[dict[str, str]], bad: list[dict[str, str]],
     ct_bad = [r for r in bad if kind(r, fh) == _fi.NETWORK_CLEARTEXT]
     receivers = sorted(({_fi.machine_label(r, oh) for r in ct_ok}
                         | {_fi.machine_label(r, fh) for r in ct_bad}) - {""}, key=str.casefold)
-    ok_n = sum(_fi.events(_fi.value(r, oh["count"])) for r in ct_ok)
-    bad_n = sum(_fi.events(_fi.value(r, fh["count"])) for r in ct_bad)
+    ok_n = sum(_table.count(_fi.value(r, oh["count"])) for r in ct_ok)
+    bad_n = sum(_table.count(_fi.value(r, fh["count"])) for r in ct_bad)
     if receivers:
         said = (f"{len(receivers):,} machine(s) received a sign-in of logon type 8, "
                 f"NetworkCleartext: {ok_n:,} succeeded and {bad_n:,} failed. Receiving "
@@ -213,10 +236,10 @@ def signin_rows(ok: list[dict[str, str]], bad: list[dict[str, str]],
     types: dict[str, int] = {}
     for r in ok:
         t = _fi.value(r, oh["logon_type"]) or "(not recorded)"
-        types[t] = types.get(t, 0) + _fi.events(_fi.value(r, oh["count"]))
+        types[t] = types.get(t, 0) + _table.count(_fi.value(r, oh["count"]))
     net_hosts = {_fi.machine(r, oh) for r in ok if kind(r, oh) == _fi.NETWORK} - {""}
-    failed = sum(_fi.events(_fi.value(r, fh["count"])) for r in bad)
-    untyped = sum(_fi.events(_fi.value(r, fh["count"])) for r in bad
+    failed = sum(_table.count(_fi.value(r, fh["count"])) for r in bad)
+    untyped = sum(_table.count(_fi.value(r, fh["count"])) for r in bad
                   if not _fi.value(r, fh["logon_type"]))
     out.append(_row(
         "Sign-in event scope", roles.signin_events_scope(), ["scope-observed-not-enumerated"],
@@ -307,7 +330,7 @@ def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any], when: str, *,
         ev = _fi.value(r, h["event"]) or "(not recorded)"
         n, hosts = by_event.get(ev, (0, set()))
         m = _fi.machine(r, h)
-        count = _fi.events(_fi.value(r, h["count"]))
+        count = _table.count(_fi.value(r, h["count"]))
         by_event[ev] = (n + count, hosts | ({m} if m else set()))
         if _fi.value(r, h["account"]):
             with_account += 1
@@ -417,27 +440,29 @@ def read(logons: Path | None, failures: Path | None = None, group_changes: Path 
          *, headings: Mapping[str, Mapping[str, Any]] | None = None,
          group_number_base: object = None,
          ) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
-    """The rows and gaps for the three exports; each missing part is a gap of its own."""
+    """The rows and gaps for the three exports; each one named and not read is a gap of its own."""
     heads = headings or HEADINGS
     out: list[CryptoAsset] = []
     gaps: list[coverage.Gap] = []
-    ok, ok_why = _fi.rows(logons)
-    bad, bad_why = _fi.rows(failures)
-    if ok or bad:
-        dated = logons if ok else failures
+    ok = _table.read_checked(logons, READS["logons"], heads["logons"])
+    bad = _table.read_checked(failures, READS["failures"], heads["failures"])
+    if ok.rows or bad.rows:
+        dated = logons if ok.rows else failures
         when = (file_mtime_date(dated) if dated else None) or ""
-        out += signin_rows(ok, bad, heads, when)
+        out += signin_rows(ok.rows, bad.rows, heads, when)
+        gaps += ok.gaps() + bad.gaps()
     else:
-        gaps.append(_no_signins_gap(ok_why or bad_why))
-    grp, grp_why = _fi.rows(group_changes)
-    if grp and group_changes is not None:
+        gaps.append(_no_signins_gap("; ".join(r.problem for r in (ok, bad) if r.problem)))
+    grp = _table.read_checked(group_changes, READS["group_changes"], heads["group_changes"])
+    if grp.rows and group_changes is not None:
         base, problem = _wg.base_setting(group_number_base)
-        rows, g = group_rows(grp, heads["group_changes"], file_mtime_date(group_changes) or "",
+        rows, g = group_rows(grp.rows, heads["group_changes"],
+                             file_mtime_date(group_changes) or "",
                              base=base, base_problem=problem)
         out += rows
-        gaps += g
+        gaps += g + grp.gaps()
     else:
-        gaps.append(_no_groups_gap(grp_why))
+        gaps.append(_no_groups_gap(grp.problem))
     return out, gaps
 
 

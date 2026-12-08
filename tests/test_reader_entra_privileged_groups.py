@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from entra_helpers import ROLE_COLUMNS, by_name, ctx, guid, write
 
 from takestock import coverage, plugin_kinds
@@ -101,14 +102,16 @@ def test_newest_membership_file_and_account_state(tmp_path):
     assert len(result.gaps) == 2
 
 
-def test_a_page_sized_group(tmp_path):
+@pytest.mark.parametrize("members, may_be_short", [(99, False), (100, True), (200, False), (999, True)])
+def test_a_page_sized_group(tmp_path, members, may_be_short):
+    """Only the two page sizes Microsoft publishes say that a group may be short."""
     rows = [{"group_id": guid(12), "group_name": "Example helpdesk", "member_id": guid(1000 + i),
-             "member_type": USER, "account_enabled": "true"} for i in range(100)]
+             "member_type": USER, "account_enabled": "true"} for i in range(members)]
     path = write(tmp_path / "m.csv", MEMBER_COLUMNS, rows)
     result = epg.step(ctx(epg.PLUGIN, path, {"roles": _files(tmp_path)}))
     group = by_name(result.records)["Example helpdesk — administrative group membership"]
-    assert group.extra["membership_count_is_page_size"] == "yes"
-    assert any("page size" in g for g in result.gaps)
+    assert (group.extra.get("membership_count_is_page_size") == "yes") is may_be_short
+    assert any("page size" in g for g in result.gaps) is may_be_short
 
 
 def test_missing_inputs(tmp_path):

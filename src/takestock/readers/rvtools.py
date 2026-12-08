@@ -56,8 +56,10 @@ anything about a vCenter not exported.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _table
 from .vsphere_lists import lists_folder, vm_lists_present
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -82,6 +85,23 @@ register_informational_prefixes(CENSUS_FLAG, SECURE_BOOT_OFF_FLAG, LEGACY_BIOS_F
 
 #: The ``vInfo`` column holding the guest type a machine is configured as.
 GUEST_OS_COLUMN = "OS according to the configuration file"
+
+#: What each sheet must hold (:mod:`._table`). Without ``Template`` or ``SRM Placeholder``, rows that
+#: are not machines would be counted as machines.
+READS: dict[str, _table.ReadSpec] = {
+    "vInfo": _table.ReadSpec(
+        "RVTools vInfo sheet", _table.NO_LIMIT_KNOWN,
+        needed=("VM", "Powerstate", "Template", "SRM Placeholder", "Firmware", "EFI Secure boot"),
+        keys=("VM",),
+        may_be_blank=("EFI Secure boot",),
+        optional={GUEST_OS_COLUMN: ("Which operating systems the virtual machines are configured as "
+                                    "is not known for this workbook.")}),
+    "vHost": _table.ReadSpec(
+        "RVTools vHost sheet", _table.NO_LIMIT_KNOWN, needed=("Host", "ESX Version"),
+        keys=("Host",),
+        lost=("The ESXi hosts in this workbook, and the versions they run, are missing from every "
+              "host count.")),
+}
 
 _DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
@@ -115,6 +135,16 @@ def sheet(workbook: Any, name: str) -> list[dict[str, Any]]:
     return [{h: raw[i] if i < len(raw) else None for i, h in enumerate(head)} for raw in cells]
 
 
+def checked(path: Path, name: str, rows: list[dict[str, Any]],
+            spec: _table.ReadSpec) -> _table.Reading:
+    """One sheet's rows against its declaration; a row with no value at all is passed over."""
+    held = [r for r in rows if any(v not in (None, "") for v in r.values())]
+    reading = _table.objects_checked(path, spec, held, len(held), part="column")
+    if not held:
+        reading.problem = f"{path.name} has no {name} rows"
+    return reading
+
+
 def workbooks(path: Path) -> list[Path]:
     """The workbook named, or every ``.xlsx`` directly inside a folder, in name order."""
     if path.is_dir():
@@ -135,6 +165,8 @@ def read(ctx: Context) -> StepResult:
     import openpyxl  # type: ignore[import-untyped]
     from openpyxl.utils.exceptions import InvalidFileException  # type: ignore[import-untyped]
 
+    superseded = vm_lists_present(lists_folder(ctx))
+    gaps: list[coverage.Gap] = []
     sites: list[dict[str, Any]] = []
     unreadable: list[str] = []
     found = workbooks(ctx.input)
@@ -143,19 +175,26 @@ def read(ctx: Context) -> StepResult:
     for path in found:
         try:
             wb = openpyxl.load_workbook(path, read_only=True)
-        except (OSError, KeyError, ValueError, zipfile.BadZipFile, InvalidFileException) as exc:
+            try:
+                vinfo, vhost = sheet(wb, "vInfo"), sheet(wb, "vHost")
+            finally:
+                wb.close()
+        except (OSError, KeyError, ValueError, SyntaxError, zlib.error, zipfile.BadZipFile,
+                InvalidFileException) as exc:  # a sheet's damaged XML is a SyntaxError
             unreadable.append(f"{path.name} ({exc})")
             continue
-        try:
-            vinfo, vhost = sheet(wb, "vInfo"), sheet(wb, "vHost")
-        finally:
-            wb.close()
-        if not vinfo:
-            unreadable.append(f"{path.name} (no vInfo rows, so not an RVTools export)")
+        # The vSphere Client's lists answer for guest types and hosts where they are read.
+        machines = checked(path, "vInfo", vinfo, dataclasses.replace(
+            READS["vInfo"], optional={}) if superseded else READS["vInfo"])
+        if machines.problem:
+            unreadable.append(f"{machines.problem}, so it was not read as an RVTools export")
             continue
+        hosts = checked(path, "vHost", vhost, READS["vHost"])
+        gaps += machines.gaps() + ([] if superseded else hosts.gaps())
+        if hosts.problem:
+            vhost = []
         sites.append({"site": site_of(path), "date": date_of(path), "vinfo": vinfo,
-                      "vhost": vhost})
-    gaps: list[coverage.Gap] = []
+                      "vhost": vhost, "hosts_read": not hosts.problem})
     if unreadable:
         gaps.append(coverage.gap(
             coverage.NOT_COLLECTED,
@@ -167,7 +206,6 @@ def read(ctx: Context) -> StepResult:
             nature=coverage.NO_DATA))
     if not sites:
         return StepResult(gaps=gaps)
-    superseded = vm_lists_present(lists_folder(ctx))
     return StepResult(records=_rows(sites, superseded), gaps=gaps)
 
 
@@ -295,6 +333,9 @@ def _rows(sites: list[dict[str, Any]], superseded: bool) -> list[CryptoAsset]:
                    + snapshot),
             extra={"guest_os": os_name, "vms": str(n), "powered_on": str(g["on"])}))
 
+    unknown = [s["site"] for s in sites if not s["hosts_read"]]
+    on_hosts = f"on {hosts} hosts" + (
+        f", with the hosts of {', '.join(unknown)} not read" if unknown else "")
     windows = sum(1 for r in machines
                   if str(r.get(GUEST_OS_COLUMN) or "").lower().startswith("microsoft windows"))
     distinct = len({str(r.get("VM")) for r in machines})
@@ -309,8 +350,8 @@ def _rows(sites: list[dict[str, Any]], superseded: bool) -> list[CryptoAsset]:
         notes=(f"{counts['rows']} vInfo rows in {len(sites)} workbook(s) dated {dates_text}. "
                f"{counts['templates']} templates and {counts['placeholders']} Site Recovery "
                f"Manager placeholders are rows, not machines, leaving {len(machines)} "
-               f"machines ({distinct} distinct names), {len(running)} powered on, on {hosts} "
-               f"hosts. By site: {by_site}. {windows} of the {len(machines)} are configured as "
+               f"machines ({distinct} distinct names), {len(running)} powered on, {on_hosts}. "
+               f"By site: {by_site}. {windows} of the {len(machines)} are configured as "
                "Microsoft Windows. An RVTools workbook has no column for VM encryption, a key "
                "provider or a cipher, so nothing here is evidence about data at rest. "
                + snapshot),

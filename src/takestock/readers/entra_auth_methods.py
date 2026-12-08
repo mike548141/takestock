@@ -43,14 +43,13 @@ used, not that a weaker one is unavailable.
 
 from __future__ import annotations
 
-import csv
 from pathlib import Path
 
 from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from ._entra import col
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -83,6 +82,16 @@ CLOUD_PASSWORD = "password in the cloud"
 INTERACTIVE = "interactive sign-ins"
 NONINTERACTIVE = "non-interactive sign-ins"
 
+_DETAILS = _table.ReadSpec(
+    "Microsoft Entra authentication details export", _entra.SIGNIN_LIMITS,
+    needed=("Date", "Request ID", "Authentication method", "Authentication method detail",
+            "Succeeded", "Result detail"),
+    may_be_blank=("Authentication method detail", "Succeeded", "Result detail"),
+    dates=("Date",))
+#: What each file must hold (:mod:`._table`): a count of checks by method, of
+#: app passwords or of failures reads as zero without its column.
+READS: dict[str, _table.ReadSpec] = {"interactive": _DETAILS, "noninteractive": _DETAILS}
+
 EVIDENCE_LIMIT = ("These are the checks recorded for sign-ins in the period read. They show "
                   "which methods were used, not which each account has registered or what the "
                   "policies require, so they cannot show that a weaker method is unavailable")
@@ -109,6 +118,8 @@ class Tally:
 
     def __init__(self) -> None:
         self.rows = 0
+        #: Whether the file stopped on a download limit.
+        self.ceiling = False
         self.first = ""
         self.last = ""
         self.requests: set[str] = set()
@@ -122,7 +133,7 @@ class Tally:
 
     def add(self, row: dict) -> None:
         self.rows += 1
-        when = col(row, "Date")
+        when = _entra.moment(col(row, "Date"))
         if when:
             if not self.first or when < self.first:
                 self.first = when
@@ -150,22 +161,19 @@ class Tally:
             self.cloud_password += 1
 
 
-def read(path: Path) -> tuple[Tally | None, str]:
-    """The file's tally, or (None, reason) when it cannot be read, (None, "") when absent or empty."""
-    if not path.exists():
-        return None, ""
+def read(path: Path | None, spec: _table.ReadSpec = _DETAILS) -> tuple[Tally | None, _table.Reading]:
+    """The file's tally, or None when it was not read, and the reading that says what was not."""
+    reading = _entra.open_log(path, spec)
     tally = Tally()
-    try:
-        for row in _entra.stream(path):
-            tally.add(row)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return None, str(exc)
-    return (tally, "") if tally.rows else (None, "")
+    for row in reading:
+        tally.add(row)
+    tally.ceiling = reading.limit is not None
+    return (tally if reading.was_read and tally.rows else None), reading
 
 
 def mix_row(t: Tally, population: str, source_name: str, when: str) -> CryptoAsset:
     """The method mix for one population."""
-    ceiling = _entra.is_ceiling(t.rows)
+    ceiling = t.ceiling
     period = _entra.span_minutes(t.first, t.last, ceiling)
     pr = t.classes.get("phishing-resistant", 0)
     other = t.classes.get("other-second-factor", 0)
@@ -221,7 +229,7 @@ def mix_row(t: Tally, population: str, source_name: str, when: str) -> CryptoAss
 
 def app_password_row(t: Tally, population: str, source_name: str, when: str) -> CryptoAsset:
     """The steps where an app password stood in for the second check."""
-    ceiling = _entra.is_ceiling(t.rows)
+    ceiling = t.ceiling
     return CryptoAsset(
         name=f"App passwords standing in for a second check — {population}",
         data_state="identity", protocol="authentication-method",
@@ -238,7 +246,7 @@ def app_password_row(t: Tally, population: str, source_name: str, when: str) -> 
                "window_last": t.last[:19], "window_is_ceiling": "yes" if ceiling else "no"})
 
 
-def _gap(population: str, why: str) -> str:
+def _gap(population: str, why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no authentication details of the {population} were read: {why}",
@@ -252,18 +260,16 @@ def _gap(population: str, why: str) -> str:
 def step(ctx: Context) -> StepResult:
     """The plug-in's step: a row (or a gap) per population."""
     assets: list[CryptoAsset] = []
-    gaps: list[str] = []
-    for population, path, how in ((INTERACTIVE, ctx.input, "as the reader's input"),
-                                  (NONINTERACTIVE, _entra.newest(ctx, "noninteractive"),
-                                   "under settings: noninteractive")):
-        tally, unreadable = read(path) if path is not None else (None, "")
+    gaps: list[coverage.Gap] = []
+    for name, population, path, how in (
+            ("interactive", INTERACTIVE, ctx.input, "as the reader's input"),
+            ("noninteractive", NONINTERACTIVE, _entra.newest(ctx, "noninteractive"),
+             "under settings: noninteractive")):
+        tally, reading = read(path, READS[name])
         if tally is None:
-            why = (f"none was named {how}" if path is None else
-                   f"{path.name} could not be read ({unreadable})" if unreadable else
-                   f"{path.name} does not exist" if not path.exists() else
-                   f"{path.name} holds no rows")
-            gaps.append(_gap(population, why))
+            gaps.append(_gap(population, reading.problem or f"none was named {how}"))
             continue
+        gaps += reading.gaps()
         assert path is not None
         when = file_mtime_date(path) or ""
         source_name = (f"Microsoft Entra sign-in authentication details, {population}, "

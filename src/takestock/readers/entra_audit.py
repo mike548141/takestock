@@ -55,24 +55,19 @@ a message any other way is not replaced.
 
 from __future__ import annotations
 
-import csv
 import re
-import sys
+from dataclasses import replace
 from pathlib import Path
 
 from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from ._entra import col
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "entra_audit"
-
-# A failure message can be long; the limit is raised so a long one is read,
-# not an error part way through a file.
-csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 ACTIVATION_FLAG = "dirlog-role-activated:"
 STANDING_FLAG = "dirlog-role-granted-standing:"
@@ -163,6 +158,39 @@ EVIDENCE_LIMIT = ("This is what the directory recorded. A change made through a 
                   "an absence here is not evidence that nothing happened")
 
 
+_EVENT = ("Date (UTC)", "Category", "Service", "Activity", "Result")
+#: Who a role change was made by and to. Without the actor columns a role the PIM service
+#: switched on would count as one granted with no end date. The download has three targets
+#: with five changed properties each; the first of each kind stands for the rest.
+_ROLE = ("ActorDisplayName", "ActorUserPrincipalName", "ActorServicePrincipalName",
+         *(f"Target{n}{part}" for n in (1, 2)
+           for part in ("Type", "DisplayName", "UserPrincipalName")),
+         *(f"Target1ModifiedProperty1{part}" for part in ("Name", "OldValue", "NewValue")))
+_ROLE_TOO = tuple(f for f in (
+    *(f"Target3{part}" for part in ("Type", "DisplayName", "UserPrincipalName")),
+    *(f"Target{n}ModifiedProperty{i}{part}" for n in (1, 2, 3) for i in range(1, 6)
+      for part in ("Name", "OldValue", "NewValue"))) if f not in _ROLE)
+#: What each download must hold (:mod:`._table`). The unfiltered one needs the role columns
+#: as well when it is the only one (:func:`_alone`).
+READS: dict[str, _table.ReadSpec] = {
+    "audit": _table.ReadSpec(
+        "Microsoft Entra audit log", _entra.AUDIT_LIMITS,
+        needed=(*_EVENT, "ResultReason", "ActorType"),
+        may_be_blank=("ResultReason", "ActorType"), dates=("Date (UTC)",)),
+    "role_changes": _table.ReadSpec(
+        "Microsoft Entra audit log filtered to role management,", _entra.AUDIT_LIMITS,
+        needed=(*_EVENT, *_ROLE), may_be_blank=_ROLE, dates=("Date (UTC)",),
+        also=(*_ROLE_TOO, "ResultReason", "ActorType"),
+        lost="The role history covers the unfiltered download's shorter period."),
+}
+
+
+def _alone(spec: _table.ReadSpec) -> _table.ReadSpec:
+    """The unfiltered download's declaration when the role history comes from it too."""
+    return replace(spec, needed=(*spec.needed, *_ROLE), also=_ROLE_TOO,
+                   may_be_blank=(*spec.may_be_blank, *_ROLE))
+
+
 def role_of(row: dict) -> str:
     """The role a row is about: a ``Role`` target's name, else ``Role.DisplayName``'s new
     or old value."""
@@ -217,6 +245,8 @@ class Tally:
         #: only counted.
         self.skip_roles = skip_roles
         self.rows = 0
+        #: Whether the file stopped on a download limit.
+        self.ceiling = False
         self.first = ""
         self.last = ""
         self.categories: dict[str, int] = {}
@@ -230,7 +260,7 @@ class Tally:
 
     def add(self, row: dict) -> None:
         self.rows += 1
-        when = col(row, "Date (UTC)")
+        when = _entra.moment(col(row, "Date (UTC)"))
         if when:
             if not self.first or when < self.first:
                 self.first = when
@@ -301,17 +331,15 @@ class Tally:
             slot["last"] = when
 
 
-def read(path: Path | None, skip_roles: bool = False) -> tuple[Tally | None, str]:
-    """The download's tally; (None, reason) on a read error, (None, "") when absent or empty."""
-    if path is None or not path.exists():
-        return None, ""
+def read(path: Path | None, spec: _table.ReadSpec,
+         skip_roles: bool = False) -> tuple[Tally | None, _table.Reading]:
+    """The download's tally, or None when it was not read, and the reading that says what was not."""
+    reading = _entra.open_log(path, spec)
     tally = Tally(skip_roles)
-    try:
-        for row in _entra.stream(path):
-            tally.add(row)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return None, str(exc)
-    return (tally, "") if tally.rows else (None, "")
+    for row in reading:
+        tally.add(row)
+    tally.ceiling = reading.limit is not None
+    return (tally if reading.was_read and tally.rows else None), reading
 
 
 def role_rows(tally: Tally, source_name: str, when: str, first: str, last: str,
@@ -445,7 +473,7 @@ def role_download_rows(tally: Tally, path: Path) -> list[CryptoAsset]:
     source_name, when = _source_name(
         "Microsoft Entra audit log, filtered to role management", path)
     first, last = tally.first[:10], tally.last[:10]
-    ceiling = _entra.is_ceiling(tally.rows)
+    ceiling = tally.ceiling
     out = role_rows(tally, source_name, when, first, last, ceiling)
     out.append(CryptoAsset(
         name="Role-change record scope", data_state="discovery", protocol="inventory",
@@ -473,7 +501,7 @@ def role_download_rows(tally: Tally, path: Path) -> list[CryptoAsset]:
     return out
 
 
-def _unmapped_gap(unmapped: dict[str, int]) -> str:
+def _unmapped_gap(unmapped: dict[str, int]) -> coverage.Gap:
     named = ", ".join(f"{name} ({count})"
                       for name, count in sorted(unmapped.items(), key=lambda kv: -kv[1])[:6])
     return coverage.gap(
@@ -494,26 +522,16 @@ def step(ctx: Context) -> StepResult:
     min_rows = _entra.setting_number(ctx, "failure_min_rows", FAILURE_MIN_ROWS)
     material = _entra.setting_number(ctx, "failure_material_share", FAILURE_MATERIAL_SHARE)
     assets: list[CryptoAsset] = []
-    gaps: list[str] = []
 
-    role_tally, role_unreadable = read(role_path)
-    if role_unreadable and role_path is not None:
-        gaps.append(coverage.gap(
-            coverage.NOT_COLLECTED,
-            f"the audit log filtered to role management, {role_path.name}, could not be read "
-            f"({role_unreadable}); role history comes from the unfiltered download alone",
-            impact="The role history covers the unfiltered download's shorter period.",
-            impact_kind=coverage.NARROWS_CONFIDENCE, nature=coverage.LOW_FIDELITY,
-            harvest="Download the filtered audit log again and replace the file."))
-    tally, unreadable = read(path, skip_roles=role_tally is not None)
+    role_tally, role_log = read(role_path, READS["role_changes"])
+    gaps: list[coverage.Gap] = role_log.gaps()
+    tally, log = read(path, READS["audit"] if role_tally is not None else _alone(READS["audit"]),
+                      skip_roles=role_tally is not None)
     if role_tally is not None:
         assert role_path is not None
         assets += role_download_rows(role_tally, role_path)
     if tally is None:
-        why = ("no input was given" if path is None else
-               f"{path.name} could not be read ({unreadable})" if unreadable else
-               f"{path.name} does not exist" if not path.exists() else
-               f"{path.name} holds no rows")
+        why = log.problem or "no input was given"
         if role_tally is not None:
             gaps.append(coverage.gap(
                 coverage.NOT_COLLECTED,
@@ -546,7 +564,7 @@ def step(ctx: Context) -> StepResult:
     assert path is not None
     source_name, when = _source_name("Microsoft Entra audit log", path)
     first, last = tally.first[:10], tally.last[:10]
-    ceiling = _entra.is_ceiling(tally.rows)
+    ceiling = tally.ceiling
     if role_tally is None:
         assets += role_rows(tally, source_name, when, first, last, ceiling)
     assets += failure_rows(tally, source_name, when, first, last, ceiling, min_rows, material)
@@ -554,12 +572,15 @@ def step(ctx: Context) -> StepResult:
                              ceiling))
 
     share = tally.role_rows / tally.rows if tally.rows else 0.0
-    if ceiling and role_tally is None:
+    own = ceiling and role_tally is None
+    gaps += log.gaps(says_limit=own)
+    if own:
         gaps.append(coverage.gap(
             coverage.EXTENT_UNKNOWN,
-            f"how directory roles were granted before {first}: the audit log read holds "
-            f"exactly {tally.rows:,} rows, a download limit, so nothing earlier was read; "
-            f"only {share:.2%} of the rows it holds are role changes",
+            f"the Microsoft Entra audit log {path.name} may be short: it holds exactly "
+            f"{tally.rows:,} rows, the most Microsoft puts in one download. Nothing before "
+            f"{first} was read, so how directory roles were granted until then is not known, "
+            f"and only {share:.2%} of the rows it holds are role changes",
             impact=("The role history covers a short period. A grant with no end date made "
                     "before it began is not seen, so this can show that none was made recently "
                     "and cannot show that none exists."),

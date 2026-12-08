@@ -476,12 +476,59 @@ def test_rows_left_out_are_counted(tmp_path):
         _sensor("21", "11", "ping"), _sensor("21", "11", "ping"), _sensor("", "11", "ping"),
         {**_sensor("22", "11", "ping"), "status_raw": "77"}])
     with path.open("a", encoding="utf-8") as fh:
-        fh.write('"23","23","Pi')
+        fh.write('"23","23","Ping"\n')
     out = _run(path)
     text = _texts(out)
     assert "1 cut short" in text and "1 with no ID" in text and "1 repeating an ID" in text
     assert "77" in text
     assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
+
+
+def test_a_csv_that_stops_inside_a_quoted_cell_is_short_by_an_unknown_number(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('"23","23","Pi')
+    out = _run(path)
+    [gap] = out.gaps
+    assert "line 3 and is never closed" in gap
+    assert coverage.kind_of(gap) == coverage.EXTENT_UNKNOWN
+    assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
+
+
+def _renamed(path: Path, *headings: str) -> Path:
+    text = path.read_text(encoding="utf-8")
+    for h in headings:
+        text = text.replace(f'"{h}"', f'"New {h}"', 1)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("column", ["ID", "Type", "Status"])
+def test_a_renamed_column_of_the_sensor_table_is_one_gap_that_names_it(tmp_path, column):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "snmpuptime")])
+    out = _run(_renamed(path, column, f"{column}(RAW)"))
+    assert out.records == [] and len(out.gaps) == 1
+    assert {"ID": "objid"}.get(column, column.lower()) in out.gaps[0]
+
+
+def test_a_type_column_with_no_names_in_it_is_said_since_no_method_is_counted(tmp_path):
+    sensors = [_sensor("21", "11", "snmpuptime")]
+    whole = {str(g) for g in _run(_csv(tmp_path / "s.csv", sensors)).gaps}
+    out = _run(_renamed(_csv(tmp_path / "s.csv", sensors), "Type"))
+    [gap] = [g for g in out.gaps if str(g) not in whole]
+    assert "1 sensor in the PRTG table s.csv has no type name" in gap
+    assert "PRTG monitoring over SNMP" not in by_name(out.records)
+
+
+def test_a_needed_column_that_is_blank_in_every_row_is_refused(tmp_path):
+    rows = [{**_sensor(i, "11", "ping"), "type": "", "type_raw": ""} for i in ("21", "22")]
+    out = _run(_csv(tmp_path / "s.csv", rows))
+    assert out.records == [] and "no row of it has a value under type" in out.gaps[0]
+    blank = [{**r, "host": ""} for r in _device_rows("11")]
+    devices = _csv(tmp_path / "devices.csv", blank, DEVICE_COLUMNS)
+    out = _run(_csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")]), devices=str(devices))
+    [gap] = out.gaps
+    assert "devices.csv" in gap and "value under host" in gap
 
 
 def test_running_checks_with_no_readable_value_are_a_gap_not_a_pass(tmp_path):

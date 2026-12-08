@@ -5,7 +5,7 @@ audit) as CSV files, one row per event, with times in UTC. Microsoft's page
 *How to download logs in Microsoft Entra ID* (learn.microsoft.com) sets a
 limit per file: up to 100,000 sign-in records and up to 250,000 audit
 records. The readers find that a file stopped at a limit from its row count
-alone (:func:`is_ceiling`). Microsoft does not document which rows a
+alone (:data:`SIGNIN_LIMITS`, :data:`AUDIT_LIMITS`). Microsoft does not document which rows a
 download over the limit leaves out. The readers state only that such a file
 may not cover the whole period asked for, and that nothing before its first
 row was read; where one has to assume which end is missing, it assumes the
@@ -15,9 +15,10 @@ Three things shape the helpers:
 
 * **Headings are matched with surrounding spaces ignored** (:func:`col`), so
   a heading written with a trailing space is still found.
-* **A file is read one row at a time** (:func:`stream`), because a download
+* **A log is read one row at a time** (:func:`open_log`), because a download
   at its limit is tens of megabytes and a reader needs only its totals.
-* **A file may carry a byte-order mark**, which ``utf-8-sig`` removes.
+* **Each file is checked as it is read** (:mod:`._table`). A reader that has
+  read the rows looks at the reading's ``problem`` before it uses the totals.
 
 The readers name their exports in ``input:`` and in ``settings:``. A setting
 naming a file may be a single path, a list of paths, or a pattern
@@ -27,20 +28,23 @@ paths are (:func:`paths`, :func:`newest`).
 
 from __future__ import annotations
 
-import csv
-from collections.abc import Iterator
+import re
 from pathlib import Path
 from typing import Any
 
 from ..model import CryptoAsset
 from ..plugins import Context
+from . import _table
 
-#: Row counts a download stops on rather than a number of events: Microsoft's
-#: two documented limits per file, and the other round numbers an export, a
-#: filter or a paging script commonly stops on. A file holding exactly one of
-#: these is read as having hit a limit.
-EXPORT_CEILINGS = (1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
-                   1_000_000)
+#: Where Microsoft gives the limits per file (read 2026-12-09).
+DOWNLOAD_URL = ("https://learn.microsoft.com/en-us/entra/identity/monitoring-health/"
+                "howto-download-logs")
+_PERIOD = "puts in one download, so it may not cover the whole period asked for"
+_PAST = "Download the log in periods short enough to stay under the limit."
+SIGNIN_LIMITS = (_table.Limit(100_000, f"the most sign-in records Microsoft {_PERIOD}",
+                              DOWNLOAD_URL, _PAST),)
+AUDIT_LIMITS = (_table.Limit(250_000, f"the most audit records Microsoft {_PERIOD}",
+                             DOWNLOAD_URL, _PAST),)
 
 #: The two client types Microsoft's Conditional Access *client apps* condition
 #: counts as modern authentication ("Browser" and "Mobile apps and desktop
@@ -68,29 +72,41 @@ def col(row: dict, name: str) -> str:
     return ""
 
 
-def stream(path: Path) -> Iterator[dict]:
-    """The file's rows, one at a time."""
-    with path.open(newline="", encoding="utf-8-sig") as fh:
-        yield from csv.DictReader(fh)
+_ISO = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}|$)")
 
 
-def is_ceiling(rows: int) -> bool:
-    """Whether a file's row count is a limit it stopped on (:data:`EXPORT_CEILINGS`)."""
-    return rows in EXPORT_CEILINGS
+def moment(text: str) -> str:
+    """A log's date and time as written, or "" when it is not year first.
+
+    The readers compare these as text, which orders them only when the year,
+    month and day come in that order.
+    """
+    return text if _ISO.match(text) else ""
+
+
+def open_log(path: Path | None, spec: _table.ReadSpec) -> _table.Reading:
+    """One of the admin centre's files, or an export in its columns, ready to be read row by row."""
+    return _table.open_checked(path, spec, date=moment, key=str.strip)
+
+
+def read_rows(path: Path | None, spec: _table.ReadSpec) -> _table.Reading:
+    """The same, read whole."""
+    return _table.read_checked(path, spec, date=moment, key=str.strip)
 
 
 def _expand(ctx: Context, value: str) -> list[Path]:
     path = ctx.inbox_path(value)
     if any(ch in path.name for ch in "*?["):
-        return sorted(path.parent.glob(path.name)) if path.parent.is_dir() else []
+        return (sorted(path.parent.glob(path.name)) if path.parent.is_dir() else []) or [path]
     return [path]
 
 
 def paths(ctx: Context, key: str) -> list[Path]:
     """Every file the setting ``key`` names: a path, a pattern, or a list of either.
 
-    A pattern is expanded in name order. A path that does not exist is
-    returned as it is, so the reader can say it was named and not found.
+    A pattern is expanded in name order. A path that does not exist, or a
+    pattern that matches nothing, is returned as it is, so the reader can say
+    it was named and not found.
     """
     value: Any = (ctx.settings or {}).get(key)
     if not value:

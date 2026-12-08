@@ -634,3 +634,45 @@ def test_an_observation_without_a_manifest_says_so_and_still_completes(workspace
     assert not [a for a in result.assets if a.source == "software_support"]
     assert result.summary["plugins"]["software_support"]["status"] == "ran"
     assert any("software census manifest" in g for g in result.summary["gaps"])
+
+
+NAMES = {"census": "census.csv", "support": "census-support.csv",
+         "products_output": "vuln-products.csv", "kev_output": "vuln-catalogue.csv"}
+
+
+@pytest.mark.parametrize(("key", "fields"), [
+    (k, (g,) if isinstance(g, str) else g) for k, spec in ss.READS.items()
+    for g in (*spec.needed, *spec.optional)])
+def test_a_renamed_column_is_one_gap_that_names_it(tmp_path, key, fields):
+    target = _census_files(tmp_path)
+    path = tmp_path / NAMES[key]
+    head, _, rest = path.read_text(encoding="utf-8").partition("\n")
+    names = [f"new_{h}" if h in fields else h for h in head.strip().split(",")]
+    path.write_text(",".join(names) + "\n" + rest, encoding="utf-8")
+    built, gaps = ss.collect(target, DATASET)
+    assert len(gaps) == 1, gaps
+    assert path.name in gaps[0] and fields[0] in gaps[0]
+    assert bool(built) is (fields in [(g,) if isinstance(g, str) else g
+                                      for g in ss.READS[key].optional])
+
+
+def test_a_count_that_cannot_be_read_is_left_out_and_said(tmp_path):
+    target = _census_files(tmp_path)
+    path = tmp_path / "vuln-products.csv"
+    path.write_text(path.read_text(encoding="utf-8").replace("Gasket,1.0,3,", "Gasket,1.0,some,"),
+                    encoding="utf-8")
+    built, gaps = ss.collect(target, DATASET)
+    assert len(gaps) == 1 and "1 cell under hosts_open does not hold a number" in gaps[0]
+    assert "Gasket 1.0" not in {a.name for a in built}
+
+
+def test_no_exploited_defect_is_an_answer_and_an_empty_census_is_not(tmp_path):
+    target = _census_files(tmp_path)
+    for name, columns in (("vuln-products.csv", ss.PRODUCT_COLUMNS),
+                          ("vuln-catalogue.csv", ss.CATALOGUE_COLUMNS)):
+        _write(tmp_path, name, columns, [])
+    built, gaps = ss.collect(target, DATASET)
+    assert built and gaps == []
+    _write(tmp_path, "census.csv", ss.CENSUS_COLUMNS, [])
+    built, gaps = ss.collect(target, DATASET)
+    assert built == [] and "census.csv holds no rows" in gaps[0]

@@ -752,9 +752,11 @@ class Host:
             self._file(p.name, _invalid_gap(p.name, p.kind, bad, len(out.records) - mappings,
                                           problems))
         if not out.records:
-            # A general plug-in says for itself what an empty result means, and
-            # a step that returned a gap of its own has already said it.
-            if p.kind != plugin_kinds.GENERAL and not out.gaps:
+            # A step that returned a gap has already said what an empty result means. A general
+            # plug-in may also say it in its summary, and need not when it was given no input.
+            silent = not out.gaps and (p.kind != plugin_kinds.GENERAL
+                                       or (bool(rec.input) and not out.summary))
+            if silent:
                 self._file(p.name, plugin_kinds.scope_gap(p.name, p.kind, rec.input or "its input"))
             return []
         # Without date_rows, takestock supplies no date: a row is dated only

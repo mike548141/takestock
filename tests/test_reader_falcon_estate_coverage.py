@@ -125,7 +125,9 @@ def test_the_rows_and_gaps(tmp_path):
     assert cov.extra["sensor_managed"] == "5" and cov.extra["unmanaged"] == "5"
     assert cov.extra["coverage_share"] == "0.500"
     assert cov.extra["unattributed_vendor_rows"] == "3"
-    assert len(out.gaps) == 1 and coverage.kind_of(out.gaps[0]) == coverage.EXTENT_UNKNOWN
+    assert [coverage.kind_of(g) for g in out.gaps] == [coverage.EXTENT_UNKNOWN,
+                                                       coverage.NOT_MEASURED]
+    assert "hb.csv" in out.gaps[1] and "1 cell under _count" in out.gaps[1]
 
     vendors = rows["Discovered device vendors"]
     assert vendors.extra["vendor_example"] == "4" and vendors.extra["vendor_sample"] == "2"
@@ -185,9 +187,30 @@ def test_without_settings_nothing_is_guessed(tmp_path):
     assert rows["Asset criticality assignment"].flags == []
     # The main host list carries the mode column, so it is read from there.
     assert rows["Sensor reduced-functionality mode"].flags == ["sensor-rfm:2"]
-    # No discovered list: no coverage ratio; the heartbeat and unsupported lists are gaps.
+    # No discovered list: no coverage ratio, and it, the heartbeats and the unsupported
+    # list are gaps.
     assert "Estate coverage" not in rows
-    assert [coverage.kind_of(g) for g in out.gaps] == [coverage.NOT_COLLECTED] * 2
+    assert [coverage.kind_of(g) for g in out.gaps] == [coverage.NOT_COLLECTED] * 3
+
+
+def test_without_a_host_list_no_share_is_given(tmp_path):
+    out = reader.step(_ctx(reader.PLUGIN, None, {"discovered": str(_discovered(tmp_path))}))
+    assert [r.name for r in out.records] == ["Discovered device vendors"]
+    assert out.gaps[0].startswith("no CrowdStrike Falcon host list (`input:`) was read")
+
+
+def test_a_row_about_a_column_the_file_lacks_is_not_written(tmp_path):
+    hosts = _export(tmp_path / "hosts.csv", ("hostname", "device_id"),
+                    [{"hostname": "ws-01", "device_id": "aid-01"}])
+    unsupported = _export(tmp_path / "unsupported.csv", ("name", "manufacturer"),
+                          [{"name": "cam-01", "manufacturer": "Example Ltd"}])
+    out = reader.step(_ctx(reader.PLUGIN, hosts, {
+        "environment": WORDS, "unsupported": str(unsupported), "unreviewed": "pending"}))
+    rows = by_name(out.records)
+    assert list(rows) == ["Discovered devices that cannot take the sensor"]
+    assert "reviewed" not in rows["Discovered devices that cannot take the sensor"].notes
+    [said] = [g for g in out.gaps if "hosts.csv" in g]
+    assert "agent_version" in said and "host_groups" in said
 
 
 def test_a_named_rfm_list_and_other_headings(tmp_path):

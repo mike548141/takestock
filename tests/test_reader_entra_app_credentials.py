@@ -133,6 +133,14 @@ def test_a_date_format_setting(tmp_path):
     assert "2 application credential date(s)" in result.gaps[1]
 
 
+def test_an_application_is_not_called_bare_when_the_credentials_were_not_read(tmp_path):
+    _, settings = _files(tmp_path)
+    out = eac.step(ctx(eac.PLUGIN, tmp_path / "missing.csv", settings))
+    assert out.records == []
+    [said] = out.gaps
+    assert "missing.csv was named and not found" in said
+
+
 def test_nothing_given():
     result = eac.step(ctx(eac.PLUGIN, None))
     assert result.records == [] and "no input was given" in result.gaps[0]

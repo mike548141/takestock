@@ -1011,6 +1011,37 @@ and records in its own coverage gap that no export was read. A profile that
 names an input which does not exist gets takestock's general gap for a
 missing input instead.
 
+#### When an export is not whole
+
+Each reader declares what its files must hold (`READS` in its module) and
+checks every file as it reads it. What it did not read is a coverage gap that
+says what that means for the answer and what to do. The *Coverage gaps* lists
+below add only what is particular to a reader.
+
+| What is wrong with the file | What the reader does |
+|---|---|
+| It is absent, empty or not text, has headings and no rows (unless none is a plain answer), or lacks a column the answer would be wrong without, or that column holds nothing readable in any row | The file is not read: one gap, naming the missing columns and the headings it does have |
+| Its last row stops part-way, or a quoted cell is never closed | It is read up to there, and one gap says it stops short |
+| Its row count is exactly a limit in the table below | It is read, and one gap says it may be short. A whole answer can have that many rows, so it is never said to be short |
+| Some rows lack a needed cell, have more values than there are headings, or do not say what they are about | Those rows are left out and counted in one gap |
+| Some counts, numbers or dates cannot be read | The row is kept and the value is in no total; the same gap says how many there were. A count is never taken as 0 or 1 |
+| It lacks a column that only makes the answer thinner | It is read, and one gap says what is then not known |
+
+Where a column is there under another heading, and the reader takes `settings:
+columns:`, name the heading there.
+
+| Export | Rows it may stop on | Published by |
+|---|---|---|
+| CrowdStrike Falcon LogScale query | 200 and 200,000 (`sort()` and `table()`); 20,000 and 1,000,000 (`groupBy()`) | LogScale documentation: [`sort()`](https://library.humio.com/crowdstrike-query-language/functions-sort.html), [`groupBy()`](https://library.humio.com/crowdstrike-query-language/functions-groupby.html) |
+| Microsoft Entra sign-in log, audit log | 100,000; 250,000 | [How to download logs in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-download-logs) |
+| Azure Resource Graph | 1,000 (a query's default); 55,000 (the portal's CSV) | [Work with large data sets](https://learn.microsoft.com/en-us/azure/governance/resource-graph/concepts/work-with-data) |
+| Microsoft Graph group members, per group | 100; 999 | [List group members](https://learn.microsoft.com/en-us/graph/api/group-list-members) |
+| PRTG table | 500; 50,000 | PRTG's manual, cited in `prtg_sensors`' section |
+
+The Microsoft and LogScale pages were read on 9 December 2026, New Zealand
+time. No published limit is known to the readers for any other export, so its
+row count says nothing about whether it is whole.
+
 ### `sbom`
 
 **Reads** CycloneDX software bills of materials in JSON
@@ -1066,10 +1097,11 @@ components across them.
 file's modification date. The scope row summarises what was read and is
 undated.
 
-**Coverage gaps.** A file that is not JSON or not CycloneDX; a folder with
-no `.json` file; and, whenever at least one was read, the applications with
-no bill of materials here, because each one describes only the software it
-was made from.
+**Coverage gaps.** A file that is not JSON or not CycloneDX, or that lists no
+component or none with a name; components with no name, which are left out; a
+folder with no `.json` file; and, whenever at least one was read, the
+applications with no bill of materials here, because each one describes only
+the software it was made from.
 
 **Cannot see.** What the running application does: a listed library may
 never be called, and a feature may be off. Components no class matches,
@@ -1156,8 +1188,8 @@ verdict `unknown`. Key custody is a flag, never a verdict:
 **Dates.** The export carries no date, so each row is dated by the file's
 modification date.
 
-**Coverage gaps.** No input given, a file that cannot be read as CSV, or a
-file with no rows: one gap saying no export was read.
+**Coverage gaps.** No input given, or a file that is not read: one gap saying
+no export was read.
 
 **Cannot see.** Column encryption, which these views do not report; how the
 keystore itself is protected; backups, exports and archived redo kept
@@ -1217,8 +1249,8 @@ or `key-custody:<name>` for any other value.
 **Dates.** The settings carry no date, so each row is dated by the file's
 modification date.
 
-**Coverage gaps.** No input given, a file that cannot be read as CSV, or a
-file with no rows: one gap saying no export was read.
+**Coverage gaps.** No input given, or a file that is not read: one gap saying
+no export was read.
 
 **Cannot see.** Hardware encryption done by a tape drive; encryption of data
 on its way to the backup; whether copies are immutable; and any policy or
@@ -1439,9 +1471,9 @@ plugins:
 **Dates.** The export carries no date, so each row is dated by the file's
 modification date.
 
-**Coverage gaps.** No input given, a file that cannot be read as CSV, or a
-file with no rows, unless the named list exports answer it: one gap saying
-no export was read.
+**Coverage gaps.** No input given: one gap saying no export was read, unless
+the named list exports answer it. An export that is named and not read is a gap
+either way.
 
 **Cannot see.** Encryption done by a storage array or by the disks beneath a
 datastore; whether vMotion traffic or memory is encrypted; how the key
@@ -1489,7 +1521,9 @@ here, with a shorter scope row.
 say it describes the estate as it was then.
 
 **Coverage gaps.** A folder with no workbook, or a workbook that cannot be
-opened or has no `vInfo` rows. With no input, nothing is written: an
+opened, has no `vInfo` rows or lacks a `vInfo` column the rows rest on; a
+workbook whose `vHost` sheet is not read, whose hosts are then said to be
+missing from the counts. With no input, nothing is written: an
 inventory answers no cryptographic question by itself.
 
 **Cannot see.** Encryption of any kind; what runs inside a guest; and any
@@ -1591,11 +1625,19 @@ prefix,maker,array
 **Dates.** The exports carry no date, so every row is dated by the oldest
 file's modification date, and certificate expiry is counted from that date.
 
-**Coverage gaps.** An export that cannot be read; a lifecycle table or maker
-table named in `settings:` that cannot be read; a maker table without the
-`prefix` and `maker` columns; maker table rows that cannot be used;
-datastores on disks inside hosts. With no
-input, or none of the three lists in the folder, nothing is written.
+**Sites.** A list that is in the folder for one site and not for another is a
+coverage gap. `settings: sites:` names the sites there should be, as the file
+names write them, so a site with no file at all is a gap too:
+
+```yaml
+    settings: {sites: [north, south]}
+```
+
+**Coverage gaps.** An export that is not read; a list missing for a site; a
+lifecycle table or maker table named in `settings:` that cannot be read; a
+maker table without the `prefix` and `maker` columns; maker table rows that
+cannot be used; datastores on disks inside hosts. With no input, or none of the
+three lists in the folder and no `sites:`, nothing is written.
 
 **Cannot see.** The key provider setting itself; which datastore holds which
 machine's disks; whether any storage encrypts; anything inside a guest; and a
@@ -1699,9 +1741,10 @@ names another table.
 **Dates.** The exports carry no date, so every row is dated by the oldest
 file's modification date.
 
-**Coverage gaps.** Files missing for a cluster; files not read in full; a
-lifecycle table named in `settings:` that cannot be read. With no input, or no
-export files in the folder, nothing is written.
+**Coverage gaps.** Files missing for a cluster; files not read in full; a node
+table without a node that pods run on, which may be short; a lifecycle table
+named in `settings:` that cannot be read. With no input, or no export files in
+the folder, nothing is written.
 
 **Cannot see.** What runs inside a container, the contents of an image and
 its known vulnerabilities, network policy, secrets, and any cluster no file
@@ -1830,10 +1873,8 @@ roles and application credentials. Four read the activity logs the Microsoft
 Entra admin centre downloads as CSV (Monitoring & health → Sign-in logs, or
 Audit logs → Download; Microsoft's *How to download logs in Microsoft Entra
 ID*). A download holds up to 100,000 sign-in records or 250,000 audit
-records; a file holding exactly one of the round counts the readers know
-(1,000, 5,000, 10,000, 25,000, 50,000, 100,000, 250,000, 500,000 or
-1,000,000) is read as cut short at a limit, and every row and scope row says
-so. Two read CSV exports written with Microsoft Graph PowerShell, in the
+records; a file holding exactly that many may be short, and its rows and scope
+row say so. Two read CSV exports written with Microsoft Graph PowerShell, in the
 columns below.
 
 Every reader is `general` and has no default input. With none given it still
@@ -1957,10 +1998,10 @@ legacy clients do not support multifactor authentication, which NZISM v3.9
 | `policy_gap_min_share` | 0.05 | …or at this share of its own sign-ins… |
 | `policy_gap_share_floor` | 5 | …with at least this many behind the share |
 
-**Coverage gaps.** No log read; no role exports read; the earliest download
-cut short at a limit (how long a role has gone unused before it is not
-known); accounts named like administrators that hold no directory role
-(roles granted outside the directory's role list are not read).
+**Coverage gaps.** No log read; no role exports read; downloads that may be
+short, and whether the earliest is one of them (how long a role has gone unused
+before it is not known); accounts named like administrators that hold no
+directory role (roles granted outside the directory's role list are not read).
 
 **Cannot see.** Non-interactive, application and managed identity sign-ins
 (`entra_workload_signins`); Azure resource, Intune and per-application
@@ -2053,7 +2094,7 @@ for a row. `failure_material_share` (default 0.01): the share of the download
 that makes a group naming nobody `weak`.
 
 **Coverage gaps.** No audit log; no unfiltered log beside the filtered one;
-role history cut short by a download limit; the largest repeating failure
+role history that a download limit may have cut short; the largest repeating failure
 starting before the first day read; unclassified activity names.
 
 ### `entra_privileged_groups`
@@ -2093,7 +2134,7 @@ Administrator; the largest group; nested groups; guest accounts (`#EXT#`).
 
 **Coverage gaps.** No membership export; no role exports; rows with no
 account state; nested groups; a group whose member count is a page size a
-directory query stops on (99, 100, 199, 200, 499, 500, 999 or 1,000).
+directory query stops on (100 or 999).
 
 ### `entra_app_credentials`
 
@@ -2261,9 +2302,11 @@ one, the file's modification date; the scope row states both, each labelled,
 and each row's `collected_at` is the modification date. Off for the
 organisation is `acceptable`.
 
-**Coverage gaps.** No mailbox file read; the organisation file not read;
-mailbox SMTP overrides not in the file; the organisation-level Exchange Web
-Services switch; which clients use these protocols (the sign-in logs').
+**Coverage gaps.** No mailbox file read; the organisation file not read; a
+policy file that is named and not read, which leaves authenticated SMTP
+`unknown`; mailbox SMTP overrides not in the file; the organisation-level
+Exchange Web Services switch; which clients use these protocols (the sign-in
+logs').
 
 ### `exo_connector_messages`
 
@@ -2297,7 +2340,8 @@ counterparty as a government organisation, for SGE-ITLS-01 (default
 The count is a lower bound: a government organisation mailing from another
 domain is missed.
 
-**Coverage gaps.** No export read.
+**Coverage gaps.** No export read; messages with no direction or TLS version,
+which are left out.
 
 ### `exo_outbound_protection`
 
@@ -2662,9 +2706,9 @@ so an export from a query of your own is read as it is:
       columns: {count: events}    # field: heading
 ```
 
-Headings match ignoring case, spaces and hyphens. A blank or unreadable count
-is read as 1, since a grouped row stands for one event or more. Machines are
-counted and never named in a row.
+Headings match ignoring case, spaces and hyphens. The events of a row
+whose count is blank or cannot be read are in no total, and a coverage gap says
+how many rows that is. Machines are counted and never named in a row.
 
 Where each event and field name comes from (read on 4 November 2026, New
 Zealand time):
@@ -2886,7 +2930,7 @@ is the profile's choice: the commented line above does so.
 No row is graded: the event records what a client asked for, not what was
 agreed. **`distribution`** says whether the export holds every machine that
 produced the event or a selection. **`platforms`** names any CSV with one row
-per machine and its operating system: `os_column` (required), `host_column`
+per machine and its operating system: `os_column` (default `os_version`), `host_column`
 (a heading or a list tried in order, default the `machine` heading); names
 are matched ignoring case, in full or by a dotted name's first label, and the
 scope row gives the machines' operating systems. It matches on the machine
@@ -2896,8 +2940,9 @@ machine name it is keyed by `aid`, which matches a platform export only if
 `host_column` names a column of agent IDs. Each file setting may be a
 path, a list or a pattern; the last match in name order is read.
 
-**Coverage gaps.** No export read; and, while `version_names` is not set, one
-gap saying the versions are unnamed, with where a mapping is published.
+**Coverage gaps.** No export read; a version value the reader cannot place; and,
+while `version_names` is not set, one gap saying the versions are unnamed, with
+where a mapping is published.
 **Cannot see:** what the server chose; handshakes the sensor did not record.
 
 ### `falcon`
@@ -3066,10 +3111,10 @@ only the field of the row's own address family.
 **Machine types.** Where every `host_types` export gives a sensor the same
 type, compared ignoring case, and it differs from `hosts`, theirs is kept.
 
-**Coverage gaps.** No listener export; one cut short (its row count equals
-`row_limit`, or is a whole multiple of 10,000 at or above it); rows with no
-readable address; no address family; IPv4 rows only; no accept export, one
-cut short, or one with no machine column; machines in `hosts` with no
+**Coverage gaps.** No listener export; one that may be short (its row count
+equals `row_limit`, or is a whole multiple of 10,000 at or above it); rows with
+no readable address; no address family; IPv4 rows only; no accept export, one
+that may be short, or one with no machine column; machines in `hosts` with no
 listener row; and, optional, no `hosts` export.
 
 **Cannot see.** A listener bound to loopback only, where the sensors do not
@@ -3194,8 +3239,8 @@ column filled and blank (`installs_with_usage_data`,
 `installs_never_used`); a blank is read as no recorded use, which no public
 source confirms. An export without the column counts neither. **Cannot
 see:** software the register does not list; a library compiled into another
-program; what any service using it negotiates. **Coverage gap:** no export
-read, or a register that cannot be read.
+program; what any service using it negotiates. **Coverage gaps:** no export
+read; a register that cannot be read, or rows of it left out.
 
 ### `falcon_vulnerabilities`
 
@@ -3425,8 +3470,8 @@ plugins:
 The event and its `DomainName` field are named by the FLTR core package's
 query *DNS Events - Java Generating DNS Requests* in CrowdStrike's community
 repository (`#event_simpleName=DnsRequest DomainName!="wpad"`), read on 29
-November 2026, New Zealand time. A blank or unreadable count is read as 0
-lookups, and the name is still counted. `groupBy()` names its count `_count`
+November 2026, New Zealand time. A name whose count is blank or cannot be
+read is still counted, and its lookups are in no total. `groupBy()` names its count `_count`
 (the LogScale documentation, cited above for the traffic readers).
 
 **How a name is placed.** A single label, or a name with an ending
@@ -3978,13 +4023,13 @@ it down a remediation queue. Group names are what the console's operators
 chose, so the label is inferred, never reported. With no words named there
 is no environment row and no label.
 
-**Coverage gaps.** Neither the host list nor the discovered list read; the
-discovered assets that carry no sensor (`extent-unknown`), when there are
-any; and each of `rfm`, `heartbeats` and `unsupported` not read. **Cannot
-see.** Inside any machine without the sensor; what a sensor still does in
-reduced functionality mode; which discovered devices belong to the
-organisation; the heartbeat query's start (the file holds each sensor's
-latest heartbeat only).
+**Coverage gaps.** The host list, the discovered list or both not read, since
+`Estate coverage` needs both and is then not written; the discovered assets
+that carry no sensor (`extent-unknown`), when there are any; and each of `rfm`,
+`heartbeats` and `unsupported` not read. **Cannot see.** Inside any machine
+without the sensor; what a sensor still does in reduced functionality mode;
+which discovered devices belong to the organisation; the heartbeat query's
+start (the file holds each sensor's latest heartbeat only).
 
 ### `falcon_environment`
 
@@ -4313,10 +4358,10 @@ hand-kept source makes is *superseded*, and carries no support finding, where th
 named measuring sources have census rows for the measured product and none of
 their support rows grades to the declared line.
 
-**Gaps.** No manifest, or an output it names that cannot be read, is one
+**Gaps.** No manifest, or an output it names that is not read, is one
 `not-collected` gap and no rows. A lifecycle table named by `settings:` that is
 missing, is not valid YAML or is not a mapping is one `could-not-test` gap and no
-rows. A malformed number is read as zero.
+rows. A number that cannot be read is in no population.
 Census rows whose source starts `observation-` restate an earlier run and are
 ignored.
 

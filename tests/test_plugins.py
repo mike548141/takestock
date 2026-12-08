@@ -809,6 +809,19 @@ def test_an_empty_general_result_is_not_a_gap_by_itself(workspace, monkeypatch):
     assert not _gaps(result, "`quiet`")
 
 
+@pytest.mark.parametrize(("out", "gaps"), [
+    (StepResult(), 1), (StepResult(summary={"devices": 0}), 0), (StepResult(gaps=["none held"]), 0)])
+def test_a_general_plugin_given_an_input_says_what_it_found_or_the_host_does(
+        workspace, monkeypatch, out, gaps):
+    (workspace / "inbox" / "audit.csv").write_text("device,ok\n")
+    _install(monkeypatch, _plugin("quiet", kind=plugin_kinds.GENERAL, input="inbox/audit.csv",
+                                  step=lambda ctx: out))
+    result = _observe(_target("quiet"))
+    said = _gaps(result, "returned no records, so nothing from it is measured")
+    assert len(said) == gaps
+    assert all("audit.csv" in g for g in said)
+
+
 def test_general_is_a_kind_with_no_record_schema():
     assert plugin_kinds.GENERAL in plugin_kinds.kinds()
     assert plugin_kinds.GENERAL not in plugin_kinds.row_kinds()

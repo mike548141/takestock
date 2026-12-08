@@ -12,6 +12,7 @@ format; nothing here was captured.
 from __future__ import annotations
 
 import csv
+import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -57,6 +58,13 @@ def ctx(plugin: Plugin, path: Path | None, settings: dict | None = None) -> Cont
                    ref_time=REF_TIME, raw_dir=Path("."),
                    policy=Policy(config.load_baseline()), baseline={}, dictionary={},
                    port_table={}, collected_on="2030-06-30")
+
+
+def stop_at(monkeypatch, module, name: str, rows: int) -> None:
+    """Give the reader's file ``name`` a download limit of ``rows``, so a small file can reach it."""
+    spec = module.READS[name]
+    monkeypatch.setitem(module.READS, name, dataclasses.replace(
+        spec, limits=(dataclasses.replace(spec.limits[0], rows=rows),)))
 
 
 def by_name(rows: list) -> dict:

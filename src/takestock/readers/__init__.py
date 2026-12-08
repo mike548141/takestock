@@ -14,8 +14,11 @@ as well is not run by name: the profile must say which one it means (see
 ``docs/PLUGINS.md``).
 
 To add a reader: its module here, with a ``PLUGIN``; the module named in
-:data:`MODULES`; its section in ``docs/COLLECTORS.md``; tests on synthetic
-fixtures.
+:data:`MODULES`; what each of its files must hold, in the module's ``READS``,
+and each file read against it (:mod:`takestock.readers._table`); its section in
+``docs/COLLECTORS.md``; tests on synthetic fixtures, and a case in
+``tests/test_readers_declare_what_they_read.py``, which fails for a reader that
+opens a file and declares nothing.
 """
 
 from __future__ import annotations

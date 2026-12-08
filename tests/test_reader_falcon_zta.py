@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from entra_helpers import by_name, ctx, write
 
 from takestock import coverage
@@ -160,3 +161,44 @@ def test_an_unreadable_file_is_the_not_collected_gap(tmp_path):
     path.write_text("this is not json\n", encoding="utf-8")
     out = _run(path)
     assert out.records == [] and coverage.kind_of(out.gaps[0]) == coverage.NOT_COLLECTED
+
+
+def _renamed(event: dict, name: str) -> dict:
+    return {(f"new_{k}" if k == name else k): v for k, v in event.items()}
+
+
+@pytest.mark.parametrize(("change", "said"), [
+    (lambda e: _renamed(e, "assessments"), "z.json has no assessments property"),
+    (lambda e: _renamed(e, "hostname"), "z.json has no hostname property"),
+    (lambda e: {**e, "assessments": _renamed(e["assessments"], "hvci_enabled")},
+     "z.json has no assessments.hvci_enabled property"),
+])
+def test_a_property_no_machine_carries_is_one_gap(tmp_path, change, said):
+    events = [_event(f"aid-{n}", f"pc-{n}", ALL_YES) for n in range(3)]
+    assert _run(_export(tmp_path / "z.json", [_raw(e, 1) for e in events])).gaps == []
+    out = _run(_export(tmp_path / "z.json", [_raw(change(e), 1) for e in events]))
+    assert len(out.gaps) == 1 and said in out.gaps[0]
+
+
+def test_an_item_some_machine_carries_is_not_missing(tmp_path):
+    fewer = {k: v for k, v in ALL_YES.items() if k != "hvci_enabled"}
+    out = _run(_export(tmp_path / "z.json", [_raw(_event("aid-1", "alpha", ALL_YES), 1),
+                                             _raw(_event("aid-2", "bravo", fewer), 1)]))
+    assert out.gaps == []
+
+
+@pytest.mark.parametrize("text", ["", "[]", '[{"aid": "aid-1"', '[{"aid": "aid-1"}]'])
+def test_a_file_with_no_event_in_it_is_one_gap_that_names_it(tmp_path, text):
+    path = tmp_path / "z.json"
+    path.write_text(text, encoding="utf-8")
+    out = _run(path)
+    assert out.records == [] and len(out.gaps) == 1 and "z.json" in out.gaps[0]
+    assert coverage.kind_of(out.gaps[0]) == coverage.NOT_COLLECTED
+
+
+def test_an_export_that_stops_on_a_limit_may_be_short(tmp_path):
+    stop = reader.READS["assessments"].limits[0].rows
+    rows = [_raw(_event("aid-1", "alpha", ALL_YES), n) for n in range(stop)]
+    out = _run(_export(tmp_path / "z.json", rows))
+    assert len(out.gaps) == 1 and "z.json may be short" in out.gaps[0]
+    assert _run(_export(tmp_path / "z.json", rows[1:])).gaps == []

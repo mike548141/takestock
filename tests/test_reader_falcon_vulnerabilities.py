@@ -182,8 +182,9 @@ def test_unset_criticality_is_a_gap(tmp_path):
 
 def test_other_headings_and_words_are_settings(tmp_path):
     path = _export(tmp_path / "v.csv", [
-        {"Machine": "hostq-1", "State": "Again", "Package": "openssl", "Id": "CVE-2030-X6A"},
-    ], ("Machine", "State", "Package", "Id"))
+        {"Machine": "hostq-1", "State": "Again", "Package": "openssl", "Id": "CVE-2030-X6A",
+         "host_info.os_version": "Exampix 9"},
+    ], ("Machine", "State", "Package", "Id", *COLUMNS))
     settings = {"columns": {"machine": "Machine", "status": "State", "product": "Package",
                             "cve": "Id"},
                 "open_statuses": ["again"]}

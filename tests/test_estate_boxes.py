@@ -803,11 +803,14 @@ def test_a_machine_with_no_state_is_not_called_off():
 
 def test_warnings_name_what_was_not_read_or_not_drawn(tmp_path):
     lists = {**_lists({"A": [_vm("web")]}, {"A": [_row("h1", Version="1.0.0", Model="Abacus 1")]}),
-             "unreadable": ["vms B.csv (no heading)"]}
+             "unreadable": ["vms B.csv is empty: it has no heading row"],
+             "gaps": ["the host list hosts A.csv has no Model column"]}
     out = estate_boxes.compose(lists, _export(tmp_path, "stray", nodes=("n1",)), {
         "sites": {"A": "a", "Aa": "a"},
         "openshift": {"clusters": [{"prefix": "none-", "id": "none", "exprot": "stray"}]}})
-    for text in ("vms B.csv (no heading) could not be read", "site 'Aa', but no list",
+    for text in ("Nothing in one vSphere list export is drawn: vms B.csv is empty",
+                 "list export is drawn: the host list hosts A.csv has no Model column",
+                 "site 'Aa', but no list",
                  "labelled 'stray' was read, but no declared cluster names it",
                  "none is not drawn: no machine's name starts with its prefix 'none-'",
                  "none declares 'exprot'", "1 host(s) give ESXi version '1.0.0'",

@@ -70,8 +70,10 @@ plain names of takestock's own. A cell holding ``--`` is read as blank.
   how many were reviewed.
 
 A gap is written for each of ``rfm``, ``heartbeats`` and ``unsupported``
-that is not read, and one when neither the host list nor the discovered
-list is read.
+that is not read, and one when the host list, the discovered list or both
+are not read: the share covered needs both, so ``Estate coverage`` is then
+not written. Each file is checked as it is read (:data:`READS`), and a row
+about a column the file lacks is not written.
 
 **Environments.** ``settings: environment: {production: [...],
 non_production: [...]}`` names the words that mark a host group as
@@ -92,7 +94,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -101,8 +103,9 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
+from . import _falcon_traffic as _ft
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_estate_coverage"
@@ -133,6 +136,55 @@ TABLES: dict[str, dict[str, Any]] = {
     "unsupported": {"name": "name", "manufacturer": "manufacturer",
                     "confidence": "confidence", "review_status": "review_status",
                     "last_seen": "last_seen"},
+}
+
+
+def _epoch_ms(raw: str) -> int | None:
+    """A ``@timestamp`` as milliseconds since 1970 (UTC): integer milliseconds, or ISO 8601."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    try:
+        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+_MACHINE = ("sensor_id", "machine")
+#: What each export must hold (:mod:`._table`). The discovered and unsupported
+#: lists are counted by row, so their needed columns are the ones that show the
+#: file is that list; a list in which no device names its maker is still one.
+READS: dict[str, _table.ReadSpec] = {
+    "hosts": _table.ReadSpec(
+        "CrowdStrike Falcon host list", _table.NO_LIMIT_KNOWN,
+        needed=(_MACHINE,), keys=(_MACHINE,),
+        optional={
+            "sensor_id": "Heartbeats cannot be matched to the machines in the host list.",
+            "sensor_version": "How many sensors are behind the newest version is not known.",
+            "machine_type": "The machines are not counted by type.",
+            "platform": "The machines are not counted by platform.",
+            "criticality": "How many machines have no criticality set is not known.",
+            "groups": "No machine can be placed on one side of the production line."}),
+    "discovered": _table.ReadSpec(
+        "CrowdStrike Falcon discovered asset list", _table.NO_LIMIT_KNOWN,
+        needed=("manufacturer",), may_be_blank=("manufacturer",)),
+    "rfm": _table.ReadSpec(
+        "CrowdStrike Falcon reduced functionality mode list", _table.NO_LIMIT_KNOWN,
+        needed=(_MACHINE, "rfm"), keys=(_MACHINE, "rfm")),
+    "heartbeats": _table.ReadSpec(
+        "CrowdStrike Falcon heartbeat export", _ft.LOGSCALE_LIMITS,
+        needed=("sensor_id", "timestamp"), keys=("sensor_id", "timestamp"),
+        dates=("timestamp",), counts=("count",),
+        optional={"count": "The heartbeats are not totalled."}),
+    "unsupported": _table.ReadSpec(
+        "CrowdStrike Falcon unsupported asset list", _table.NO_LIMIT_KNOWN,
+        needed=("name", "manufacturer"), may_be_blank=("name", "manufacturer"),
+        optional={
+            "confidence": "The devices are not counted by how sure the console is of each.",
+            "review_status": "How many of the devices were reviewed is not known.",
+            "last_seen": "When the devices were last seen is not known."}),
 }
 
 SILENT_DAYS = 7
@@ -341,21 +393,23 @@ def _file(ctx: Context, key: str) -> Path | None:
     return _entra.newest(ctx, key)
 
 
-def _read(path: Path | None) -> tuple[list[dict[str, str]], str]:
-    if path is None:
-        return [], ""
-    return _fi.rows(path)
+def _read(path: Path | None, table: str, heads: Mapping[str, Any],
+          unused: Sequence[str] = ()) -> _table.Reading:
+    """One export, checked; ``unused`` names the optional fields these settings do not read."""
+    spec = READS[table]
+    if unused:
+        spec = replace(spec, optional={k: v for k, v in spec.optional.items() if k not in unused})
+    return _table.read_checked(path, spec, heads[table], date=_epoch_ms)
 
 
-def _named(label: str, path: Path | None) -> str:
-    return _fi.source_name(label, file_mtime_date(path) if path is not None else None)
-
-
-def _gap_missing(why: str) -> coverage.Gap:
+def _gap_missing(hosts: _table.Reading, disc: _table.Reading) -> coverage.Gap:
+    lists = [name for name, reading in (("host list (`input:`)", hosts),
+                                        ("discovered asset list (`settings: discovered:`)", disc))
+             if not reading.rows]
+    why = "; ".join(e for e in (hosts.problem, disc.problem) if e)
     return coverage.gap(
         coverage.NOT_COLLECTED,
-        "no CrowdStrike Falcon host list (`input:`) or discovered asset list "
-        "(`settings: discovered:`) was read" + (f" ({why})" if why else "")
+        f"no CrowdStrike Falcon {' or '.join(lists)} was read" + (f" ({why})" if why else "")
         + ": how many assets exist against how many carry the sensor",
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("Without the pair, every coverage figure is a count of the machines that "
@@ -376,19 +430,6 @@ def _gap_optional(what: str, setting: str, why: str, impact: str, harvest: str) 
 
 def _version_key(version: str) -> tuple:
     return tuple(int(p) if p.isdigit() else -1 for p in version.split("."))
-
-
-def _epoch_ms(raw: str) -> int | None:
-    """A ``@timestamp`` as milliseconds since 1970 (UTC): integer milliseconds, or ISO 8601."""
-    s = (raw or "").strip()
-    if not s:
-        return None
-    if s.isdigit():
-        return int(s)
-    try:
-        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
-    except ValueError:
-        return None
 
 
 def _day(ms: int) -> str:
@@ -417,12 +458,15 @@ def read(ctx: Context) -> tuple[list[CryptoAsset], list]:
     h = heads["hosts"]
     hosts_path = ctx.input
     disc_path = _file(ctx, "discovered")
-    hosts, hosts_err = _read(hosts_path)
-    disc, disc_err = _read(disc_path)
+    words = environment_words(s)
+    host_list = _read(hosts_path, "hosts", heads, () if words.any else ("groups",))
+    discovered = _read(disc_path, "discovered", heads)
+    hosts, disc = host_list.rows, discovered.rows
     assets: list[CryptoAsset] = []
-    gaps: list = []
+    gaps: list = [*host_list.gaps(), *discovered.gaps()]
+    if not hosts or not disc:
+        gaps.append(_gap_missing(host_list, discovered))
     if not hosts and not disc:
-        gaps.append(_gap_missing("; ".join(e for e in (hosts_err, disc_err) if e)))
         return assets, gaps
 
     main_path = hosts_path if hosts else disc_path
@@ -445,7 +489,7 @@ def read(ctx: Context) -> tuple[list[CryptoAsset], list]:
     vendors = dict(sorted(vendors.items(), key=lambda kv: (-kv[1], kv[0])))
 
     # 1 · discovered against sensored
-    if total:
+    if total and hosts:
         share = managed / total
         unmanaged = total - managed
         assets.append(_row(
@@ -506,16 +550,17 @@ def read(ctx: Context) -> tuple[list[CryptoAsset], list]:
                     tally[value] = tally.get(value, 0) + 1
         newest = max(versions, key=_version_key, default="")
         behind = sum(n for v, n in versions.items() if v != newest)
-        assets.append(_row(
-            "Sensor version spread", roles.sensor_version_spread(), source_name, when,
-            [f"{VERSIONS_FLAG}{len(versions)}"], managed,
-            (f"{managed:,} sensors run {len(versions)} distinct versions, and {behind:,} are "
-             "not on the newest version present. This is the measuring instrument's own "
-             "currency, not a cryptographic finding; it bears on how far the other readings "
-             "can be trusted."),
-            {"versions": str(len(versions)), "newest": newest, "not_newest": str(behind),
-             **{f"type_{_key(k)}": str(v) for k, v in types.items()},
-             **{f"platform_{k.lower()}": str(v) for k, v in platforms.items()}}))
+        if versions:
+            assets.append(_row(
+                "Sensor version spread", roles.sensor_version_spread(), source_name, when,
+                [f"{VERSIONS_FLAG}{len(versions)}"], managed,
+                (f"{managed:,} sensors run {len(versions)} distinct versions, and {behind:,} are "
+                 "not on the newest version present. This is the measuring instrument's own "
+                 "currency, not a cryptographic finding; it bears on how far the other readings "
+                 "can be trusted."),
+                {"versions": str(len(versions)), "newest": newest, "not_newest": str(behind),
+                 **{f"type_{_key(k)}": str(v) for k, v in types.items()},
+                 **{f"platform_{k.lower()}": str(v) for k, v in platforms.items()}}))
 
         # 4 · criticality
         if crit:
@@ -535,8 +580,7 @@ def read(ctx: Context) -> tuple[list[CryptoAsset], list]:
                 {f"criticality_{_key(k)}": str(v) for k, v in crit.items()}))
 
         # 5 · environments
-        words = environment_words(s)
-        if words.any:
+        if words.any and host_list.has("groups"):
             env = environment_index(hosts, h, words)
             widest = max(env.silent_groups.items(), key=lambda kv: kv[1], default=("", 0))
             if widest[0]:
@@ -578,11 +622,11 @@ def read(ctx: Context) -> tuple[list[CryptoAsset], list]:
     gaps += gaps_rfm
     # 7 · heartbeats
     sensor_ids = {_fi.value(r, h["sensor_id"]) for r in hosts} - {""}
-    assets_hb, gaps_hb = _heartbeats(ctx, heads["heartbeats"], sensor_ids)
+    assets_hb, gaps_hb = _heartbeats(ctx, heads, sensor_ids)
     assets += assets_hb
     gaps += gaps_hb
     # 8 · devices that cannot take the sensor
-    assets_un, gaps_un = _unsupported(ctx, heads["unsupported"])
+    assets_un, gaps_un = _unsupported(ctx, heads)
     assets += assets_un
     gaps += gaps_un
     return assets, gaps
@@ -592,12 +636,13 @@ def _rfm(ctx: Context, heads: Mapping[str, Any], hosts: list[dict[str, str]],
          hosts_path: Path | None) -> tuple[list[CryptoAsset], list]:
     path = _file(ctx, "rfm")
     hd = heads["rfm"]
-    rows, err = _read(path)
+    reading = _read(path, "rfm", heads)
+    rows, gaps = reading.rows, reading.gaps()
     if path is None and hosts and any(_fi.value(r, heads["hosts"]["rfm"]) for r in hosts):
         path, rows, hd = hosts_path, hosts, heads["hosts"]
     if not rows:
         return [], [_gap_optional(
-            "host list carrying each sensor's reduced functionality mode", "rfm", err,
+            "host list carrying each sensor's reduced functionality mode", "rfm", reading.problem,
             ("Every coverage figure counts a sensor in reduced functionality mode as "
              "covered, so without this the covered count may include machines whose sensor "
              "is not running fully, and nobody can say how many."),
@@ -618,16 +663,16 @@ def _rfm(ctx: Context, heads: Mapping[str, Any], hosts: list[dict[str, str]],
          "still does in that mode is not in the export"
          + (f": {', '.join(in_rfm)}." if in_rfm else ".")),
         {"hosts_in_export": str(len(machines)), "in_rfm": str(len(in_rfm)),
-         **({"rfm_hosts": ", ".join(in_rfm)} if in_rfm else {})})], []
+         **({"rfm_hosts": ", ".join(in_rfm)} if in_rfm else {})})], gaps
 
 
-def _heartbeats(ctx: Context, hd: Mapping[str, Any],
+def _heartbeats(ctx: Context, heads: Mapping[str, Any],
                 sensor_ids: set[str]) -> tuple[list[CryptoAsset], list]:
-    path = _file(ctx, "heartbeats")
-    rows, err = _read(path)
-    if not rows:
+    path, hd = _file(ctx, "heartbeats"), heads["heartbeats"]
+    reading = _read(path, "heartbeats", heads)
+    if not reading.rows:
         return [], [_gap_optional(
-            "export of each sensor's latest heartbeat", "heartbeats", err,
+            "export of each sensor's latest heartbeat", "heartbeats", reading.problem,
             ("A sensor that has stopped reporting still counts as covered in every coverage "
              "figure, so without this the covered count includes machines nothing has heard "
              "from lately, and nobody can say how many."),
@@ -636,15 +681,13 @@ def _heartbeats(ctx: Context, hd: Mapping[str, Any],
     silent_days = int(_entra.setting_number(ctx, "silent_days", SILENT_DAYS))
     last: dict[str, int] = {}
     beats: dict[str, int] = {}
-    for r in rows:
+    for r in reading.rows:
         sensor = _fi.value(r, hd["sensor_id"])
         ts = _epoch_ms(_fi.value(r, hd["timestamp"]))
-        if not sensor or ts is None:
+        if ts is None:
             continue
         last[sensor] = max(last.get(sensor, ts), ts)
-        beats[sensor] = beats.get(sensor, 0) + _fi.number(_fi.value(r, hd["count"]))
-    if not last:
-        return [], []
+        beats[sensor] = beats.get(sensor, 0) + _table.count(_fi.value(r, hd["count"]))
     newest, earliest = max(last.values()), min(last.values())
     silent = {a for a, t in last.items() if newest - t > silent_days * 86_400_000}
     unlisted = set(last) - sensor_ids if sensor_ids else set()
@@ -657,7 +700,7 @@ def _heartbeats(ctx: Context, hd: Mapping[str, Any],
         "silent ones; a sensor record kept after its machine was retired or rebuilt looks "
         f"like this. {len(no_beat):,} machine(s) in the host list sent no heartbeat in the "
         "file." if sensor_ids else
-        " No host list was read, so these sensors cannot be matched to the machines the "
+        " No host list with sensor IDs was read, so these sensors cannot be matched to the machines the "
         "other figures count.")
     return [_row(
         "Sensor heartbeat recency", roles.sensor_heartbeat(),
@@ -676,24 +719,27 @@ def _heartbeats(ctx: Context, hd: Mapping[str, Any],
          "newest_heartbeat": _day(newest), "not_in_host_list": str(len(unlisted)),
          "silent_not_in_host_list": str(len(silent_unlisted)),
          "host_list_without_heartbeat": str(len(no_beat)),
-         "beats_total": str(sum(beats.values()))})], []
+         **({"beats_total": str(sum(beats.values()))} if reading.has("count") else {})})
+            ], reading.gaps()
 
 
 def _blank(v: str) -> bool:
     return (v or "").strip() in ("", "-", "--")
 
 
-def _unsupported(ctx: Context, hd: Mapping[str, Any]) -> tuple[list[CryptoAsset], list]:
-    path = _file(ctx, "unsupported")
-    rows, err = _read(path)
+def _unsupported(ctx: Context, heads: Mapping[str, Any]) -> tuple[list[CryptoAsset], list]:
+    path, hd = _file(ctx, "unsupported"), heads["unsupported"]
+    unreviewed = _words((ctx.settings or {}).get("unreviewed"))
+    reading = _read(path, "unsupported", heads, () if unreviewed else ("review_status",))
+    rows = reading.rows
     if not rows:
         return [], [_gap_optional(
-            "list of discovered devices that cannot take the sensor", "unsupported", err,
+            "list of discovered devices that cannot take the sensor", "unsupported", reading.problem,
             ("Without it, every discovered device without the sensor reads as one that "
              "could be given it, so the work of extending coverage cannot be sized."),
             ("Export the console's list of unsupported discovered assets as CSV and name "
              "it with settings: unsupported:."))]
-    unreviewed = _words((ctx.settings or {}).get("unreviewed"))
+    reviews = bool(unreviewed) and reading.has("review_status")
     named = sum(1 for r in rows if not _blank(_fi.value(r, hd["name"])))
     vendors: dict[str, int] = {}
     unattributed = 0
@@ -706,8 +752,9 @@ def _unsupported(ctx: Context, hd: Mapping[str, Any]) -> tuple[list[CryptoAsset]
             vendors[v] = vendors.get(v, 0) + 1
         else:
             unattributed += 1
-        c = _fi.value(r, hd["confidence"]) or "(not recorded)"
-        confidence[c] = confidence.get(c, 0) + 1
+        if reading.has("confidence"):
+            c = _fi.value(r, hd["confidence"]) or "(not recorded)"
+            confidence[c] = confidence.get(c, 0) + 1
         status = _fi.value(r, hd["review_status"]).lower()
         if status and status not in unreviewed:
             reviewed += 1
@@ -717,12 +764,13 @@ def _unsupported(ctx: Context, hd: Mapping[str, Any]) -> tuple[list[CryptoAsset]
     top = sorted(vendors.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_UNSUPPORTED_VENDORS]
     when = (file_mtime_date(path) if path is not None else None) or ""
     span = f" They were last seen between {min(seen)} and {max(seen)}." if seen else ""
-    review = (f" {reviewed:,} have been reviewed in the console." if unreviewed else
+    review = (f" {reviewed:,} have been reviewed in the console." if reviews else
+              "" if unreviewed else
               " Whether any has been reviewed is not counted until settings: unreviewed: "
               "names the review status meaning not yet reviewed.")
     extra = {"rows": str(len(rows)), "named": str(named),
              "unattributed_vendor_rows": str(unattributed), "vendors": str(len(vendors))}
-    if unreviewed:
+    if reviews:
         extra["reviewed"] = str(reviewed)
     extra.update({f"confidence_{_key(k)}": str(v) for k, v in confidence.items()})
     extra.update({f"vendor_{_key(k)}": str(v) for k, v in top})
@@ -736,7 +784,7 @@ def _unsupported(ctx: Context, hd: Mapping[str, Any]) -> tuple[list[CryptoAsset]
          f"{len(vendors):,} manufacturers, and {unattributed:,} name none, so any vendor "
          f"count is a floor.{review}{span} This count is read on its own; it is not "
          "subtracted from the discovered total."),
-        extra)], []
+        extra)], reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

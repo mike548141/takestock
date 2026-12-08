@@ -361,11 +361,11 @@ Two more gaps record a plug-in that ran but returned less than it should:
 - records that do not match the kind's schema are left out, and one gap
   gives how many and quotes the first problems (an unknown field, a missing
   required field, a value outside a choice). The valid records are written;
-- a row kind that returned no records at all is a gap, because an empty
+- a plug-in that returned no records at all is a gap, because an empty
   result may be an empty export, a filter, or a layout the plug-in does not
   read. That gap is not added when the step returned a gap of its own, which
-  has already said why nothing came back, nor for a `general` plug-in, which
-  says for itself what an empty result means.
+  has already said why nothing came back. Nor is it added for a `general`
+  plug-in that was given no input, or that returned a `summary`.
 
 Whatever `gap_prefix` says, the gaps takestock writes about a plug-in (not
 run, records refused, a summary not written) always name it, and
@@ -680,8 +680,10 @@ algorithms against the baseline.
 
 A record mapping returned under `general` is refused, counted under
 `invalid`, and named in one gap, because there is no schema to build a row
-from. An empty result is not a gap by itself: a `general` plug-in that found
-nothing, and wants a reader to know why, returns a gap saying so.
+from. A `general` plug-in that was given an input and found nothing in it says
+so, in a gap or in its `summary`. One that returns neither rows, a gap nor a
+summary gets takestock's own gap, since nothing then tells an empty export from
+one the plug-in could not read.
 
 ```python
 def read(ctx: Context) -> StepResult:

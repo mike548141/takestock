@@ -64,6 +64,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "sbom"
@@ -174,6 +175,16 @@ def _article(text: str) -> str:
     return "an" if text[:1].lower() in "aeiou" else "a"
 
 
+#: What an SBOM must hold (:mod:`._table`), as its components' properties. One that lists no
+#: component is not read: it cannot be told from a build whose scan failed.
+READS: dict[str, _table.ReadSpec] = {
+    "components": _table.ReadSpec(
+        "bill of materials", _table.NO_LIMIT_KNOWN, needed=("name",), keys=("name",),
+        optional={"version": "Which versions the application uses is not known, so a pre-release "
+                             "build among them is not shown."}),
+}
+
+
 @dataclass
 class Bom:
     """One SBOM file, read."""
@@ -186,6 +197,7 @@ class Bom:
     date: str
     components: list[dict] = field(default_factory=list)
     direct: set[str] = field(default_factory=set)
+    gaps: list[coverage.Gap] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -223,6 +235,13 @@ def read_bom(path: Path) -> tuple[Bom | None, str]:
               subject_version=str(subject.get("version") or ""),
               subject_ref=str(subject.get("bom-ref") or ""), date=date,
               components=_walk(doc.get("components")))
+    reading = _table.objects_checked(path, READS["components"], bom.components,
+                                     len(bom.components))
+    if reading.problem:
+        return None, (reading.problem.removeprefix(f"{path.name} ") if bom.components else
+                      "it lists no component, so either there is none or the scan failed")
+    bom.components = [dict(c) for c in reading.objects]
+    bom.gaps = reading.gaps()
     for dep in doc.get("dependencies") or []:
         if isinstance(dep, dict) and bom.subject_ref and str(dep.get("ref")) == bom.subject_ref:
             bom.direct = {str(r) for r in dep.get("dependsOn") or []}
@@ -320,6 +339,7 @@ def read(ctx: Context) -> StepResult:
         rows += got
         classified += n
         read_ok.append(bom)
+        gaps += bom.gaps
     if unreadable:
         gaps.append(coverage.gap(
             coverage.NOT_COLLECTED,

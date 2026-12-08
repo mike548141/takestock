@@ -128,8 +128,8 @@ def test_headings_may_vary_in_case_and_joining(tmp_path):
 
 @pytest.mark.parametrize(("content", "why"), [
     (None, "no input was given"),
-    ("db_name,wallet_status\n", "holds no rows"),
-    (b"\xff\xfe\x81\x00", "could not be read as CSV"),
+    ("db_name,wallet_status,algorithm\n", "holds no rows"),
+    (b"\xff\xfe\x81\x00", "tde.csv could not be read"),
 ])
 def test_nothing_read_is_one_gap(tmp_path, content, why):
     path = None

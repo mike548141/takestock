@@ -58,6 +58,7 @@ from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_traffic as _ft
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_connections"
@@ -75,6 +76,12 @@ HEADINGS: dict[str, str] = {
     "port": "RemotePort",
     "count": _ft.COUNT_HEADING,
 }
+#: What the export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "connections": _table.ReadSpec(
+        "CrowdStrike Falcon export of outbound connections", _ft.LOGSCALE_LIMITS,
+        needed=(("agent_id", "machine"), "port", "count"), keys=("port",), counts=("count",)),
+}
 
 SCOPE_NOTE = (
     "If the query that wrote this export selected destination ports, as the one in "
@@ -85,7 +92,7 @@ SCOPE_NOTE = (
     "itself")
 
 
-def _missing_gap(why: str) -> str:
+def _missing_gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no CrowdStrike Falcon export of outbound connections by destination port was read"
@@ -102,26 +109,23 @@ def _missing_gap(why: str) -> str:
 
 
 def read(path: Path, port_table: plaintext.PortTable,
-         headings: dict[str, str] | None = None) -> tuple[list[CryptoAsset], list[str]]:
+         headings: dict[str, str] | None = None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
     h = headings or dict(HEADINGS)
-    rows, unreadable = _ft.load(path)
-    if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+    reading = _table.read_checked(path, READS["connections"], h)
+    if not reading.rows:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon outbound connection export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
 
     by_port: dict[str, dict] = {}
     machines: set[str] = set()
-    for r in rows:
+    for r in reading.rows:
         port = _ft.cell(r, h["port"])
-        if not port:
-            continue
         key = _ft.cell(r, h["agent_id"]) or _ft.cell(r, h["machine"])
         agg = by_port.setdefault(port, {"connections": 0, "machines": set()})
-        agg["connections"] += _ft.count(_ft.cell(r, h["count"]))
+        agg["connections"] += _table.count(_ft.cell(r, h["count"]))
         if key:
             machines.add(key)
             agg["machines"].add(key)
@@ -182,7 +186,7 @@ def read(path: Path, port_table: plaintext.PortTable,
                "estate's own machine count before reading a figure here as the estate's."),
         extra={"machines": str(seen), "ports": str(len(by_port))},
         **base))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

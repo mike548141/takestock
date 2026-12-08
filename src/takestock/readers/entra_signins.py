@@ -59,7 +59,6 @@ No account name is written to any row.
 
 from __future__ import annotations
 
-import csv
 import re
 from pathlib import Path
 
@@ -67,7 +66,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from ._entra import col
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -143,6 +142,31 @@ NOT_APPLIED_MEANS = ("\"Not applied\" means no Conditional Access policy was in 
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9+_-]{32,}")
 
 
+_SAME_REQUEST = ("Two sign-ins in different files with the same request, time and status may be "
+                 "counted once.")
+#: What each file must hold (:mod:`._table`). Every figure counts one of the needed
+#: columns, and reads as zero, or as every sign-in, without it.
+READS: dict[str, _table.ReadSpec] = {
+    "signins": _table.ReadSpec(
+        "Microsoft Entra interactive sign-in log", _entra.SIGNIN_LIMITS,
+        needed=("Date (UTC)", "Request ID", "Username", "Status", "Application", "Client app",
+                "Compliant", "Authentication requirement", "Conditional Access"),
+        may_be_blank=("Compliant",), dates=("Date (UTC)",),
+        optional={
+            "Authentication Protocol":
+                "Whether an application took a password itself to sign in is not known.",
+            "Original transfer method": "Not every sign-in by device code is found.",
+            "Correlation ID": _SAME_REQUEST, "Sign-in error code": _SAME_REQUEST},
+        lost="The sign-ins it holds are in no figure."),
+    "roles": _table.ReadSpec(
+        "Microsoft Entra role assignment export", _table.NO_LIMIT_KNOWN,
+        needed=("RoleDisplayName", "PrincipalUserPrincipalName", "PrincipalType"),
+        may_be_blank=("PrincipalUserPrincipalName",),
+        lost=("The assignments it holds are not in the roster, so a role's holders may be too "
+              "few and an account holding a role may be counted as holding none.")),
+}
+
+
 def _admin_names(ctx: Context) -> dict[str, tuple[str, ...]]:
     given = (ctx.settings or {}).get("admin_names") or {}
     out = dict(ADMIN_NAMES)
@@ -203,20 +227,14 @@ class Roster:
         return {u for holders in self.by_role.values() for u in holders}
 
 
-def read_roster(paths: list[Path]) -> tuple[Roster | None, str]:
-    """The roster from every existing file; (None, reason) when unreadable, (None, "") when absent."""
+def read_roster(paths: list[Path]) -> tuple[Roster | None, list[_table.Reading]]:
+    """The roster from every file that could be read, or None, and each file's reading."""
     roster = Roster()
-    seen = False
-    for path in paths:
-        if not path.exists():
-            continue
-        seen = True
-        try:
-            for row in _entra.stream(path):
-                roster.add(row)
-        except (OSError, UnicodeDecodeError, csv.Error) as exc:
-            return None, str(exc)
-    return (roster, "") if seen and roster.rows else (None, "")
+    readings = [_entra.read_rows(path, READS["roles"]) for path in paths]
+    for reading in readings:
+        for row in reading.rows:
+            roster.add(row)
+    return (roster if roster.rows else None), readings
 
 
 class Tally:
@@ -243,6 +261,8 @@ class Tally:
         self.client_apps: dict[str, dict] = {}
         #: (file name, rows, first, last) for each file read.
         self.files: list[tuple[str, int, str, str]] = []
+        #: Each file that stopped on a download limit, and the limit.
+        self.at_limit: dict[str, int] = {}
         self.duplicates = 0
 
     def _legacy(self, flow: str, column: str, upn: str) -> None:
@@ -254,7 +274,7 @@ class Tally:
 
     def add(self, row: dict) -> None:
         self.rows += 1
-        when = col(row, "Date (UTC)")
+        when = _entra.moment(col(row, "Date (UTC)"))
         if when:
             if not self.first or when < self.first:
                 self.first = when
@@ -335,46 +355,56 @@ def row_key(row: dict) -> int:
 
 
 def read(paths: list[Path], roster: Roster | None,
-         names: dict[str, tuple[str, ...]] = ADMIN_NAMES) -> tuple[Tally | None, str]:
-    """One tally over every existing file. A row held by an earlier file is counted once;
-    a row repeated inside one file is counted as it stands. (None, reason) on a read
-    error, since a partial tally would look like an answer."""
-    present = [p for p in paths if p.exists()]
-    if not present:
-        return None, ""
+         names: dict[str, tuple[str, ...]] = ADMIN_NAMES) -> tuple[Tally | None, list[_table.Reading]]:
+    """One tally over every file that could be read, or None, and each file's reading. A row
+    held by an earlier file is counted once; a row repeated inside one file is counted as it
+    stands. A file found part-way through to be unreadable is left out whole, by starting
+    again without it, so no figure holds part of it."""
+    failed: dict[Path, _table.Reading] = {}
+    while True:
+        tally, readings, bad = _one_pass([p for p in paths if p not in failed], roster, names)
+        if bad is None or bad.path is None:
+            return (tally if tally.rows else None), [*readings, *failed.values()]
+        failed[bad.path] = bad
+
+
+def _one_pass(paths: list[Path], roster: Roster | None, names: dict[str, tuple[str, ...]],
+              ) -> tuple[Tally, list[_table.Reading], _table.Reading | None]:
+    """The tally, the files' readings, and the first file that could not be read, if any."""
     tally = Tally(roster, names)
+    readings: list[_table.Reading] = []
     earlier: set[int] = set()
-    try:
-        for path in present:
-            mine: set[int] = set()
-            rows, first, last = 0, "", ""
-            for row in _entra.stream(path):
-                rows += 1
-                when = col(row, "Date (UTC)")
-                if when and (not first or when < first):
-                    first = when
-                if when > last:
-                    last = when
-                key = row_key(row)
-                mine.add(key)
-                if key in earlier:
-                    tally.duplicates += 1
-                    continue
-                tally.add(row)
-            tally.files.append((path.name, rows, first, last))
-            earlier |= mine
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return None, str(exc)
-    return (tally, "") if tally.rows else (None, "")
+    for path in paths:
+        mine: set[int] = set()
+        rows, first, last = 0, "", ""
+        reading = _entra.open_log(path, READS["signins"])
+        for row in reading:
+            rows += 1
+            when = _entra.moment(col(row, "Date (UTC)"))
+            if when and (not first or when < first):
+                first = when
+            if when > last:
+                last = when
+            key = row_key(row)
+            mine.add(key)
+            if key in earlier:
+                tally.duplicates += 1
+                continue
+            tally.add(row)
+        if reading.problem:
+            return tally, readings, reading
+        readings.append(reading)
+        tally.files.append((path.name, rows, first, last))
+        if reading.limit is not None:
+            tally.at_limit[path.name] = reading.limit.rows
+        earlier |= mine
+    return tally, readings, None
 
 
 def ceiling_rows(tally: Tally) -> int:
     """The row limit the earliest file stopped on, or 0."""
-    dated = [f for f in tally.files if f[2]]
-    if not dated:
-        return tally.rows if _entra.is_ceiling(tally.rows) else 0
-    earliest = min(dated, key=lambda f: f[2])
-    return earliest[1] if _entra.is_ceiling(earliest[1]) else 0
+    earliest = min((f for f in tally.files if f[2]), key=lambda f: f[2], default=None)
+    return tally.at_limit.get(earliest[0], 0) if earliest is not None else 0
 
 
 def holes(tally: Tally) -> list[tuple[str, str]]:
@@ -450,7 +480,7 @@ def role_rows(roster: Roster, tally: Tally, out: _Out) -> list[CryptoAsset]:
         total = len(holders) + unnamed
         if unused:
             seen = (f"{len(unused)} have no successful sign-in {out.period}"
-                    + ("; since the record was cut short, that cannot be told apart from a "
+                    + ("; since the record may have been cut short, that cannot be told apart from a "
                        "holder who last signed in just before it begins" if out.ceiling else ""))
         else:
             seen = f"every holder with a sign-in name signed in {out.period}"
@@ -601,16 +631,14 @@ def _exports(ctx: Context) -> list[Path]:
 def step(ctx: Context) -> StepResult:
     """The plug-in's step."""
     exports = _exports(ctx)
-    roster, roster_unreadable = read_roster(_entra.paths(ctx, "roles"))
+    roster, role_files = read_roster(_entra.paths(ctx, "roles"))
     names = _admin_names(ctx)
-    tally, unreadable = read(exports, roster, names)
+    tally, logs = read(exports, roster, names)
     if tally is None:
-        why = ("no input was given" if not exports else
-               f"{exports[0].name} could not be read ({unreadable})" if unreadable else
-               "the files named hold no rows")
-        return StepResult(gaps=[_no_signins(why)])
+        return StepResult(gaps=[_no_signins("; ".join(r.problem for r in logs)
+                                            or "no input was given")])
 
-    held = [p for p in exports if p.exists()]
+    held = [r.path for r in logs if r.path is not None and r.was_read]
     dates = sorted(d for d in (file_mtime_date(p) for p in held) if d)
     when = dates[-1] if dates else ""
     if len(held) > 1:
@@ -624,7 +652,6 @@ def step(ctx: Context) -> StepResult:
     ceiling = bool(cut)
     gaps_between = holes(tally)
     out = _Out(source_name, when, first, last, ceiling)
-    settings = ctx.settings or {}
 
     assets: list[CryptoAsset] = []
     if roster is not None:
@@ -644,17 +671,23 @@ def step(ctx: Context) -> StepResult:
         limit=EVIDENCE_LIMIT, window=f"{first}..{last}", ceiling=ceiling))
     assets.append(_scope_row(tally, roster, out, cut, gaps_between))
 
-    gaps: list[str] = []
+    gaps: list[coverage.Gap] = [g for r in logs for g in r.gaps(says_limit=True)]
     if roster is None:
-        gaps.append(_no_roster(roster_unreadable, bool(settings.get("roles"))))
-    if ceiling:
+        gaps.append(_no_roster("; ".join(r.problem for r in role_files)))
+    else:
+        gaps += [g for r in role_files for g in r.gaps()]
+    if tally.at_limit:
+        most = max(tally.at_limit.values())
         gaps.append(coverage.gap(
             coverage.EXTENT_UNKNOWN,
-            f"how long a directory role has gone unused before {first}: the earliest "
-            f"sign-in log read holds exactly {cut:,} rows, a download limit, so it may not "
-            "reach back as far as the period asked for, and nothing earlier was read",
-            impact=("Unused is stated for the period read and no further. A role last used "
-                    "just before it began looks the same here as one unused for a year, and "
+            f"the interactive sign-in record may be short: {', '.join(tally.at_limit)} "
+            f"{'holds' if len(tally.at_limit) == 1 else 'each hold'} exactly {most:,} rows, the "
+            "most Microsoft puts in one download"
+            + (f". The earliest is one of them and nothing before {first} was read, so how "
+               "long a directory role had gone unused by then is not known" if cut else
+               ", so sign-ins in the periods they cover may be missing"),
+            impact=("Unused is stated for the sign-ins read and no further. A role last used "
+                    "in one that is missing looks the same here as one unused for a year, and "
                     "those call for different decisions."),
             impact_kind=coverage.NARROWS_CONFIDENCE, nature=coverage.LOW_FIDELITY,
             harvest=("Download the log in periods short enough to stay under the limit, or "
@@ -732,7 +765,7 @@ def _scope_row(tally: Tally, roster: Roster | None, out: _Out, cut: int,
                   for k, v in tally.policy_states.items()}})
 
 
-def _no_signins(why: str) -> str:
+def _no_signins(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no Microsoft Entra interactive sign-in log was read: {why}. Without it, whether "
@@ -747,10 +780,8 @@ def _no_signins(why: str) -> str:
                  "assignment exports under settings: roles."))
 
 
-def _no_roster(unreadable: str, named: bool) -> str:
-    why = (f"a role assignment export could not be read ({unreadable})" if unreadable else
-           "the files named under settings: roles hold no rows or do not exist" if named else
-           "none was named under settings: roles")
+def _no_roster(problem: str) -> coverage.Gap:
+    why = problem or "none was named under settings: roles"
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no directory role assignment export was read beside the sign-in log: {why}. An "

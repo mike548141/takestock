@@ -87,6 +87,7 @@ from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_traffic as _ft
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_http"
@@ -115,6 +116,14 @@ HEADINGS: dict[str, str] = {
     "port": "RemotePort",
     "program": "ImageFileName",
     "count": _ft.COUNT_HEADING,
+}
+#: What the export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "requests": _table.ReadSpec(
+        "CrowdStrike Falcon export of plain HTTP requests", _ft.LOGSCALE_LIMITS,
+        needed=(("agent_id", "machine"), "host_header", "port", "count"), keys=("port",),
+        counts=("count",),
+        optional={"program": "Which programs send the requests is not known."}),
 }
 
 OBSERVED = ("Read from the request, not from the port: the sensor's event carries the request's "
@@ -205,7 +214,7 @@ def _add(t: dict, n: int, machine: str, program: str, port: str, named_port: str
         t["named_ports"].add(named_port)
 
 
-def _missing_gap(why: str) -> str:
+def _missing_gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no CrowdStrike Falcon export of plain HTTP requests recorded by the endpoint sensor was read"
@@ -224,13 +233,12 @@ def _missing_gap(why: str) -> str:
 # ── reading ─────────────────────────────────────────────────────────────────
 
 def read(path: Path, port_table: plaintext.PortTable,
-         headings: dict[str, str] | None = None) -> tuple[list[CryptoAsset], list[str]]:
+         headings: dict[str, str] | None = None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
     h = headings or dict(HEADINGS)
-    rows, unreadable = _ft.load(path)
-    if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+    reading = _table.read_checked(path, READS["requests"], h)
+    if not reading.rows:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon HTTP request export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
@@ -239,11 +247,9 @@ def read(path: Path, port_table: plaintext.PortTable,
     destinations: dict[tuple[str, str], dict] = {}
     by_kind = {k: _tally() for k in (TUNNEL, LOOPBACK, NO_HOST)}
     per_port: dict[str, dict[str, dict]] = {}
-    for r in rows:
+    for r in reading.rows:
         port = _ft.cell(r, h["port"])
-        if not port:
-            continue
-        n = _ft.count(_ft.cell(r, h["count"]))
+        n = _table.count(_ft.cell(r, h["count"]))
         machine = _ft.cell(r, h["agent_id"]) or _ft.cell(r, h["machine"])
         if machine:
             machines.add(machine)
@@ -419,9 +425,9 @@ def read(path: Path, port_table: plaintext.PortTable,
                "calls cleartext is graded by falcon_connections, not here; if that reader's "
                "export does not hold the port, no row grades its traffic."),
         extra={"machines": str(seen), "destinations": str(len(destinations)),
-               "rows": str(len(rows))},
+               "rows": str(reading.held)},
         **base))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

@@ -55,8 +55,6 @@ anything outside the export's own dates, which the scope row states.
 
 from __future__ import annotations
 
-import csv
-import io
 from collections import Counter
 from pathlib import Path
 
@@ -64,6 +62,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
+from . import _entra, _table
 
 #: The plug-in's name. Its rows' source is :data:`SOURCE`, which its kind fixes.
 NAME = "exo_connector_messages"
@@ -95,30 +94,24 @@ LIMIT = ("A TLS version here is the transport negotiated with the immediate peer
          "delivery; it says nothing about what any message contained.")
 
 
-def load(path: Path) -> tuple[list[dict], str]:
-    """The export's rows, or (``[]``, why) when it cannot be read; (``[]``, "") when absent.
+#: What the export must hold (:mod:`._table`). Mail sent without a connector leaves its columns
+#: blank; a message with no TLS version is not one sent without TLS, which the export writes out.
+READS: dict[str, _table.ReadSpec] = {
+    "messages": _table.ReadSpec(
+        "Exchange Online per-message transport report", _table.NO_LIMIT_KNOWN,
+        needed=("date_utc", "direction", "tls_version", "connector_name"),
+        may_be_blank=("connector_name",), keys=("direction", "tls_version"), dates=("date_utc",),
+        optional=dict.fromkeys(
+            ("sender_address", "recipient_address"),
+            "Who the mail was exchanged with is not known, so government organisations are not "
+            "counted."),
+        also=("connector_type",), utf16=True),
+}
 
-    A byte-order mark selects the UTF-16 codec that reads it. With none, the
-    file is read as UTF-16 little-endian first, then as UTF-8, and whichever
-    gives a ``date_utc`` heading is used.
-    """
-    if not path.exists():
-        return [], ""
-    try:
-        raw = path.read_bytes()
-        enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-16-le"
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            text = raw.decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(text, newline=""))
-        if "date_utc" not in (reader.fieldnames or []):
-            reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
-        if "date_utc" not in (reader.fieldnames or []):
-            return [], "the header row has no date_utc column"
-        return list(reader), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
+
+def open_messages(path: Path | None, spec: _table.ReadSpec) -> _table.Reading:
+    """The per-message export, ready to be read row by row."""
+    return _table.open_checked(path, spec, date=_entra.moment, key=str.strip)
 
 
 def _domain(address: str) -> str:
@@ -212,12 +205,12 @@ def _finding(p: _Path, verb: str) -> str:
     return f"{total:,} messages {verb} on this path: {dist}. None was delivered in clear."
 
 
-def _gap(unreadable: str) -> str:
+def _gap(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no per-message mail transport export was read: the TLS version each message "
         "negotiated, in both directions and per path"
-        + (f"; the file named could not be read ({unreadable})" if unreadable else ""),
+        + (f"; {why}" if why else ""),
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("Without it, a path that encrypts only when the far end offers TLS, and "
                 "delivers in clear otherwise, cannot be told from one that enforces "
@@ -227,11 +220,9 @@ def _gap(unreadable: str) -> str:
         nature=coverage.NO_DATA)
 
 
-def read(path: Path, target: dict, settings: dict) -> tuple[list[CryptoAsset], list[str]]:
+def read(path: Path, target: dict, settings: dict) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows and gaps for one export."""
-    rows, unreadable = load(path)
-    if not rows:
-        return [], [_gap(unreadable)]
+    reading = open_messages(path, READS["messages"])
     when = file_mtime_date(path) or ""
     source_name = ("Exchange Online per-message transport report ("
                    + (f"file dated {when})" if when else "file date unavailable)"))
@@ -242,23 +233,23 @@ def read(path: Path, target: dict, settings: dict) -> tuple[list[CryptoAsset], l
     paths: dict[tuple[str, str], _Path] = {}
     first = last = ""
     by_direction: Counter[str] = Counter()
-    for r in rows:
-        direction = str(r.get("direction", "")).strip() or "Unknown"
-        connector = str(r.get("connector_name", "")).strip() or DIRECT_PATH
-        version = str(r.get("tls_version", "")).strip() or NO_TLS
-        date = str(r.get("date_utc", "")).strip()
+    for r in reading:
+        direction = r["direction"]
+        connector = r["connector_name"] or DIRECT_PATH
+        version = r["tls_version"]
+        date = _entra.moment(r["date_utc"])
         if date:
             first = min(first or date, date)
             last = max(last, date)
         by_direction[direction] += 1
         p = paths.setdefault((direction, connector),
-                             _Path(str(r.get("connector_type", "")).strip()))
+                             _Path(r.get("connector_type", "")))
         p.messages += 1
         p.versions[version] += 1
         # The counterparty: the recipient of outbound mail, the sender of
         # inbound mail. Only its domain is kept.
-        other = _domain(str(r.get("recipient_address", "") if direction == "Outbound"
-                            else r.get("sender_address", "")))
+        other = _domain(r.get("recipient_address" if direction == "Outbound"
+                              else "sender_address", ""))
         if other:
             p.domains.add(other)
             if is_government(other, own, suffixes):
@@ -270,6 +261,8 @@ def read(path: Path, target: dict, settings: dict) -> tuple[list[CryptoAsset], l
         if version == NO_TLS:
             p.clear.append((date, other))
 
+    if reading.problem:
+        return [], [_gap(reading.problem)]
     assets: list[CryptoAsset] = []
     for (direction, connector), p in sorted(paths.items(), key=lambda kv: -kv[1].messages):
         verb = {"Outbound": "left", "Inbound": "arrived"}.get(direction, "moved")
@@ -318,7 +311,7 @@ def read(path: Path, target: dict, settings: dict) -> tuple[list[CryptoAsset], l
                "govt_counterparty_domains_total": str(len(govt_domains)),
                "govt_identified_by": basis,
                **{f"messages_{d.lower()}": str(n) for d, n in by_direction.items()}}))
-    return assets, []
+    return assets, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

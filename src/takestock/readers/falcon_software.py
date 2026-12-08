@@ -68,7 +68,6 @@ An installed package is not a measurement of what any server negotiates.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -79,8 +78,9 @@ from ..collectors.software_inventory import TLS_ORDER, tls_floor, tls_rank
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_platform as _fp
+from ._falcon_traffic import LOGSCALE_LIMITS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_software"
@@ -99,6 +99,21 @@ HEADINGS: dict[str, str] = {
     "product": "AppName",
     "version": "AppVersion",
     "last_used": "last_used",
+}
+
+_MACHINE = ("machine", "agent_id")
+#: What each file must hold (:mod:`._table`). An application's name or version can be
+#: blank, so neither is needed in every row.
+READS: dict[str, _table.ReadSpec] = {
+    "applications": _table.ReadSpec(
+        "CrowdStrike Falcon installed-application export", LOGSCALE_LIMITS,
+        needed=(_MACHINE, "product", "version"), keys=(_MACHINE,),
+        also=("last_used",)),  # which the documented query leaves out where it is not collected
+    "register": _table.ReadSpec(
+        "register of cryptographic software", _table.NO_LIMIT_KNOWN,
+        needed=("product", "match", "branch", "provides", "max_tls", "citation"),
+        may_be_blank=("branch", "provides", "max_tls", "citation"), keys=("product",),
+        also=("note",)),
 }
 
 #: The secure-shell server's package name, unless ``settings: ssh_server_packages:`` names others.
@@ -131,12 +146,10 @@ def branch_of(version: str) -> str:
     return parts[0]
 
 
-def load_register(path: Path | None) -> list[dict[str, str]]:
+def load_register(path: Path | None) -> tuple[list[dict[str, str]], _table.Reading]:
     """The register named by ``settings: register:``, else takestock's ``crypto-software.csv``."""
-    if path is None:
-        return config.load_crypto_software()
-    with path.open(newline="", encoding="utf-8-sig") as fh:
-        return [{k: str(v or "").strip() for k, v in r.items() if k} for r in csv.DictReader(fh)]
+    reading = _table.read_checked(path, READS["register"])
+    return (config.load_crypto_software() if path is None else reading.rows), reading
 
 
 def _missing_gap(why: str) -> coverage.Gap:
@@ -183,14 +196,14 @@ def _grade(entry: Mapping[str, str] | None, product: str, line: str, hosts: int,
 def read(path: Path, register: list[dict[str, str]], headings: Mapping[str, Sequence[str]],
          weak_below: str, ssh_packages: Sequence[str]) -> tuple[list[CryptoAsset], list]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
-    rows, header, unreadable = _fp.load(path)
-    if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
+    reading = _table.open_checked(path, READS["applications"], headings)
+    rows = list(_fp.by_field(reading, headings))
+    if reading.problem:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon installed-application export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
-    usage_column = _fp.has_column(header, headings["last_used"])
+    usage_column = reading.has("last_used")
     ssh = {p.lower() for p in ssh_packages}
 
     found: dict[str, dict[str, dict[str, Any]]] = {}
@@ -199,14 +212,13 @@ def read(path: Path, register: list[dict[str, str]], headings: Mapping[str, Sequ
     sshd: dict[str, set[str]] = {}
     sshd_package: dict[str, str] = {}
     for r in rows:
-        machine = _fp.first(r, headings["machine"]) or _fp.first(r, headings["agent_id"])
-        if machine:
-            machines.add(machine)
-        name = _fp.first(r, headings["product"])
+        machine = r["machine"] or r["agent_id"]
+        machines.add(machine)
+        name = r["product"]
         if not name:
             continue
-        version = _fp.first(r, headings["version"])
-        if name.lower() in ssh and machine and version:
+        version = r["version"]
+        if name.lower() in ssh and version:
             sshd.setdefault(version, set()).add(machine)
             sshd_package.setdefault(version, name.lower())
         entry = next((e for e in register
@@ -217,13 +229,12 @@ def read(path: Path, register: list[dict[str, str]], headings: Mapping[str, Sequ
         entries.setdefault(product, entry)
         slot = found.setdefault(product, {}).setdefault(
             branch_of(version), {"machines": set(), "versions": set(), "unused": 0, "seen": 0})
-        if machine:
-            slot["machines"].add(machine)
+        slot["machines"].add(machine)
         if version:
             slot["versions"].add(version)
         if usage_column:
             slot["seen"] += 1
-            if not _fp.first(r, headings["last_used"]):
+            if not r["last_used"]:
                 slot["unused"] += 1
 
     base: dict[str, Any] = {"source": NAME, "source_class": "private",
@@ -307,7 +318,7 @@ def read(path: Path, register: list[dict[str, str]], headings: Mapping[str, Sequ
         extra={"install_records": str(len(rows)), "hosts": str(len(machines)),
                "register_entries": str(len(register)), "products_found": str(len(found))},
         **base))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:
@@ -315,16 +326,14 @@ def step(ctx: Context) -> StepResult:
     if ctx.input is None:
         return StepResult(gaps=[_missing_gap("")])
     settings = ctx.settings or {}
-    register_path = _entra.newest(ctx, "register")
-    try:
-        register = load_register(register_path)
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return StepResult(gaps=[_missing_gap(f"the register named could not be read: {exc}")])
+    register, register_reading = load_register(_entra.newest(ctx, "register"))
+    if register_reading.problem:
+        return StepResult(gaps=[_missing_gap(f"the register was not read: {register_reading.problem}")])
     baseline = ctx.baseline or getattr(ctx.policy, "b", None) or {}
     weak_below = str(settings.get("weak_below") or tls_floor(baseline))
     packages = _fp.words(settings.get("ssh_server_packages"), SSH_SERVER_PACKAGES)
     assets, gaps = read(ctx.input, register, _fp.columns(ctx, HEADINGS), weak_below, packages)
-    return StepResult(records=assets, gaps=gaps)
+    return StepResult(records=assets, gaps=[*gaps, *register_reading.gaps()])
 
 
 #: The declaration. It names no default input: with none given, the step still

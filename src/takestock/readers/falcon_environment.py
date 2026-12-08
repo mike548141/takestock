@@ -38,12 +38,25 @@ from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_identity as _fi
+from . import _table
 from . import falcon_estate_coverage as _cov
 
 #: The plug-in's name.
 NAME = "falcon_environment"
 #: The ``extra`` key it writes.
 KEY = "environment"
+
+_MACHINE = ("sensor_id", "machine")
+#: What the host list must hold (:mod:`._table`). A host list in which no
+#: machine is in a group is one, and each machine is then labelled as in none.
+READS: dict[str, _table.ReadSpec] = {
+    "hosts": _table.ReadSpec(
+        "CrowdStrike Falcon host list, read for environments,", _table.NO_LIMIT_KNOWN,
+        needed=(_MACHINE, "groups"), may_be_blank=("groups",), keys=(_MACHINE,),
+        optional={
+            "sensor_id": "A machine is matched to other readers' rows by its name only.",
+            "machine": "A machine is matched to other readers' rows by its sensor ID only."}),
+}
 
 #: Row data states that are not about a machine.
 NOT_MACHINE_STATES = frozenset({"certificate", "key-material", "third-party", "email-auth",
@@ -76,20 +89,23 @@ def step(ctx: Context) -> StepResult:
     words = _cov.environment_words(ctx.settings)
     if ctx.input is None or not words.any:
         return StepResult()
-    rows, why = _fi.rows(ctx.input)
-    if not rows:
+    heads = _fi.headings(ctx, {"hosts": _cov.TABLES["hosts"]})["hosts"]
+    reading = _table.read_checked(ctx.input, READS["hosts"], heads)
+    if not reading.rows:
         return StepResult(gaps=[coverage.gap(
             coverage.COULD_NOT_TEST,
             "no machine's environment was labelled: the host list named by "
-            f"`falcon_environment`'s `input:` gave no rows ({why or 'the file holds no rows'})",
+            f"`falcon_environment`'s `input:` was not read ({reading.problem})",
             impact_kind=coverage.NARROWS_CONFIDENCE,
             impact=("No row carries a production or non-production label, so work cannot "
                     "be ordered live-first from the host groups."),
+            harvest=("Export the host list with its host groups column, or name the heading "
+                     "with settings: columns:."),
             nature=coverage.NO_DATA)])
-    heads = _fi.headings(ctx, {"hosts": _cov.TABLES["hosts"]})["hosts"]
-    index = _cov.environment_index(rows, heads, words)
+    index = _cov.environment_index(reading.rows, heads, words)
     when = file_mtime_date(ctx.input) or ""
-    return StepResult(annotations=labels(index, ctx.assets, when,
+    return StepResult(gaps=reading.gaps(),
+                      annotations=labels(index, ctx.assets, when,
                                          _fi.source_name("host group", when)))
 
 

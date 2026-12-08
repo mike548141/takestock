@@ -20,7 +20,9 @@ field               default heading        what it holds
 
 A ``password_set`` value is read as an ISO 8601 date or time, or by
 ``settings: date_format:`` (a ``strptime`` format). A blank cell, or one the
-format cannot read, is an **unknown** age, never an old one.
+format cannot read, is an **unknown** age, never an old one; a gap counts the
+cells that could not be read. An export without one of the four columns, or
+with nothing that can be read in one, is not used, and a gap names the column.
 
 **One row per population, never per account**: the finding is a
 distribution, and names never reach a row.
@@ -55,7 +57,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -69,6 +71,14 @@ SCOPE_FLAG = "scope-observed-not-enumerated"
 HEADINGS: dict[str, dict[str, Any]] = {
     "accounts": {"account_type": "account_type", "last_logon": "last_logon_type",
                  "password_set": "password_last_set", "admin": "admin"},
+}
+#: What the export must hold (:mod:`._table`): without any one of these a count
+#: of privileged, local or stale accounts reads as zero, which grades as a pass.
+READS: dict[str, _table.ReadSpec] = {
+    "accounts": _table.ReadSpec(
+        "CrowdStrike Falcon account export", _table.NO_LIMIT_KNOWN,
+        needed=("account_type", "last_logon", "password_set", "admin"),
+        dates=("password_set",)),
 }
 
 
@@ -145,9 +155,11 @@ def read(path: Path | None, *, headings: Mapping[str, Mapping[str, Any]] | None 
          today: date | None = None) -> tuple[list[CryptoAsset], list[coverage.Gap]]:
     """The rows for one account export, or one gap when it holds none."""
     h = (headings or HEADINGS)["accounts"]
-    rows, why = _fi.rows(path)
+    reading = _table.read_checked(path, READS["accounts"], h,
+                                  date=lambda text: parse_date(text, date_format))
+    rows = reading.rows
     if not rows:
-        return [], [_missing_gap(why or ("the file named holds no rows" if path else ""))]
+        return [], [_missing_gap(reading.problem)]
     when = (file_mtime_date(path) if path else None) or ""
     # Ages are measured at the export's own date, so a file read a month later
     # does not age its passwords by a month the evidence never saw.
@@ -253,7 +265,7 @@ def read(path: Path | None, *, headings: Mapping[str, Mapping[str, Any]] | None 
         extra={"observed_accounts": str(total),
                "domain_rows": str(sum(1 for r in rows if kind(r) == "domain"))},
         **base))
-    return out, []
+    return out, reading.gaps()
 
 
 def step(ctx: Context) -> StepResult:

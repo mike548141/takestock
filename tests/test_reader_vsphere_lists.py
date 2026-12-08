@@ -208,7 +208,7 @@ def test_datastores_by_what_backs_them(result):
                         "off_array": "2", "off_array_capacity_gb": "2048", "unplaced": "1",
                         "types": "VMFS 6=4, vSAN=1, vVol=1"}
     assert ds.flags == ["datastore-census:6"]
-    [gap] = result.gaps
+    [gap] = [g for g in result.gaps if "datastores are" in g]
     assert str(gap).startswith("2 datastores are on disks inside hosts")
     assert coverage.kind_of(gap) == coverage.NOT_MEASURED
     assert coverage.impact_kind_of(gap) == coverage.NARROWS_CONFIDENCE
@@ -297,7 +297,7 @@ def test_a_maker_table_without_its_two_columns_is_a_gap_and_the_bundled_tables_s
     assert "1 on maker prefix abcdef" in ds.notes
     assert "1 on Samsung Electronics Co., Ltd." in ds.notes
     [gap] = [g for g in out.gaps if "maker table" in str(g)]
-    assert "maker table named in the vsphere_lists settings has no" in str(gap)
+    assert "maker table named in the vsphere_lists settings was not used: makers.csv" in str(gap)
     assert coverage.kind_of(gap) == coverage.NOT_COLLECTED
 
 
@@ -315,7 +315,7 @@ def test_a_maker_table_that_cannot_be_read_is_a_gap_and_the_bundled_tables_serve
     ds = _by_name(out.records)["Datastores, SiteA vCenter"]
     assert "1 on maker prefix abcdef" in ds.notes
     texts = [str(g) for g in out.gaps]
-    assert any("maker table named in the vsphere_lists settings could not be read" in t
+    assert any("settings was not used: none.csv was named and not found" in t
                for t in texts)
 
 
@@ -371,6 +371,37 @@ def test_an_unreadable_export_is_a_gap_and_the_rest_are_read(tmp_path):
     unread = [g for g in out.gaps if "could not be read" in str(g)]
     assert len(unread) == 1 and "SiteC" in str(unread[0])
     assert coverage.kind_of(unread[0]) == coverage.NOT_COLLECTED
+
+
+def _sites(out: StepResult) -> list[str]:
+    return [str(g) for g in out.gaps if "for some sites and not others" in g]
+
+
+def test_a_list_one_site_lacks_is_a_gap(tmp_path, result):
+    assert _sites(result) == ["vSphere Client lists are there for some sites and not others: "
+                              "no datastore list for SiteB"]
+    folder = _copy(tmp_path / "second")
+    (folder / "hostsForVCenter_Name_SiteA.csv").unlink()
+    assert "no host list for SiteA; no datastore list for SiteB" in _sites(
+        vsphere_lists.read(_ctx(folder)))[0]
+
+
+def test_a_named_site_with_no_file_is_a_gap(tmp_path):
+    (tmp_path / "second").mkdir()
+    for folder in (_copy(tmp_path), tmp_path / "second"):
+        said = _sites(vsphere_lists.read(_ctx(folder, {"sites": ["SiteC"]})))
+        assert len(said) == 1 and "virtual machine list for SiteC" in said[0]
+
+
+def test_a_column_not_exported_is_a_gap_and_its_row_is_not_written(tmp_path):
+    folder = _copy(tmp_path)
+    path = folder / "vmsForDatacenter_Name_SiteA.csv"
+    path.write_text(path.read_text(encoding="utf-8-sig").replace('"TPM"', '"Other"'),
+                    encoding="utf-8")
+    out = vsphere_lists.read(_ctx(folder))
+    rows = _by_name(out.records)
+    assert "Virtual TPM, SiteA vCenter" not in rows and "Virtual TPM, SiteB vCenter" in rows
+    assert [g for g in out.gaps if "SiteA.csv has no TPM column" in g]
 
 
 def test_vm_lists_present(tmp_path):

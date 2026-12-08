@@ -11,6 +11,7 @@ on and off, legacy BIOS and no firmware recorded; and a blank row.
 from __future__ import annotations
 
 import shutil
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -183,3 +184,59 @@ def test_the_declaration():
     p = rvtools.PLUGIN
     assert (p.name, p.kind, p.input, p.gap_prefix) == ("rvtools", "general", "", False)
     assert library()["rvtools"] is p
+
+
+def _renamed(path: Path, sheet: str, heading: str) -> None:
+    wb = openpyxl.load_workbook(path)
+    [cell] = [c for c in wb[sheet][1] if c.value == heading]
+    cell.value = f"renamed {heading}"
+    wb.save(path)
+
+
+@pytest.mark.parametrize("heading", ["VM", "Powerstate", "Template", "SRM Placeholder", "Firmware",
+                                     "EFI Secure boot"])
+def test_a_workbook_without_a_needed_column_is_not_counted(exports, heading):
+    site_b = next(exports.glob("SiteB*"))
+    _renamed(site_b, "vInfo", heading)
+    out = rvtools.read(_ctx(exports))
+    [gap] = out.gaps
+    assert f"{site_b.name} has no {heading} column" in gap
+    assert _by_name(out.records)["Virtual estate scope"].extra["sites"] == "SiteA"
+
+
+def test_hosts_that_could_not_be_read_are_said_and_not_counted_as_none(exports, tmp_path):
+    site_b = next(exports.glob("SiteB*"))
+    _renamed(site_b, "vHost", "ESX Version")
+    out = rvtools.read(_ctx(exports))
+    [gap] = out.gaps
+    assert "vHost sheet was not used" in gap and "no ESX Version column" in gap
+    assert "on 2 hosts, with the hosts of SiteB not read" in (
+        _by_name(out.records)["Virtual estate scope"].notes)
+    # The lists answer for the hosts where they are read.
+    shutil.copytree(LISTS, tmp_path / "lists")
+    assert rvtools.read(_ctx(exports, {"vsphere_lists": str(tmp_path / "lists")})).gaps == []
+
+
+def test_a_missing_guest_column_and_a_row_with_no_machine_are_said(exports):
+    site_b = next(exports.glob("SiteB*"))
+    _renamed(site_b, "vInfo", "OS according to the configuration file")
+    wb = openpyxl.load_workbook(site_b)
+    wb["vInfo"].append([None, "poweredOn", False, False, "efi", True, None, None])
+    wb.save(site_b)
+    gaps = rvtools.read(_ctx(exports)).gaps
+    assert len(gaps) == 2
+    assert "of its 4 rows, 1 row with nothing under VM was left out" in gaps[0]
+    assert "no OS according to the configuration file column" in gaps[1]
+
+
+def test_a_sheet_whose_contents_are_damaged_is_a_gap(exports):
+    site_b = next(exports.glob("SiteB*"))
+    with zipfile.ZipFile(site_b) as z:
+        parts = {n: z.read(n) for n in z.namelist()}
+    first = min(n for n in parts if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+    parts[first] = parts[first][:-200]
+    with zipfile.ZipFile(site_b, "w") as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    [gap] = rvtools.read(_ctx(exports)).gaps
+    assert site_b.name in gap

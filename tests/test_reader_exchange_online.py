@@ -18,6 +18,7 @@ at a time, so each test states the configuration it grades.
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -127,11 +128,22 @@ def test_a_zip_reads_as_the_folder_does(tmp_path, result):
     assert [a.extra for a in zipped.records[:-1]] == [a.extra for a in result.records[:-1]]
 
 
+def _whole(cmdlet: str, obj: dict) -> dict:
+    """``obj`` with the properties it leaves out present and null, as a cmdlet's objects have them."""
+    out = dict(obj)
+    for group in eo.READS[cmdlet].needed:
+        names = (group,) if isinstance(group, str) else group
+        if not any(n in out for n in names):
+            out[names[0]] = None
+    return out
+
+
 def _write(folder: Path, readings: dict[str, list], failed: dict[str, str] | None = None,
            pulled: str = "2030-01-31T0900Z") -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     manifest = []
-    for cmdlet, objs in readings.items():
+    for cmdlet, given in readings.items():
+        objs = [_whole(cmdlet, o) for o in given]
         (folder / f"{cmdlet}.json").write_text(json.dumps(objs), encoding="utf-8")
         manifest.append({"command": cmdlet, "ok": True, "count": len(objs),
                          "file": f"{cmdlet}.json"})
@@ -152,6 +164,45 @@ def test_a_failed_or_missing_reading_is_a_gap(tmp_path):
     assert kinds["Get-AntiPhishPolicy"] == coverage.NOT_COLLECTED
     assert len(got.gaps) == len(eo.READINGS) - 1
     assert [a.name for a in got.records] == [eo.SCOPE_ROW]
+
+
+@pytest.fixture()
+def folder(tmp_path) -> Path:
+    return Path(shutil.copytree(FIXTURE, tmp_path / "export"))
+
+
+def _one_failed(folder: Path, cmdlet: str) -> str:
+    """The one gap, with the cmdlet's reading left out of the rows and every other one in."""
+    got = eo.read(_ctx(folder))
+    [gap] = got.gaps
+    assert f"`{cmdlet}`" in gap and coverage.kind_of(gap) == coverage.COULD_NOT_TEST
+    counts = got.records[-1].extra["counts"]
+    assert set(counts) == set(eo.READINGS) - {cmdlet}
+    return str(gap)
+
+
+@pytest.mark.parametrize(("cmdlet", "group"), [
+    (c, g) for c, spec in eo.READS.items() for g in spec.needed
+    if c != "Get-ATPProtectionPolicyRule"])
+def test_a_property_no_object_has_is_one_gap_that_names_it(folder, cmdlet, group):
+    path = folder / f"{cmdlet}.json"
+    names = (group,) if isinstance(group, str) else group
+    path.write_text(json.dumps([{f"x{k}" if k in names else k: v for k, v in o.items()}
+                                for o in json.loads(path.read_text(encoding="utf-8-sig"))]))
+    assert names[0] in _one_failed(folder, cmdlet)
+
+
+@pytest.mark.parametrize(("content", "why"), [
+    ("", "is empty"), ("[{", "not readable JSON"), ('"text"', "other than the cmdlet's objects"),
+    ('[{}, "text"]', "other than the cmdlet's objects"), ("[]", "the manifest says")])
+def test_a_file_that_is_not_what_the_cmdlet_gave_is_one_gap(folder, content, why):
+    (folder / "Get-InboundConnector.json").write_text(content)
+    assert why in _one_failed(folder, "Get-InboundConnector")
+
+
+def test_a_cmdlet_that_found_nothing_is_an_answer(result):
+    assert result.records[-1].extra["counts"]["Get-ATPProtectionPolicyRule"] == 0
+    assert result.gaps == []
 
 
 @pytest.mark.parametrize("make, why", [

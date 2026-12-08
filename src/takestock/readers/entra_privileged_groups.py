@@ -46,7 +46,6 @@ a gap when the export holds one. No person's name is written.
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -54,7 +53,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from ._entra import col
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
@@ -63,9 +62,11 @@ NAME = "entra_privileged_groups"
 #: The role that can grant every other role, as Microsoft names it in every tenant.
 TOP_ROLE = "global administrator"
 
-#: Member counts a paged directory query stops on; a group with exactly one
-#: of these may have more members than the export lists.
-PAGE_CEILINGS = (99, 100, 199, 200, 499, 500, 999, 1_000)
+#: Member counts one page of Microsoft Graph's group members stops on: "The default and maximum
+#: page size is 100 and 999 group objects respectively"
+#: (https://learn.microsoft.com/en-us/graph/api/group-list-members, read 2026-12-09). A group
+#: with exactly one of these may have more members than the export lists.
+PAGE_CEILINGS = (100, 999)
 
 #: The marker Microsoft Entra puts in a guest account's user principal name.
 GUEST_MARKER = "#EXT#"
@@ -76,14 +77,22 @@ POINT_IN_TIME = ("Membership is as it was when the export was taken, and changes
                  "seen")
 
 
-def _read_csv(path: Path | None) -> tuple[list[dict], str]:
-    if path is None or not path.exists():
-        return [], ""
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            return list(csv.DictReader(fh)), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
+#: What each export must hold (:mod:`._table`). A group's row with no member says the group
+#: is empty, so ``member_id`` is no key. ``account_enabled`` has a gap of its own.
+READS: dict[str, _table.ReadSpec] = {
+    "members": _table.ReadSpec(
+        "membership export of the groups holding directory roles", _table.NO_LIMIT_KNOWN,
+        needed=("group_id", "group_name", "member_id", "member_type", "member_upn"),
+        may_be_blank=("group_name", "member_upn"), keys=("group_id",),
+        also=("account_enabled",)),
+    "roles": _table.ReadSpec(
+        "Microsoft Entra role assignment export", _table.NO_LIMIT_KNOWN,
+        needed=("RoleDisplayName", "PrincipalId", "PrincipalType"), keys=("PrincipalId",),
+        optional={"PrincipalDisplayName":
+                  "A group with no members listed is named by its object ID."},
+        lost=("The assignments it holds are in no count, so the number of people who can act "
+              "with a directory role may be too low.")),
+}
 
 
 class Roster:
@@ -290,34 +299,28 @@ def population_row(members: Membership, roster: Roster, source_name: str, when: 
 def step(ctx: Context) -> StepResult:
     """The plug-in's step."""
     path = _entra.primary(ctx, "members")
-    member_rows, unreadable = _read_csv(path)
-    if not member_rows:
-        why = ("none was named, as the reader's input or under settings: members"
-               if path is None else
-               f"{path.name} could not be read ({unreadable})" if unreadable else
-               f"{path.name} does not exist" if not path.exists() else
-               f"{path.name} holds no rows")
-        return StepResult(gaps=[_no_membership(why)])
+    export = _entra.read_rows(path, READS["members"])
+    if not export.rows:
+        return StepResult(gaps=[_no_membership(
+            export.problem or "none was named, as the reader's input or under settings: members")])
     assert path is not None
     members = Membership()
-    for row in member_rows:
+    for row in export.rows:
         members.add(row)
     roster = Roster()
-    role_unreadable = ""
-    for role_path in _entra.paths(ctx, "roles"):
-        rows, problem = _read_csv(role_path)
-        role_unreadable = role_unreadable or problem
-        for row in rows:
+    role_files = [_entra.read_rows(p, READS["roles"]) for p in _entra.paths(ctx, "roles")]
+    for reading in role_files:
+        for row in reading.rows:
             roster.add(row)
     if not roster.rows:
-        return StepResult(gaps=[_no_roster(role_unreadable)])
+        return StepResult(gaps=[_no_roster("; ".join(r.problem for r in role_files))])
 
     when = file_mtime_date(path) or ""
     source_name = ("Microsoft Entra role-assignable group membership export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
     assets = group_rows(members, roster, source_name, when)
     assets.append(population_row(members, roster, source_name, when, path))
-    gaps: list[str] = []
+    gaps: list[coverage.Gap] = [g for r in (export, *role_files) for g in r.gaps()]
     if members.enabled_unrecorded:
         gaps.append(coverage.gap(
             coverage.EXTENT_UNKNOWN,
@@ -353,7 +356,7 @@ def step(ctx: Context) -> StepResult:
     return StepResult(records=assets, gaps=gaps)
 
 
-def _no_membership(why: str) -> str:
+def _no_membership(why: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no membership export of the groups holding directory roles was read: {why}. "
@@ -366,11 +369,11 @@ def _no_membership(why: str) -> str:
                  "(entra_privileged_groups) and name its CSV as the reader's input."))
 
 
-def _no_roster(unreadable: str) -> str:
+def _no_roster(problem: str) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "no directory role assignment export was read beside the membership export"
-        + (f" (one could not be read: {unreadable})" if unreadable else "")
+        + (f" ({problem})" if problem else "")
         + ". Without it, which roles each group holds, and who holds one directly, are not "
           "known, so membership says nothing about privilege",
         impact=("Counted from membership alone, the population leaves out everyone holding a "

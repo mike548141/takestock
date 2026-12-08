@@ -139,6 +139,15 @@ def test_no_gap_when_the_named_list_exports_answer_it(tmp_path):
     assert len(vmware.read(_ctx(None, {"vsphere_lists": str(empty)})).gaps) == 1
 
 
+def test_a_named_export_that_cannot_be_read_is_said_though_the_lists_answer(tmp_path):
+    shutil.copytree(LISTS, tmp_path / "lists")
+    path = tmp_path / "vm.csv"
+    path.write_text("label,state\nexample-app-09,yes\n")
+    [gap] = vmware.read(_ctx(path, {"vsphere_lists": str(tmp_path / "lists")})).gaps
+    assert "vm.csv has no name" in gap
+    assert coverage.impact_kind_of(gap) == coverage.NARROWS_CONFIDENCE
+
+
 def test_the_declaration():
     p = vmware.PLUGIN
     assert (p.name, p.kind, p.input, p.gap_prefix) == ("vmware", "general", "", False)

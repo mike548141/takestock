@@ -378,7 +378,8 @@ def test_the_ordinary_ways_a_saved_table_differs_are_read(tmp_path, data):
 
 def test_a_second_heading_starts_a_table_with_no_blank_line_before_it(tmp_path):
     c = _read(tmp_path, "workloads",
-              _table(("NAMESPACE", "NAME", "READY"), ("shop", "deployment.apps/web", "1/1"))
+              _table(("NAMESPACE", "NAME", "READY", "IMAGES"),
+                     ("shop", "deployment.apps/web", "1/1", "web:1.0"))
               + _table(("NAMESPACE", "NAME", "REVISION", "DESIRED", "CURRENT"),
                        ("a-longer-namespace", "deploymentconfig.apps/ledger", "3", "1", "1")))
     assert [(w["namespace"], w["kind"], w["name"], w["ready"]) for w in c["workloads"]] == [
@@ -429,6 +430,32 @@ def test_absent_columns_and_repeated_or_blank_rows_are_reported(tmp_path):
     [u] = c["unread"]
     assert "no column CONTAINERS, IMAGES" in u["why"]
     assert "1 row(s) not read, repeating" in u["why"] and "with no NAMESPACE or no POD" in u["why"]
+
+
+def test_a_node_table_without_a_node_that_pods_run_on_may_be_short(tmp_path):
+    folder = _copy(tmp_path)
+    path = folder / "alpha-nodes.txt"
+    lines = path.read_text().splitlines(keepends=True)
+    before = _alpha(openshift_export.read_folder(folder))
+    used = {p["node"] for p in before["pods"]}
+    path.write_text("".join(ln for ln in lines if ln.split()[0] != min(used - {""})))
+    after = _alpha(openshift_export.read_folder(folder))
+    assert len(after["nodes"]) == len(before["nodes"]) - 1
+    new = [u for u in after["unread"] if u not in before["unread"]]
+    assert [(u["file"], u["whole"]) for u in new] == [("alpha-nodes.txt", False)]
+    assert "may be short: 1 node(s) that pods run on" in new[0]["why"]
+
+
+@pytest.mark.parametrize(("kind", "column"), [
+    (k, str(c)) for k, spec in openshift_export.READS.items() for c in (*spec.needed, *spec.optional)])
+def test_a_renamed_column_is_said_for_every_kind_of_file(tmp_path, kind, column):
+    spec = openshift_export.READS[kind]
+    names = tuple(dict.fromkeys(str(c) for c in (*spec.needed, *spec.optional)))
+    row = tuple(f"{n.lower()}-1" for n in names)
+    assert _read(tmp_path, kind, _table(names, row))["unread"] == []
+    [u] = _read(tmp_path, kind, _table(tuple("X" + n if n == column else n for n in names), row))[
+        "unread"]
+    assert column in u["why"]
 
 
 def test_the_cluster_file_gives_its_url_past_a_warning(tmp_path):

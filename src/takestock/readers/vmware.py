@@ -48,7 +48,6 @@ protection of its keys; and any machine or cluster not in the export.
 
 from __future__ import annotations
 
-import csv
 from pathlib import Path
 
 from .. import coverage, roles
@@ -77,6 +76,19 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     "key_provider": ("key_provider", "kms", "kms_name", "key_provider_name"),
     "key_provider_type": ("key_provider_type", "provider_type", "kms_type"),
     "cipher": ("cipher", "algorithm"),
+}
+
+#: What the export must hold (:mod:`._table`). With neither an encryption state, a key provider
+#: nor a cipher, every machine would read as not encrypted.
+READS: dict[str, _table.ReadSpec] = {
+    "machines": _table.ReadSpec(
+        "VMware encryption export", _table.NO_LIMIT_KNOWN,
+        needed=("name", ("encrypted", "key_provider", "cipher")),
+        optional={
+            "scope": ("Every row is read as a virtual machine, so a vSAN cluster in the export is "
+                      "graded as one."),
+            ("key_provider", "key_provider_type"): "Who holds the encryption keys is not known."},
+        also=("cipher", "encrypted")),
 }
 
 register_informational_prefixes("vm-encryption-off")
@@ -175,33 +187,30 @@ def row_for(row: dict[str, str], source_name: str, collected_at: str,
 
 def read(ctx: Context) -> StepResult:
     """The plug-in's step: one row per machine or cluster, or the gap saying none was read."""
-    rows: list[dict[str, str]] = []
-    why = "no input was given"
     path: Path | None = ctx.input
-    if path is not None:
-        try:
-            rows = _table.read(path)
-            why = f"{path.name} holds no rows"
-        except (OSError, UnicodeDecodeError, csv.Error) as exc:
-            why = f"{path.name} could not be read as CSV ({exc})"
-    if not rows or path is None:
-        if vm_lists_present(lists_folder(ctx)):
-            return StepResult()
-        return StepResult(gaps=[_none_read(why)])
+    listed = vm_lists_present(lists_folder(ctx))
+    if path is None:
+        return StepResult() if listed else StepResult(gaps=[_none_read("no input was given", False)])
+    reading = _table.read_checked(path, READS["machines"], COLUMNS)
+    if not reading.rows:
+        return StepResult(gaps=[_none_read(reading.problem, listed)])
     # The export carries no date of its own, so the file's date stands for
     # when it was made.
     when = file_mtime_date(path)
     source_name = ("VMware vSphere encryption export (PowerCLI), "
                    + (f"file dated {when}" if when else "file date unavailable"))
-    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in rows])
+    return StepResult(records=[row_for(r, source_name, when or "", ctx.policy) for r in reading.rows],
+                      gaps=reading.gaps())
 
 
-def _none_read(why: str) -> coverage.Gap:
+def _none_read(why: str, listed: bool) -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         f"no VMware VM Encryption or vSAN encryption export was read: {why}",
-        impact_kind=coverage.CHANGES_CONCLUSION,
-        impact=("Whether the virtual machines' disks are encrypted where they are stored is "
+        impact_kind=coverage.NARROWS_CONFIDENCE if listed else coverage.CHANGES_CONCLUSION,
+        impact=("The virtual machines' encryption is read from the vSphere Client's lists alone. "
+                "vSAN encryption and who holds the keys are not known." if listed else
+                "Whether the virtual machines' disks are encrypted where they are stored is "
                 "not known, for every machine and cluster. Encryption measured elsewhere "
                 "does not answer it, and the absence of an answer is not evidence that they "
                 "are unencrypted."),

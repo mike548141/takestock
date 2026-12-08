@@ -104,9 +104,21 @@ def test_a_row_with_no_id_and_no_name_is_counted_but_no_machine(tmp_path):
     assert rows["Outbound connection scope"].extra["machines"] == "1"
 
 
-def test_a_blank_count_counts_one_event(tmp_path):
+def test_a_count_that_cannot_be_read_is_left_out_and_said(tmp_path):
+    path = _export(tmp_path / "c.csv", [{"aid": "a1", "RemotePort": "80", "_count": "1,200"},
+                                        {"aid": "a2", "RemotePort": "80", "_count": ""},
+                                        {"aid": "a3", "RemotePort": "80", "_count": "many"}])
+    out = _run(path)
+    http = by_name(out.records)["Outbound http (80/tcp)"]
+    assert http.usage_count == 1200 and http.hosts_count == 3
+    assert len(out.gaps) == 1 and "2 cells under _count do not hold a number" in out.gaps[0]
+
+
+def test_an_export_with_no_count_that_can_be_read_is_not_used(tmp_path):
     path = _export(tmp_path / "c.csv", [{"aid": "a1", "RemotePort": "80", "_count": ""}])
-    assert by_name(_run(path).records)["Outbound http (80/tcp)"].usage_count == 1
+    out = _run(path)
+    assert out.records == [] and len(out.gaps) == 1
+    assert "no row of c.csv has a value that can be read under _count" in out.gaps[0]
 
 
 def test_other_headings_are_named_in_settings(tmp_path):

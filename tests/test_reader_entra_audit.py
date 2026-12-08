@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from entra_helpers import by_name, ctx, guid, write
+from entra_helpers import by_name, ctx, guid, stop_at, write
 
 from takestock import coverage, plugin_kinds
 from takestock.readers import entra_audit, library
@@ -137,15 +137,30 @@ def test_the_filtered_download_supplies_the_role_history(tmp_path):
     assert not any("Example future role activity" in g for g in result.gaps)
 
 
-def test_a_download_at_its_limit(tmp_path):
-    rows = [{"Date (UTC)": f"2030-04-0{1 + i // 500}T00:00:00Z", "Category": "UserManagement",
+def test_a_download_at_its_limit(tmp_path, monkeypatch):
+    stop_at(monkeypatch, entra_audit, "audit", 20)
+    rows = [{"Date (UTC)": f"2030-04-0{1 + i // 10}T00:00:00Z", "Category": "UserManagement",
              "Service": "Core Directory", "Activity": "Update user", "Result": "success"}
-            for i in range(1_000)]
+            for i in range(20)]
     path = write(tmp_path / "audit.csv", COLUMNS, rows)
     result = entra_audit.step(ctx(entra_audit.PLUGIN, path))
-    assert "dirlog-scope-ceiling:1000" in by_name(result.records)[
+    assert "dirlog-scope-ceiling:20" in by_name(result.records)[
         "Directory change-record scope"].flags
-    assert any("download limit" in g for g in result.gaps)
+    [said] = [g for g in result.gaps if "may be short" in g]
+    assert "audit.csv" in said and "exactly 20 rows" in said
+
+
+def test_the_role_columns_are_needed_when_the_role_history_comes_from_the_one_file(tmp_path):
+    columns = [c for c in COLUMNS if c != "ActorDisplayName"]
+    rows = [{k: v for k, v in _failure(1, n).items() if k in columns} for n in range(4)]
+    path = write(tmp_path / "audit.csv", columns, rows)
+    alone = entra_audit.step(ctx(entra_audit.PLUGIN, path))
+    assert alone.records == [] and "audit.csv has no ActorDisplayName column" in alone.gaps[0]
+    filtered = write(tmp_path / "roles.csv", COLUMNS, [
+        _role(2, "Add member to role", "Example Administrator", "holder-a@example.test")])
+    both = entra_audit.step(ctx(entra_audit.PLUGIN, path, {"role_changes": str(filtered)}))
+    assert "Directory change-record scope" in by_name(both.records)
+    assert not [g for g in both.gaps if "ActorDisplayName" in g]
 
 
 def test_nothing_given():

@@ -74,18 +74,17 @@ only when none is in the export, then says none was seen.
 **Truncation.** A CQL ``groupBy()`` that reaches its limit (20,000 groups
 unless ``limit`` raises it) may return incomplete results. An export whose
 row count equals ``settings: row_limit`` (default 20,000), or is a whole
-multiple of 10,000 at or above it, is read as cut short.
+multiple of 10,000 at or above it, may be short.
 
-**Coverage gaps.** No listener export: one gap. A listener export cut short,
-rows with no readable address, no address family, or IPv4 only: one gap
-each. No accept export, one cut short, or one with no machine column: one
+**Coverage gaps.** No listener export: one gap. A listener export that may be
+short, rows with no readable address, no address family, or IPv4 only: one gap
+each. No accept export, one that may be short, or one with no machine column: one
 gap. Machines in ``hosts`` with no listener row: one gap. No ``hosts``
 export: one optional gap.
 """
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -96,6 +95,7 @@ from ..plaintext import apply_posture, lookup, register_host_listener_source
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _entra, _table
+from ._falcon_traffic import LOGSCALE_LIMITS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon"
@@ -107,8 +107,7 @@ register_host_listener_source(NAME, NOTES_MARKER)
 LOOPBACK_FLAG = "loopback-only"
 register_informational_prefixes(LOOPBACK_FLAG)
 
-GROUPBY_URL = "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
-#: CQL ``groupBy()``'s default group limit (its documentation, :data:`GROUPBY_URL`).
+#: CQL ``groupBy()``'s default group limit (its documentation: ``GROUPBY_URL`` in :mod:`._falcon_traffic`).
 ROW_LIMIT = 20000
 #: More distinct unrecognised ports than this, held by one program on one machine, are one row.
 DYNAMIC_PORT_RUN = 20
@@ -219,25 +218,6 @@ def _value(row: Mapping[str, str], heading: Any) -> str:
     return _table.value(row, str(heading)).strip()
 
 
-def _rows(path: Path | None) -> tuple[list[dict[str, str]], str]:
-    """The file's rows and, when it could not be read, why ("" when it was read or not named)."""
-    if path is None:
-        return [], ""
-    if not path.exists():
-        return [], f"{path.name} was named and not found"
-    try:
-        return _table.read(path), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], f"{path.name} could not be read ({exc})"
-
-
-def _number(text: str) -> int:
-    try:
-        return int(text or 0)
-    except ValueError:
-        return 0
-
-
 def looks_cut_short(rows: int, limit: int = ROW_LIMIT) -> bool:
     """Whether a row count looks like a query limit rather than an answer.
 
@@ -246,6 +226,10 @@ def looks_cut_short(rows: int, limit: int = ROW_LIMIT) -> bool:
     the same way: it catches a limit raised to 50,000 or 100,000 and reached.
     """
     return rows == limit or (rows >= limit and rows % 10000 == 0)
+
+
+def _cut_short(reading: _table.Reading, limit: int) -> bool:
+    return reading.limit is not None or looks_cut_short(reading.held, limit)
 
 
 def split_port(service: str, transport: str = "") -> tuple[str, str]:
@@ -260,6 +244,38 @@ def split_port(service: str, transport: str = "") -> tuple[str, str]:
         return "", ""
     trans = (trans or transport).strip().lower()
     return port, TRANSPORTS.get(trans, trans)
+
+
+_MACHINE = ("sensor_id", "host")
+#: What each export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "listeners": _table.ReadSpec(
+        "CrowdStrike Falcon listener export", LOGSCALE_LIMITS,
+        needed=(_MACHINE, "port"), keys=(_MACHINE, "port"),
+        counts=("events",), forms={"port": lambda text: split_port(text)[0]},
+        optional={"events": "How often each listener was opened is not known."},
+        # The program is also in the accept export, and a missing address has a gap of its own.
+        also=("transport", "program", "bind_scope", "address_family", "bind_address", "bound_v4",
+              "bound_v6")),
+    "accepts": _table.ReadSpec(
+        "CrowdStrike Falcon accept export", LOGSCALE_LIMITS,
+        needed=("port", "events"), keys=("port",),
+        counts=("events",), forms={"port": lambda text: split_port(text)[0]},
+        optional={"program": ("A listener the listener export names no program for is left "
+                              "without one.")},
+        also=("transport", *_MACHINE)),
+    "hosts": _table.ReadSpec(
+        "CrowdStrike Falcon host export", LOGSCALE_LIMITS,
+        needed=("sensor_id",), keys=("sensor_id",),
+        optional={"os": "Listeners are listed without their machine's operating system.",
+                  "machine_type": "Listeners are listed without their machine's type."},
+        also=("host",)),
+    "host_types": _table.ReadSpec(
+        "further CrowdStrike Falcon export of machine types", LOGSCALE_LIMITS,
+        needed=("sensor_id", "machine_type"), keys=("sensor_id",),
+        lost=("A machine whose type this export would have corrected keeps the one first "
+              "reported.")),
+}
 
 
 def _service(row: Mapping[str, str], heads: Mapping[str, Any]) -> str:
@@ -346,17 +362,19 @@ def _machine_type(raw: str) -> str:
     return PRODUCT_TYPES.get(raw.strip(), raw.strip())
 
 
-def host_types(paths: list[Path], heads: Mapping[str, Any]) -> dict[str, list[str]]:
-    """Every machine type the further exports give each sensor ID, in the order read."""
+def host_types(paths: list[Path], heads: Mapping[str, Any],
+               spec: _table.ReadSpec) -> tuple[dict[str, list[str]], list[coverage.Gap]]:
+    """Every machine type the further exports give each sensor ID, in the order read, and their gaps."""
     out: dict[str, list[str]] = {}
+    gaps: list[coverage.Gap] = []
     for path in paths:
-        rows, _why = _rows(path)
-        for r in rows:
-            sid = _value(r, heads["sensor_id"])
+        reading = _table.read_checked(path, spec, heads)
+        gaps += reading.gaps()
+        for r in reading.rows:
             kind = _machine_type(_value(r, heads["machine_type"]))
-            if sid and kind:
-                out.setdefault(sid, []).append(kind)
-    return out
+            if kind:
+                out.setdefault(_value(r, heads["sensor_id"]), []).append(kind)
+    return out, gaps
 
 
 def resolve_type(sid: str, reported: str, others: Mapping[str, list[str]]) -> str:
@@ -388,16 +406,16 @@ def _no_listeners_gap(why: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _cut_short_listeners_gap(rows: int) -> coverage.Gap:
+def _cut_short_listeners_gap(name: str, rows: int) -> coverage.Gap:
     return coverage.gap(
         coverage.EXTENT_UNKNOWN,
-        f"the CrowdStrike Falcon listener export holds {rows:,} rows, the query limit or a "
-        "round multiple of it, so it was probably cut short and an unknown number of "
-        "listeners are missing. Raise or narrow every limit in the query (join()'s "
+        f"the CrowdStrike Falcon listener export {name} may be short: it holds {rows:,} rows, a "
+        "query limit or a round number above one, so an unknown number of listeners may be "
+        "missing. Raise or narrow every limit in the query (join()'s "
         "subquery is capped at 200,000 rows, so shorten the period if programs come back "
         "blank).",
         impact_kind=coverage.CHANGES_CONCLUSION,
-        impact=("Every count of services is a floor, by an amount not known: read each as "
+        impact=("Every count of services may be too low, by an amount not known: read each as "
                 "'at least this many'."),
         harvest="Re-run the listener query with its limits raised, then re-run takestock.",
         nature=coverage.NO_DATA)
@@ -459,14 +477,14 @@ def _no_accepts_gap(why: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _cut_short_accepts_gap(rows: int) -> coverage.Gap:
+def _cut_short_accepts_gap(name: str, rows: int) -> coverage.Gap:
     return coverage.gap(
         coverage.EXTENT_UNKNOWN,
-        f"the CrowdStrike Falcon accept export holds {rows:,} rows, the query limit or a "
-        "round multiple of it, so it was probably cut short. Raise the query's limits or "
-        "narrow it, and re-run.",
+        f"the CrowdStrike Falcon accept export {name} may be short: it holds {rows:,} rows, a "
+        "query limit or a round number above one. Raise the query's limits or narrow it, and "
+        "re-run.",
         impact_kind=coverage.NARROWS_CONFIDENCE,
-        impact=("Use counts rest on part of the traffic, so a service can look unused and be "
+        impact=("Use counts may rest on part of the traffic, so a service can look unused and be "
                 "busy. The encryption findings do not depend on them."),
         harvest="Re-run the accept query with its limits raised, then re-run takestock.",
         nature=coverage.NO_DATA)
@@ -510,7 +528,7 @@ def _no_hosts_gap(why: str) -> coverage.Gap:
         coverage.NOT_COLLECTED,
         "no CrowdStrike Falcon host export was read: what kind of machine each listener is on, "
         "and which machines produced no listener row" + (f"; {why}" if why else ""),
-        required=False,
+        required=bool(why),
         impact_kind=coverage.NARROWS_CONFIDENCE,
         impact=("Listeners are listed without their machine's type, and a machine that "
                 "produced no listener row cannot be told from one that does not exist."),
@@ -534,11 +552,15 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
     table = port_table or {}
     gaps: list[coverage.Gap] = []
 
-    listeners, why = _rows(listeners_path)
+    listened = _table.read_checked(listeners_path, READS["listeners"], lh)
+    listeners = [r for r in listened.rows if split_port(_service(r, lh))[0]]
     if not listeners:
-        return [], [_no_listeners_gap(why or "the file named holds no rows")]
-    accept_rows, accept_why = _rows(accepts)
-    host_rows, host_why = _rows(hosts)
+        return [], [_no_listeners_gap(listened.problem)]
+    listeners_short = _cut_short(listened, row_limit)
+    accepted = _table.read_checked(accepts, READS["accepts"], ah)
+    accept_rows = [r for r in accepted.rows if split_port(_service(r, ah))[0]]
+    hosted = _table.read_checked(hosts, READS["hosts"], hh)
+    host_rows = hosted.rows
 
     when = file_mtime_date(listeners_path) or ""
     source_name = ("CrowdStrike Falcon listener export, "
@@ -548,14 +570,13 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
 
     # The machines, by sensor ID: the sensor ID is stable where a machine name can be
     # renamed, left blank or shared.
-    others = host_types(type_paths or [], th)
+    others, type_gaps = host_types(type_paths or [], th, READS["host_types"])
     machines: dict[str, dict[str, str]] = {}
     for r in host_rows:
         sid = _value(r, hh["sensor_id"])
-        if sid:
-            reported = _machine_type(_value(r, hh["machine_type"]))
-            machines[sid] = {"name": _value(r, hh["host"]), "os": _value(r, hh["os"]),
-                             "type": resolve_type(sid, reported, others)}
+        reported = _machine_type(_value(r, hh["machine_type"]))
+        machines[sid] = {"name": _value(r, hh["host"]), "os": _value(r, hh["os"]),
+                         "type": resolve_type(sid, reported, others)}
 
     # The accept export, indexed by machine and port, and by port alone. A port's
     # estate-wide total is never written as one machine's use: it would multiply
@@ -570,7 +591,7 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
         program = _value(r, ah["program"])
         service = _service(r, ah)
         who = _value(r, ah["sensor_id"]) or _value(r, ah["host"])
-        n = _number(_value(r, ah["events"]))
+        n = _table.count(_value(r, ah["events"]))
         used_program[(program, service)] = used_program.get((program, service), 0) + n
         used_port[service] = used_port.get(service, 0) + n
         if program:
@@ -605,7 +626,7 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
             per_family[family] += 1
         key = (_value(r, lh["host"]), _value(r, lh["sensor_id"]), _service(r, lh))
         g = grouped.setdefault(key, {"row": r, "events": 0, "families": set(), "scopes": set()})
-        g["events"] += _number(_value(r, lh["events"]))
+        g["events"] += _table.count(_value(r, lh["events"]))
         if family:
             g["families"].add(family)
         if scope:
@@ -700,8 +721,11 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
         apply_posture(asset, table, transport, host_listener=True)
         out.append(asset)
 
-    if looks_cut_short(len(listeners), row_limit):
-        gaps.append(_cut_short_listeners_gap(len(listeners)))
+    if listeners_short:
+        gaps.append(_cut_short_listeners_gap(listeners_path.name, listened.held))
+    for reading in (listened, accepted, hosted):
+        gaps += reading.gaps(says_limit=reading is not hosted)
+    gaps += type_gaps
     if no_address:
         gaps.append(_no_address_gap(no_address, len(listeners)))
     if not any(per_family.values()):
@@ -710,9 +734,9 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
         gaps.append(_ipv4_only_gap(per_family[IPV4]))
 
     if not accept_rows:
-        gaps.append(_no_accepts_gap(accept_why))
-    elif looks_cut_short(len(accept_rows), row_limit):
-        gaps.append(_cut_short_accepts_gap(len(accept_rows)))
+        gaps.append(_no_accepts_gap(accepted.problem))
+    elif accepts is not None and _cut_short(accepted, row_limit):
+        gaps.append(_cut_short_accepts_gap(accepts.name, accepted.held))
     elif not per_machine:
         gaps.append(_accepts_without_host_gap())
 
@@ -740,9 +764,9 @@ def read(listeners_path: Path, *, accepts: Path | None = None, hosts: Path | Non
         if blind:
             kinds = sorted({f"{m.get('os', '?')} {m.get('type', '?')}" for m in blind})
             gaps.append(_blind_hosts_gap(len(blind), len(machines), kinds,
-                                         looks_cut_short(len(listeners), row_limit)))
+                                         listeners_short))
     elif not host_rows:
-        gaps.append(_no_hosts_gap(host_why))
+        gaps.append(_no_hosts_gap(hosted.problem))
 
     if uncounted:
         out.append(CryptoAsset(

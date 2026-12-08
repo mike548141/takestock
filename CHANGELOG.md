@@ -1061,6 +1061,37 @@ command line or a file format, and its entry says how.
 
 ### Changed
 
+- **Every library reader checks that its exports are whole.** Each reader
+  declares what its files must hold (`READS` in its module) and reads them
+  against that (`takestock.readers._table`). A file without a column the answer
+  rests on, or with headings and no rows, is now not read, and a coverage gap
+  names the missing columns, where a renamed column used to read as blank. Rows
+  and cells that cannot be read are left out and counted in a gap. A file whose
+  row count is exactly a limit its publisher documents is read, with a gap saying
+  it may be short. See `docs/COLLECTORS.md` § *When an export is not whole*. A
+  whole file gives the rows it gave before. What else changes:
+  - A count that is blank or cannot be read adds nothing to a total. Some
+    CrowdStrike Falcon readers took it as 1 and others as 0, without saying so.
+  - The Microsoft Entra readers know the two download limits Microsoft publishes
+    and no longer treat other round counts as limits. `entra_privileged_groups`
+    knows only the two page sizes Microsoft Graph publishes for group members.
+  - `falcon_estate_coverage` writes no `Estate coverage` row unless it has read
+    both the host list and the discovered asset list. With the second alone it
+    reported that no machine had a sensor.
+  - `vmware` reports a named export it could not read even when the vSphere lists
+    answer its questions.
+  - `vsphere_lists` reports a list that is there for one site and not another, and
+    takes `settings: sites:`, the sites there should be. `read_folder` has a new
+    `gaps` key.
+  - `falcon_tls_clienthello`'s `platforms: os_column` defaults to `os_version`.
+  - `falcon_software` leaves out a register row with more values than headings
+    and says so.
+  - Several functions inside the reader modules take or return a `Reading`, which
+    carries its own gaps, instead of rows and a message.
+
+- **A `general` plug-in that is given an input and returns no row, gap or summary
+  gets a coverage gap**, as plug-ins of the other kinds do.
+
 - **`vsphere_lists` grades more guest types.** A guest type no lifecycle line
   matches by its own name is looked up again through
   `data/guest-os-products.yaml`, so a Windows Server guest type is graded

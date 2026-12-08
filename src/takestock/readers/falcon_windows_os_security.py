@@ -84,8 +84,9 @@ machines, since a machine can have more than one row.
 
 from __future__ import annotations
 
+import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,7 @@ from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
 from . import _falcon_platform as _fp
+from . import _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_windows_os_security"
@@ -135,8 +137,46 @@ CONTROLS: tuple[tuple[str, str], ...] = (
 HEADINGS: dict[str, str] = {"machine": "hostname", "mac": "mac_address",
                             **{field: field for field, _ in CONTROLS}}
 
+#: What each export must hold (:mod:`._table`). The columns ``settings: unidentified:`` names
+#: are added to the first when it is read.
+READS: dict[str, _table.ReadSpec] = {
+    "machines": _table.ReadSpec(
+        "CrowdStrike Falcon Windows platform protection export", _table.NO_LIMIT_KNOWN,
+        needed=("machine", tuple(field for field, _ in CONTROLS)), keys=("machine",),
+        optional={field: "A protection whose column is missing has no row."
+                  for field, _ in CONTROLS},
+        also=("mac",), every_column=True),
+    "compare": _table.ReadSpec(
+        "second reading of the Windows platform protections", _table.NO_LIMIT_KNOWN,
+        needed=("host", "signals"),
+        lost="No protection is checked against a second reading, so a misread column is not caught."),
+    "platforms": _fp.platforms_spec(
+        "Whether the export covers every Windows machine is not checked."),
+}
+
 ON, OFF, UNAVAILABLE = ("enabled",), ("disabled",), ("not available", "unavailable")
 YES, NO = ("yes", "true"), ("no", "false")
+
+
+def _records(path: Path) -> tuple[list[Any], str]:
+    """A JSON array's values, or ([], why)."""
+    if not path.exists():
+        return [], f"{path.name} was named and not found"
+    try:
+        records = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return [], f"{path.name} could not be read as JSON"
+    return (records, "") if isinstance(records, list) else ([], f"{path.name} is not a JSON array")
+
+
+def _event(record: object) -> dict[str, Any] | None:
+    """The event a record is, or holds as JSON under ``@rawstring``; None when neither."""
+    raw = record.get("@rawstring") if isinstance(record, dict) else None
+    try:
+        event = json.loads(raw) if isinstance(raw, str) else record
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
 
 
 class SecondReading:
@@ -149,31 +189,36 @@ class SecondReading:
         self.yes = _fp.words(conf.get("yes"), YES)
         self.no = _fp.words(conf.get("no"), NO)
         self.signals: dict[str, Mapping[str, Any]] = {}
+        self.gaps: list[coverage.Gap] = []
         path = _fp.file_setting(ctx, conf)
+        if path is None:
+            return
         host_field = str(conf.get("host_field") or "")
-        if path is None or not host_field or not path.exists():
-            return
-        try:
-            records = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            return
-        if not isinstance(records, list):
-            return
         signals_field = str(conf.get("signals_field") or "")
-        for rec in records:
-            if not isinstance(rec, dict):
-                continue
-            raw = rec.get("@rawstring")
-            try:
-                event = json.loads(raw) if isinstance(raw, str) else rec
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            host = str(event.get(host_field) or "").strip().upper()
-            items = event.get(signals_field) if signals_field else event
-            if host and isinstance(items, dict):
-                self.signals[host] = items
+        # The fields are the profile's, so the declaration is written in its names for them.
+        spec = dataclasses.replace(
+            READS["compare"], needed=tuple(f for f in (host_field, signals_field) if f))
+        records, why = _records(path)
+        if not host_field:
+            why = why or "settings: compare: names no host_field, so no record can be matched"
+        events = [e for e in map(_event, records) if e is not None]
+        reading = _table.objects_checked(path, spec, events, len(records))
+        reading.problem = why or reading.problem
+        if not reading.problem:
+            for event in events:
+                host = str(event.get(host_field) or "").strip().upper()
+                items = event.get(signals_field) if signals_field else event
+                if not isinstance(items, dict):
+                    reading.misshapen += 1
+                elif host:  # one with no name matches nothing, and each row says how many matched
+                    self.signals[host] = items
+            absent = sorted({s for s in self.pairs.values()
+                             if not any(s in items for items in self.signals.values())})
+            if absent:
+                spec = dataclasses.replace(spec, optional={
+                    s: "A protection compared with it rests on one export." for s in absent})
+                reading.spec = spec
+        self.gaps = reading.gaps()
 
     def state(self, host: str, signal: str) -> str:
         """``on``, ``off`` or ``""`` for one machine's signal."""
@@ -181,20 +226,12 @@ class SecondReading:
         return "on" if value in self.yes else "off" if value in self.no else ""
 
 
-def platform_spread(ctx: Context, present: set[str]) -> tuple[dict[str, int], int]:
+def platform_spread(rows: Iterable[tuple[str, str]], present: set[str]) -> tuple[dict[str, int], int]:
     """The platform export's machines missing from this export, by operating system, and how
     many machines the platform export lists."""
-    conf = _fp.nested(ctx, "platforms")
-    rows, _, _ = _fp.load(_fp.file_setting(ctx, conf))
-    if not rows:
-        return {}, 0
-    hosts = _fp.heading_list(conf.get("host_column"), ("hostname",))
-    os_cols = _fp.heading_list(conf.get("os_column"), ("os_version",))
     seen: dict[str, str] = {}
-    for r in rows:
-        host = _fp.first(r, hosts).upper()
-        if host:
-            seen.setdefault(host, _fp.first(r, os_cols) or "unknown")
+    for host, os_name in rows:
+        seen.setdefault(host.upper(), os_name or "unknown")
     absent: dict[str, int] = {}
     for host, os_name in seen.items():
         if host not in present:
@@ -233,15 +270,21 @@ def _unidentified_gap(heading: str) -> coverage.Gap:
 
 def read(path: Path, ctx: Context) -> tuple[list[CryptoAsset], list]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
-    rows, header, unreadable = _fp.load(path)
-    if not rows:
-        return [], [_missing_gap(f"the file could not be read: {unreadable}" if unreadable
-                                 else "the file holds no rows")]
     s = ctx.settings or {}
     headings = _fp.columns(ctx, HEADINGS)
     on, off = _fp.words(s.get("on"), ON), _fp.words(s.get("off"), OFF)
     unavailable = _fp.words(s.get("unavailable"), UNAVAILABLE)
     unidentified = [str(h) for h in (s.get("unidentified") or [])]
+    spec = READS["machines"]
+    known = {*on, *off, *unavailable}
+    fields = [*(field for field, _ in CONTROLS), *unidentified]
+    reading = _table.read_checked(path, dataclasses.replace(
+        spec, optional={**spec.optional, **{h: "Its readings are not counted." for h in unidentified}},
+        forms=dict.fromkeys(fields, lambda text: text.lower() in known)),
+        {**headings, **{h: (h,) for h in unidentified}})
+    rows, header = reading.rows, [h for h in reading.header if h.strip()]
+    if not rows:
+        return [], [_missing_gap(reading.problem)]
     when = file_mtime_date(path) or ""
     source_name = ("CrowdStrike Falcon Windows platform protection export, "
                    + (f"file dated {when}" if when else "file date unavailable"))
@@ -250,7 +293,8 @@ def read(path: Path, ctx: Context) -> tuple[list[CryptoAsset], list]:
 
     machines = {_fp.first(r, headings["machine"]).upper() for r in rows} - {""}
     second = SecondReading(ctx)
-    absent, platform_machines = platform_spread(ctx, machines)
+    platform_rows, platform_reading = _fp.platforms(ctx, READS["platforms"])
+    absent, platform_machines = platform_spread(platform_rows, machines)
 
     # (row label, the field's headings, what it protects, whether its meaning is established)
     controls: list[tuple[str, tuple[str, ...], str, bool, str]] = []
@@ -272,7 +316,7 @@ def read(path: Path, ctx: Context) -> tuple[list[CryptoAsset], list]:
     unread = [h for h in header if not _fp.has_column(read_headings, (h,))]
 
     out: list[CryptoAsset] = []
-    gaps: list = []
+    gaps: list = [*reading.gaps(), *second.gaps, *platform_reading.gaps()]
     for label, hs, subject, named, key in controls:
         census: dict[str, int] = {}
         for r in rows:
@@ -345,6 +389,9 @@ def read(path: Path, ctx: Context) -> tuple[list[CryptoAsset], list]:
                           f"export "
                           f"covers every Windows machine among the {platform_machines:,} the "
                           "platform export lists.")
+    elif platform_machines:
+        population = (f"Each of the {_fp.plural(platform_machines, 'machine')} in the platform "
+                      "export is in this one.")
     else:
         population = ("No platform export was read, so whether this covers every Windows "
                       "machine is not checked.")

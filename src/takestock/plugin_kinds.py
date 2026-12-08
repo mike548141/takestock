@@ -628,11 +628,12 @@ def _listener_row(r: dict, b: Build) -> CryptoAsset:
 
 
 def scope_gap(plugin: str, kind: str, shown: str) -> coverage.Gap:
-    """The gap for a row-kind plug-in that read its input and returned no records."""
+    """The gap for a plug-in that read its input, returned no records and did not say why."""
+    lost = "from it" if kind == GENERAL else "of that kind"
     return coverage.gap(
         coverage.COULD_NOT_TEST,
-        f"plug-in `{plugin}` ({kind}) read {shown} and returned no records, so nothing of that "
-        "kind is measured in this observation",
+        f"plug-in `{plugin}` ({kind}) read {shown} and returned no records, so nothing {lost} is "
+        "measured in this observation",
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("An empty result is not a clean one: the input may be empty, filtered, or in a "
                 "layout the plug-in does not read."),

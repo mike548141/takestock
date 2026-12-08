@@ -55,6 +55,7 @@ machines carrying none of the graded items, by platform.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import json
 from collections import Counter
@@ -66,9 +67,11 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 from . import _falcon_identity as _fi
+from ._falcon_traffic import LOGSCALE_LIMITS
 from .falcon import HOST_TYPE_HEADINGS, host_types, resolve_type
+from .falcon import READS as FALCON_READS
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "falcon_zta"
@@ -118,6 +121,20 @@ CONTROLS: dict[str, str] = {**BOOT_CHAIN, **CODE_SIGNATURE, **KEY_MATERIAL, **DM
 
 #: The further machine-type exports' fields and default headings (as the ``falcon`` reader's).
 HEADINGS: dict[str, dict[str, Any]] = {"host_types": dict(HOST_TYPE_HEADINGS)}
+
+
+#: What each export must hold (:mod:`._table`). The graded items are added to the first when
+#: it is read, as ``assessments.<item>``.
+READS: dict[str, _table.ReadSpec] = {
+    "assessments": _table.ReadSpec(
+        "CrowdStrike Falcon Zero Trust Assessment export", LOGSCALE_LIMITS,
+        needed=("assessments",),
+        optional={"hostname": "Machines are named by sensor ID.",
+                  "os_version": "The operating system of each machine is not known.",
+                  "product_type_desc": "Whether each machine is a server is not known.",
+                  "event_platform": "Machines not assessed cannot be told apart by platform."}),
+    "host_types": FALCON_READS["host_types"],
+}
 
 
 def _yes_no(value: object) -> str | None:
@@ -297,11 +314,11 @@ def _no_export_gap(why: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _unreadable_gap(unreadable: int, total: int) -> coverage.Gap:
+def _unreadable_gap(name: str, unreadable: int, total: int) -> coverage.Gap:
     return coverage.gap(
         coverage.EXTENT_UNKNOWN,
-        f"{unreadable:,} of {total:,} row(s) in the Zero Trust Assessment export could not be "
-        "read: a row is expected to carry the event (as JSON under @rawstring, or as its own "
+        f"{unreadable:,} of {total:,} row(s) in the Zero Trust Assessment export {name} could not "
+        "be read: a row is expected to carry the event (as JSON under @rawstring, or as its own "
         "fields) and a sensor ID. They are counted rather than skipped, since a dropped row "
         "would read as a machine that does not exist",
         impact_kind=coverage.NARROWS_CONFIDENCE,
@@ -339,6 +356,23 @@ def _unassessed_gap(unassessed: list[dict[str, Any]], assessed: list[dict[str, A
         nature=coverage.NO_DATA)
 
 
+def _checked(path: Path, rows: list[Any], machines: Mapping[str, dict[str, Any]],
+             lens: Mapping[str, str]) -> _table.Reading:
+    """The machines' events against :data:`READS`, with the graded items no machine carries."""
+    items = [e["assessments"] if isinstance(e.get("assessments"), dict) else {}
+             for e in machines.values()]
+    spec = READS["assessments"]
+    if any(i in held for held in items for i in lens):  # else no machine is graded, which has its own gap
+        spec = dataclasses.replace(spec, optional={**spec.optional, **{
+            f"assessments.{i}": "A graded item that no machine carries counts for and against none."
+            for i in lens}})
+    reading = _table.objects_checked(
+        path, spec, [{**e, **{f"assessments.{i}": "held" for i in held}}
+                     for e, held in zip(machines.values(), items, strict=True)], len(rows))
+    reading.misshapen = 0  # more than one event for a machine is expected; the rest has its own gap
+    return reading
+
+
 def read(path: Path | None, *, type_paths: list[Path] | None = None,
          headings: Mapping[str, Mapping[str, Any]] | None = None,
          controls: Mapping[str, str] | None = None,
@@ -349,15 +383,16 @@ def read(path: Path | None, *, type_paths: list[Path] | None = None,
     if not path.exists():
         return [], [_no_export_gap(f"{path.name} was named and not found")]
     rows, why = load(path)
-    if not rows:
-        return [], [_no_export_gap(why or "the file holds no rows")]
+    machines, unreadable = latest(rows)
     lens = dict(controls) if controls is not None else dict(CONTROLS)
+    reading = _checked(path, rows, machines, lens)
+    if why or reading.problem:
+        return [], [_no_export_gap(f"{path.name}: {why}" if why else reading.problem)]
     heads = (headings or HEADINGS)["host_types"]
-    others = host_types(type_paths or [], heads)
+    others, type_gaps = host_types(type_paths or [], heads, READS["host_types"])
     when = file_mtime_date(path) or ""
     source_name = _fi.source_name("Zero Trust Assessment", when)
 
-    machines, unreadable = latest(rows)
     unassessed: list[dict[str, Any]] = []
     assessed: list[dict[str, Any]] = []
     out: list[CryptoAsset] = []
@@ -391,9 +426,9 @@ def read(path: Path | None, *, type_paths: list[Path] | None = None,
             collected_at=when, verdict=verdict, flags=sorted(flags),
             notes=_notes(counts, flags, len(items), len(lens)), extra=extra))
 
-    gaps: list[coverage.Gap] = []
+    gaps: list[coverage.Gap] = [*reading.gaps(), *type_gaps]
     if unreadable:
-        gaps.append(_unreadable_gap(unreadable, len(rows)))
+        gaps.append(_unreadable_gap(path.name, unreadable, len(rows)))
     if unassessed:
         gaps.append(_unassessed_gap(unassessed, assessed, len(machines), len(lens)))
     return out, gaps

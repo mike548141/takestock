@@ -162,8 +162,8 @@ by eye; any other serial is carried unchanged.
 
 from __future__ import annotations
 
-import csv
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -180,7 +180,7 @@ from ..lifecycle import (
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra
+from . import _entra, _table
 
 #: The plug-in's name, and so the ``source`` of every row it writes.
 NAME = "m365_bitlocker"
@@ -219,15 +219,54 @@ STATUS_COLUMN = "Encryption status"
 
 # ── reading ────────────────────────────────────────────────────────────────
 
-def load(path: Path | None) -> tuple[list[dict], str]:
-    """A CSV's rows, or (``[]``, why) when it cannot be read; (``[]``, "") when absent."""
-    if path is None or not path.exists():
-        return [], ""
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            return list(csv.DictReader(fh)), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
+_THIN_DEVICE = "The device rows lack its make, model, compliance state or management agent."
+_THIN_REPORT = ("The hardware holding each key, whether the device is ready for encryption, or "
+                "whether the method in force is the one policy sets is not known.")
+#: What each export must hold (:mod:`._table`), by the headings themselves. ``cross_check``'s
+#: are named in its settings.
+READS: dict[str, _table.ReadSpec] = {
+    "escrow": _table.ReadSpec(
+        "BitLocker key escrow export", _table.NO_LIMIT_KNOWN,
+        needed=("DeviceName", "IsEncrypted", "EscrowRecordFound"), keys=("DeviceName",),
+        numbers=("EscrowRecordCount",), dates=("NewestEscrowDateUtc",),
+        optional={
+            "EscrowRecordCount": "How many recovery keys are held for a device is not known.",
+            "NewestEscrowDateUtc": "How long ago a device's key was backed up is not known.",
+            "RiskState": "The export's own label is not there to check the two columns against.",
+            "SerialNumber": "A device cannot be matched to another register by its serial.",
+            "OSVersion": "A device's build is known only from the Intune device list.",
+            "Manufacturer": _THIN_DEVICE, "Model": _THIN_DEVICE,
+            "ComplianceState": _THIN_DEVICE, "ManagementAgent": _THIN_DEVICE}),
+    "encryption_report": _table.ReadSpec(
+        "Intune encryption report", _table.NO_LIMIT_KNOWN,
+        needed=("Device name", "Encryption status"), keys=("Device name",),
+        optional={h: _THIN_REPORT for h in ("TpmSpecificationVersion", "Encryption readiness",
+                                            "BitLocker State", "Profile state summary")}),
+    "managed_devices": _table.ReadSpec(
+        "Intune device list", _table.NO_LIMIT_KNOWN, needed=("Device name", "OS"),
+        optional={"OS version": "A device's build rests on the key escrow export.",
+                  "SkuFamily": "A device's Windows edition is not known."},
+        lost=("How many devices are enrolled, and each one's operating system and edition, is "
+              "not known from it, and enrolled devices that do not run Windows are not "
+              "counted.")),
+    "directory_devices": _table.ReadSpec(
+        "export of Microsoft Entra ID's device objects", _table.NO_LIMIT_KNOWN,
+        needed=("operatingSystem", "isManaged", "trustType"),
+        lost="The directory's own count of devices is not there to compare the others with."),
+    "escrow_missing": _table.ReadSpec(
+        "separate list of devices with no key held", _table.NO_LIMIT_KNOWN,
+        needed=("DeviceName",), keys=("DeviceName",), empty_is_an_answer=True,
+        lost="It is not checked against the main export; the grades do not rest on it."),
+    "cross_check": _table.ReadSpec(
+        "second drive-encryption export", _table.NO_LIMIT_KNOWN, needed=("host", "status"),
+        keys=("host",)),
+}
+
+
+def load(path: Path | None, name: str, headings: Mapping[str, Any] | None = None) -> _table.Reading:
+    """The export ``name`` of :data:`READS`, its rows keyed by heading as written."""
+    return _table.read_checked(path, READS[name], headings, key=str.strip,
+                               date=lambda text: _ISO_DATE.match(text) or _SLASH_DATE.match(text))
 
 
 def value(row: dict | None, *names: str) -> str:
@@ -256,13 +295,6 @@ def truth(raw: str) -> bool | None:
     return None
 
 
-def _count(raw: str) -> int:
-    try:
-        return int(raw.strip() or 0)
-    except ValueError:
-        return 0
-
-
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
@@ -273,7 +305,11 @@ def escrowed_devices(path: Path) -> set[str]:
     For another reader of the same devices, so that a device's at-rest state
     is not reported twice.
     """
-    rows, _ = load(path)
+    return device_names(load(path, "escrow").rows)
+
+
+def device_names(rows: list[dict[str, str]]) -> set[str]:
+    """The names (upper-cased) under ``DeviceName``."""
     return {device_key(value(r, "DeviceName")) for r in rows if value(r, "DeviceName")}
 
 
@@ -462,18 +498,17 @@ class CrossCheck:
         self.encrypted = {v.lower() for v in _as_list(conf.get("encrypted"), ("Encrypted",))}
         self.status: dict[str, str] = {}
         self.error = ""
+        self.gaps: list[coverage.Gap] = []
         self.path: Path | None = None
         if not self.named:
             return
         self.path = _newest_named(ctx, conf["file"])
-        rows, self.error = load(self.path)
-        if self.path is None:
-            self.error = "no file matches the name given"
-        elif not rows and not self.error and not self.path.exists():
-            self.error = "the file named does not exist"
         hosts = _as_list(conf.get("host_column"), HOST_COLUMNS)
         status = str(conf.get("status_column") or STATUS_COLUMN)
-        for r in rows:
+        reading = load(self.path, "cross_check", {"host": hosts, "status": status})
+        self.error = reading.problem or ("" if self.path else "no file matches the name given")
+        self.gaps = reading.gaps()
+        for r in reading.rows:
             host, state = value(r, *hosts), value(r, status)
             if host and state:
                 self.status[device_key(host)] = state
@@ -531,7 +566,7 @@ def _gap_no_escrow(unreadable: str) -> str:
         "BitLocker recovery-key escrow per device: no export joining Intune's devices to the "
         "recovery keys held in Microsoft Entra ID was read, so which drives are encrypted "
         "and whether their keys can be recovered is not known from this source"
-        + (f"; the file named could not be read ({unreadable})" if unreadable else ""),
+        + (f" ({unreadable})" if unreadable else ""),
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("An encrypted drive with no recovery copy may not be recoverable once it "
                 "goes into BitLocker recovery, which clearing the TPM or replacing the "
@@ -546,7 +581,7 @@ def _gap_report(unreadable: str) -> str:
     if unreadable:
         return coverage.gap(
             coverage.COULD_NOT_TEST,
-            "the Intune encryption report named could not be read "
+            "the Intune encryption report named was not used "
             f"({unreadable}): TPM version, encryption readiness, profile state and whether "
             "the OS volume's encryption method matches policy are missing from every device",
             impact_kind=coverage.NARROWS_CONFIDENCE,
@@ -586,19 +621,19 @@ def _gap_cross_check(label: str, why: str) -> str:
 
 def read(ctx: Context, path: Path) -> tuple[list[CryptoAsset], list[str]]:
     """Every row and gap for one main export and the settings' further exports."""
-    escrow_rows, escrow_error = load(path)
+    main = load(path, "escrow")
+    escrow_rows = main.rows
     if not escrow_rows:
-        return [], [_gap_no_escrow(escrow_error or ("the file holds no rows"
-                                                    if path.exists() else ""))]
+        return [], [_gap_no_escrow(main.problem)]
 
     report_path = _entra.newest(ctx, "encryption_report")
-    report_rows, report_error = load(report_path)
+    report_read = load(report_path, "encryption_report")
+    report_rows = report_read.rows
     inventory_path = _entra.newest(ctx, "managed_devices")
-    inventory_rows, _ = load(inventory_path)
-    directory_path = _entra.newest(ctx, "directory_devices")
-    directory_rows, _ = load(directory_path)
-    missing_path = _entra.newest(ctx, "escrow_missing")
-    missing_rows, _ = load(missing_path)
+    inventory_read = load(inventory_path, "managed_devices")
+    inventory_rows = inventory_read.rows
+    directory_read = load(_entra.newest(ctx, "directory_devices"), "directory_devices")
+    missing_read = load(_entra.newest(ctx, "escrow_missing"), "escrow_missing")
     other = CrossCheck(ctx)
 
     report = fold_report(report_rows)
@@ -658,7 +693,7 @@ def read(ctx: Context, path: Path) -> tuple[list[CryptoAsset], list[str]]:
                 n["not_held"] += 1
 
         if er is not None:
-            copies = _count(value(er, "EscrowRecordCount"))
+            copies = _table.count(value(er, "EscrowRecordCount"))
             newest_raw = value(er, "NewestEscrowDateUtc")
             newest = to_iso(newest_raw, order)
             if newest:
@@ -761,9 +796,9 @@ def read(ctx: Context, path: Path) -> tuple[list[CryptoAsset], list[str]]:
             verdict=verdict, flags=flags, notes=note, extra=extra))
 
     assets.append(_scope_row(devices, escrow, report, len(report_rows), inventory_rows,
-                             inventory_path is not None, directory_rows,
-                             directory_path is not None, missing_rows,
-                             missing_path is not None, other, n, dates, models, order,
+                             inventory_read.was_read, directory_read.rows,
+                             directory_read.was_read, missing_read.rows,
+                             missing_read.was_read, other, n, dates, models, order,
                              source_name, when))
 
     if report:
@@ -798,9 +833,10 @@ def read(ctx: Context, path: Path) -> tuple[list[CryptoAsset], list[str]]:
                    "visible, not as evidence that they are protected."),
             extra={f"os_{_slug(k)}": str(v) for k, v in others.items()}))
 
-    gaps: list[str] = []
-    if report_error or not report_rows:
-        gaps.append(_gap_report(report_error))
+    gaps: list[str] = [*main.gaps(), *report_read.gaps(), *inventory_read.gaps(),
+                       *directory_read.gaps(), *missing_read.gaps(), *other.gaps]
+    if not report_rows:
+        gaps.append(_gap_report(report_read.problem))
     if other.named and other.error:
         gaps.append(_gap_cross_check(other.label, other.error))
     return assets, gaps

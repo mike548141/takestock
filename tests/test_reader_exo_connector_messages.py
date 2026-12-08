@@ -164,7 +164,7 @@ def test_missing_or_unreadable_export_is_one_gap(tmp_path):
     bad = tmp_path / "bad.csv"
     bad.write_text("a,b\n1,2\n", encoding="utf-8")
     out = _run(bad)
-    assert out.records == [] and "no date_utc column" in str(out.gaps[0])
+    assert out.records == [] and "has no date_utc" in str(out.gaps[0])
 
 
 def test_rows_feed_the_secure_government_email_reading(tmp_path):
@@ -181,3 +181,14 @@ def test_a_delivery_in_clear_alone_makes_a_path_weak(tmp_path):
                                        _msg(2, "Outbound", "second@example.org", "No Tls")])
     row = by_name(_run(path).records)["Outbound mail — direct (no connector)"]
     assert row.verdict == "weak" and row.flags == ["mail-cleartext-delivery:1"]
+
+
+REACHED = "orders@widgets.example"
+
+
+def test_a_message_with_no_tls_version_is_left_out_and_not_read_as_clear(tmp_path):
+    path = tmp_path / "m.csv"
+    _write(path, [_msg(1, "Outbound", REACHED), _msg(2, "Outbound", REACHED, "")])
+    out = _run(path)
+    assert out.records[0].usage_count == 1 and out.records[0].verdict == "acceptable"
+    assert len(out.gaps) == 1 and "1 row with nothing under tls_version" in out.gaps[0]

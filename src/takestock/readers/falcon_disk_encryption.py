@@ -66,7 +66,7 @@ from .. import coverage, roles
 from ..model import CryptoAsset, register_informational_prefixes
 from ..plugins import Context, Plugin, StepResult
 from ..util import file_mtime_date
-from . import _entra, m365_bitlocker
+from . import _entra, _table, m365_bitlocker
 from . import _falcon_identity as _fi
 from . import _falcon_platform as _fp
 
@@ -91,6 +91,24 @@ HEADINGS: dict[str, str] = {
     "unencrypted_count": "unencrypted_drives_count",
     "encrypted_drives": "encrypted_drives",
     "unencrypted_drives": "unencrypted_drives",
+}
+
+#: What each export must hold (:mod:`._table`).
+READS: dict[str, _table.ReadSpec] = {
+    "drives": _table.ReadSpec(
+        "CrowdStrike Falcon drive encryption export", _table.NO_LIMIT_KNOWN,
+        needed=("machine", "status"), keys=("machine",),
+        numbers=("encrypted_count", "unencrypted_count"),
+        optional={
+            "unencrypted_count": ("A machine is taken at its status alone, so one unencrypted "
+                                  "drive beside an encrypted one would not show."),
+            "encrypted_count": ("A partly encrypted machine cannot be told from one with no "
+                                "encrypted drive."),
+            "platform": "Which platforms the export covers is not known.",
+            "encrypted_drives": "The drives are counted and not named.",
+            "unencrypted_drives": "The drives are counted and not named."}),
+    "escrow": _table.ReadSpec("key-custody export", _table.NO_LIMIT_KNOWN,
+                              needed=("DeviceName",), keys=("DeviceName",)),
 }
 
 ENCRYPTED: tuple[str, ...] = ("encrypted",)
@@ -118,12 +136,14 @@ def _missing_gap(why: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _escrow_gap() -> coverage.Gap:
+def _escrow_gap(why: str = "") -> coverage.Gap:
     return coverage.gap(
         coverage.NOT_COLLECTED,
         "recovery-key custody for the machines in the `falcon_disk_encryption` export: "
         "which drives are encrypted is known, and where a copy of each recovery key is "
-        "held is not (name a key-custody export with `settings: escrow:`)",
+        "held is not "
+        + (f"(the key-custody export was not used: {why})" if why else
+           "(name a key-custody export with `settings: escrow:`)"),
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("An encrypted drive whose recovery key was never saved anywhere else cannot "
                 "be unlocked by its owner after a hardware fault either, so a machine "
@@ -142,21 +162,16 @@ def _words(raw: Any, default: Sequence[str]) -> tuple[str, ...]:
     return tuple(str(v).strip().lower() for v in values if str(v).strip())
 
 
-def escrowed(ctx: Context) -> set[str]:
-    """The device names (upper-cased) the ``escrow`` export answers for; empty when none."""
-    path = _entra.newest(ctx, "escrow")
-    if path is None or not path.exists():
-        return set()
-    return m365_bitlocker.escrowed_devices(path)
-
-
-def read(path: Path, heads: Mapping[str, Any], escrow: set[str],
+def read(path: Path, heads: Mapping[str, Any], escrow_path: Path | None,
          encrypted_words: Sequence[str] = ENCRYPTED,
          unencrypted_words: Sequence[str] = UNENCRYPTED) -> tuple[list[CryptoAsset], list]:
     """The rows for one export, or no rows and a gap when it cannot be read or is empty."""
-    rows, why = _fi.rows(path)
-    if not rows:
-        return [], [_missing_gap(why or "the file holds no rows")]
+    reading = _table.read_checked(path, READS["drives"], heads)
+    if not reading.rows:
+        return [], [_missing_gap(reading.problem)]
+    custody_read = _table.read_checked(escrow_path, READS["escrow"], key=str.strip)
+    # The device names the key-custody export answers for; its reader reports those.
+    escrow = m365_bitlocker.device_names(custody_read.rows)
     when = file_mtime_date(path) or ""
     source_name = _fi.source_name("drive encryption", when)
     base: dict[str, Any] = {"source": NAME, "source_class": "private",
@@ -166,10 +181,8 @@ def read(path: Path, heads: Mapping[str, Any], escrow: set[str],
     platforms: dict[str, int] = {}
     machines: set[str] = set()
     encrypted = unencrypted = ungraded = yielded = 0
-    for r in rows:
+    for r in reading.rows:
         machine = _fi.value(r, heads["machine"])
-        if not machine:
-            continue
         key = machine.strip().upper()
         machines.add(key)
         # Platforms are counted over every named row, the yielded ones
@@ -180,13 +193,16 @@ def read(path: Path, heads: Mapping[str, Any], escrow: set[str],
             yielded += 1
             continue
         status = _fi.value(r, heads["status"])
-        enc_n = _fi.number(_fi.value(r, heads["encrypted_count"]))
-        unenc_n = _fi.number(_fi.value(r, heads["unencrypted_count"]))
+        enc_n = _table.count(_fi.value(r, heads["encrypted_count"]))
+        unenc_text = _fi.value(r, heads["unencrypted_count"])
+        unenc_n = _table.count(unenc_text)
+        # A count that is there and cannot be read is not a count of none.
+        unenc_unread = bool(unenc_text) and _table.number(unenc_text) is None
         enc_list = _fi.value(r, heads["encrypted_drives"])
         unenc_list = _fi.value(r, heads["unencrypted_drives"])
         word = status.strip().lower()
         flags: list[str] = []
-        if word in encrypted_words and unenc_n == 0:
+        if word in encrypted_words and unenc_n == 0 and not unenc_unread:
             verdict = "strong"
             encrypted += 1
             note = (f"Every drive on this machine is encrypted ({enc_n} volume(s)"
@@ -206,6 +222,12 @@ def read(path: Path, heads: Mapping[str, Any], escrow: set[str],
                     f"{' (' + enc_list + ')' if enc_list else ''} and {unenc_n} not"
                     f"{' (' + unenc_list + ')' if unenc_list else ''}. The status column "
                     "alone would not show this.")
+        elif unenc_unread and word in encrypted_words:
+            verdict = "unknown"
+            ungraded += 1
+            flags.append(f"{UNGRADED_FLAG}unencrypted-count-unread")
+            note = ("The export calls this machine encrypted, and its count of unencrypted "
+                    "drives cannot be read, so whether every drive is encrypted is not known.")
         else:
             verdict = "unknown"
             ungraded += 1
@@ -241,20 +263,20 @@ def read(path: Path, heads: Mapping[str, Any], escrow: set[str],
     out.append(CryptoAsset(
         name="Drive encryption scope", data_state="at-rest", protocol="fde",
         role=roles.drive_encryption_scope(), verdict="n/a", flags=scope_flags,
-        hosts_count=len(rows),
-        notes=(f"{len(rows):,} rows in the export, naming "
+        hosts_count=reading.held,
+        notes=(f"{reading.held:,} rows in the export, naming "
                f"{len(machines):,} distinct machines; a machine with several network "
                f"adapters, or rebuilt under the same name, can have more than one row "
                f"({mix}). The export covers only the machines and platforms it lists; a "
                "machine it does not list has no answer here, which is not the same as an "
                "unencrypted one. " + custody),
-        extra={"machines": str(len(rows)), "distinct_hosts": str(len(machines)),
+        extra={"machines": str(reading.held), "distinct_hosts": str(len(machines)),
                "encrypted": str(encrypted), "unencrypted": str(unencrypted),
                "ungraded": str(ungraded), "yielded_to_key_custody": str(yielded),
                **{f"platform_{k.lower()}": str(v) for k, v in platforms.items()}},
         **base))
-    gaps = [] if escrow else [_escrow_gap()]
-    return out, gaps
+    custody_gaps = custody_read.gaps() if escrow else [_escrow_gap(custody_read.problem)]
+    return out, reading.gaps() + custody_gaps
 
 
 def _fi_rows(n: int) -> str:
@@ -267,7 +289,7 @@ def step(ctx: Context) -> StepResult:
         return StepResult(gaps=[_missing_gap("")])
     s = ctx.settings or {}
     heads = {f: list(h) for f, h in _fp.columns(ctx, HEADINGS).items()}
-    assets, gaps = read(ctx.input, heads, escrowed(ctx),
+    assets, gaps = read(ctx.input, heads, _entra.newest(ctx, "escrow"),
                         _words(s.get("encrypted"), ENCRYPTED),
                         _words(s.get("unencrypted"), UNENCRYPTED))
     return StepResult(records=assets, gaps=gaps)

@@ -15,9 +15,7 @@ ignoring case, and with spaces and hyphens read as ``_``.
 
 from __future__ import annotations
 
-import csv
 import dataclasses
-import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -52,64 +50,37 @@ def first(row: Mapping[str, str], headings: Sequence[str]) -> str:
     return ""
 
 
+def by_field(rows: Iterable[Mapping[str, str]],
+             headings: Mapping[str, Sequence[str]]) -> Iterator[dict[str, str]]:
+    """Each row as field to value, the value as :func:`first` finds it; quick over a large export."""
+    keys = {field: [_table.heading(h) for h in hs] for field, hs in headings.items()}
+    for r in rows:
+        yield {field: next((v for k in ks if (v := r.get(k, ""))), "") for field, ks in keys.items()}
+
+
 def has_column(header: Iterable[str], headings: Iterable[str]) -> bool:
     """Whether the export's header holds any of ``headings``."""
     keys = {_table.heading(h) for h in header}
     return any(_table.heading(h) in keys for h in headings)
 
 
-def load(path: Path | None) -> tuple[list[dict[str, str]], list[str], str]:
-    """A CSV's rows (headings normalised) and its header as written.
+def platforms_spec(lost: str) -> _table.ReadSpec:
+    """What the export a ``platforms`` setting names must hold; ``lost`` is what goes unsaid without it."""
+    return _table.ReadSpec("export of each machine's operating system", _table.NO_LIMIT_KNOWN,
+                           needed=("machine", "os"), keys=("machine",), lost=lost)
 
-    ``([], [], why)`` when the file cannot be read; ``([], [], "")`` when it
-    is absent.
+
+def platforms(ctx: Context, spec: _table.ReadSpec, host_column: str = "hostname",
+              ) -> tuple[list[tuple[str, str]], _table.Reading]:
+    """(machine, operating system) for each row of the ``platforms`` export, and the reading.
+
+    ``host_column`` is the machine's heading where the setting names none.
     """
-    if path is None or not path.exists():
-        return [], [], ""
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            header = next(csv.reader(fh), [])
-        return _table.read(path), [h for h in header if h], ""
-    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
-        return [], [], str(exc)
-
-
-def stream(path: Path, wanted: Mapping[str, Sequence[str]]) -> Iterator[dict[str, str]]:
-    """The rows of a large CSV one at a time, holding only the ``wanted`` fields.
-
-    Each row is a mapping of field name to value, the value taken from the
-    first of the field's headings the header holds. The whole file is never
-    held in memory. A field can hold a large block of text with line breaks
-    inside it (a JSON document, say), so the file is read by the ``csv``
-    module, never line by line, and the module's field size limit is raised
-    for the read and put back after it. Raises ``OSError``,
-    ``UnicodeDecodeError`` or ``csv.Error`` for a file that cannot be read.
-    """
-    old = csv.field_size_limit()
-    csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            reader = csv.reader(fh)
-            header = [_table.heading(h) for h in next(reader, [])]
-            index: dict[str, int] = {}
-            for field, headings in wanted.items():
-                for h in headings:
-                    key = _table.heading(h)
-                    if key in header:
-                        index[field] = header.index(key)
-                        break
-            for raw in reader:
-                if not any(c.strip() for c in raw):
-                    continue
-                yield {f: (raw[i].strip() if i < len(raw) else "") for f, i in index.items()}
-    finally:
-        csv.field_size_limit(old)
-
-
-def header_of(path: Path) -> list[str]:
-    """The header row of a CSV as written ([] when it has none)."""
-    with path.open(newline="", encoding="utf-8-sig") as fh:
-        return [h for h in next(csv.reader(fh), []) if h]
+    conf = nested(ctx, "platforms")
+    heads = {"machine": heading_list(conf.get("host_column"), (host_column,)),
+             "os": heading_list(conf.get("os_column"), ("os_version",))}
+    reading = _table.read_checked(file_setting(ctx, conf), spec, heads)
+    return [(r["machine"], r["os"]) for r in by_field(reading.rows, heads)], reading
 
 
 def words(raw: Any, default: Sequence[str]) -> tuple[str, ...]:
