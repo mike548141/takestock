@@ -36,6 +36,11 @@ grades nothing: every row is ``n/a``, so a cleartext sign-in graded by
   many of the changes touched an administrators group is unknown; when only
   some do, a gap says how many rows do not.
 
+The group change row's ``extra`` keys are lowercase snake_case: the event
+name comes first, as ``user_group_deleted_events`` and ``user_group_deleted_hosts``,
+and for a group the number comes before it, as
+``group_544_user_group_deleted_events``.
+
 Each export is checked as it is read (:data:`READS`): one that lacks a needed
 column is not used, and a count that cannot be read is left out and said.
 
@@ -46,6 +51,7 @@ row has no name.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -268,6 +274,18 @@ def _group_of(r: dict[str, str], h: Mapping[str, Any], base: str) -> _wg.GroupId
     return by_name if by_name.kind == "name" else got
 
 
+def _key(event: str) -> str:
+    """An event name as a lowercase snake_case key part: ``UserGroupDeleted`` is ``user_group_deleted``.
+
+    Every ``extra`` key the group change row writes is built from one, so a
+    key is never a mixed-case run of letters that reads as a high-entropy
+    string to a secret scanner. Anything that is not a letter or digit
+    (``(not recorded)``) becomes one underscore.
+    """
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", event)
+    return re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_") or "unnamed"
+
+
 class _Touched:
     """Events and machines a group's changes came to, by event."""
 
@@ -359,9 +377,15 @@ def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any], when: str, *,
     extra = {"hosts": str(len(machines)), "rows": str(len(rows)),
              "rows_with_account": str(with_account),
              "group_name_present": "yes" if seen else "no",
-             "standard": NZISM_GROUP_LOGGING,
-             **{f"{k}_events": str(v[0]) for k, v in by_event.items()},
-             **{f"{k}_hosts": str(len(v[1])) for k, v in by_event.items()}}
+             "standard": NZISM_GROUP_LOGGING}
+    # Two event names that read as one key are one count, never one overwriting the other.
+    by_key: dict[str, tuple[int, set[str]]] = {}
+    for ev, (n, hs) in by_event.items():
+        k_n, k_hs = by_key.get(_key(ev), (0, set()))
+        by_key[_key(ev)] = (k_n + n, k_hs | hs)
+    for k, (n, hs) in by_key.items():
+        extra[f"{k}_events"] = str(n)
+        extra[f"{k}_hosts"] = str(len(hs))
     which = ""
     if seen:
         admin = documented.get(_wg.ADMINISTRATORS, _Touched())
@@ -371,8 +395,8 @@ def group_rows(rows: list[dict[str, str]], h: Mapping[str, Any], when: str, *,
             t = documented.get(n, _Touched())
             extra[f"group_{n}_hosts"] = str(len(t.hosts))
             for ev in (ADDED, REMOVED, DELETED):
-                extra[f"group_{n}_{ev}_events"] = str(t.events(ev))
-                extra[f"group_{n}_{ev}_hosts"] = str(t.machines(ev))
+                extra[f"group_{n}_{_key(ev)}_events"] = str(t.events(ev))
+                extra[f"group_{n}_{_key(ev)}_hosts"] = str(t.machines(ev))
         shown = sorted(undocumented, key=lambda i: (isinstance(i, str), str(i).casefold()
                                                     if isinstance(i, str) else i))
         extra.update({

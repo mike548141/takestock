@@ -100,8 +100,8 @@ def test_group_changes_without_the_group_raise_a_low_fidelity_gap(tmp_path):
         _g("UserAccountRemovedFromGroup", "alpha"), _g("UserGroupDeleted", "charlie", n=3)])
     row = by_name(out.records)["Local group membership changes"]
     assert row.flags == ["local-group-changes:3"]
-    assert row.extra["UserAccountAddedToGroup_events"] == "3"
-    assert row.extra["UserAccountAddedToGroup_hosts"] == "2"
+    assert row.extra["user_account_added_to_group_events"] == "3"
+    assert row.extra["user_account_added_to_group_hosts"] == "2"
     assert row.extra["group_name_present"] == "no"
     assert row.extra["standard"] == "NZISM v3.9 16.6.10.C.02"
     assert row.extra["rows_with_account"] == "4"
@@ -130,6 +130,8 @@ def test_a_machine_without_a_name_is_counted_by_sensor_id(tmp_path):
 
 GROUPS_NAMED = GROUPS + ("GroupName",)
 ADD, REM, DEL = ("UserAccountAddedToGroup", "UserAccountRemovedFromGroup", "UserGroupDeleted")
+ADD_K, REM_K, DEL_K = ("user_account_added_to_group", "user_account_removed_from_group",
+                       "user_group_deleted")
 
 
 def _gn(event: str, machine: str, rid: str = "", name: str = "", n: int = 1) -> dict:
@@ -189,13 +191,13 @@ def test_the_row_says_which_groups_changed(tmp_path):
         _gn(ADD, "alpha", "000003F1", n=5), _gn(REM, "bravo", "000003F2"),
     ])
     x = row.extra
-    assert x[f"group_544_{ADD}_events"] == "3"
-    assert x[f"group_544_{ADD}_hosts"] == "2"
-    assert x[f"group_544_{REM}_events"] == "5"
-    assert x[f"group_544_{REM}_hosts"] == "2"
-    assert x[f"group_544_{DEL}_events"] == "1"
+    assert x[f"group_544_{ADD_K}_events"] == "3"
+    assert x[f"group_544_{ADD_K}_hosts"] == "2"
+    assert x[f"group_544_{REM_K}_events"] == "5"
+    assert x[f"group_544_{REM_K}_hosts"] == "2"
+    assert x[f"group_544_{DEL_K}_events"] == "1"
     assert x["group_544_hosts"] == "4"
-    assert x[f"group_547_{ADD}_events"] == "4"
+    assert x[f"group_547_{ADD_K}_events"] == "4"
     assert x["group_547_hosts"] == "2"
     assert x["groups_documented"] == "544 Administrators, 547 Power Users"
     assert x["group_rows_documented"] == "7" and x["group_rows_undocumented"] == "2"
@@ -215,7 +217,7 @@ def test_the_row_says_which_groups_changed(tmp_path):
 def test_administrators_is_stated_when_no_row_names_it(tmp_path):
     row, _ = _groups_row(tmp_path, [_gn(ADD, "alpha", "00000221")])
     assert row.extra["group_544_hosts"] == "0"
-    assert row.extra[f"group_544_{ADD}_events"] == "0"
+    assert row.extra[f"group_544_{ADD_K}_events"] == "0"
     assert "No row names the Administrators group (544)" in row.notes
 
 
@@ -227,9 +229,9 @@ def test_a_group_name_is_read_where_the_export_carries_one(tmp_path):
         # The number wins where both are given.
         _gn(ADD, "charlie", "00000220", name="Finance Staff")])
     x = row.extra
-    assert x[f"group_544_{ADD}_events"] == "3"
-    assert x[f"group_544_{ADD}_hosts"] == "3"
-    assert x[f"group_555_{REM}_events"] == "1"
+    assert x[f"group_544_{ADD_K}_events"] == "3"
+    assert x[f"group_544_{ADD_K}_hosts"] == "3"
+    assert x[f"group_555_{REM_K}_events"] == "1"
     assert x["group_rows_undocumented"] == "1" and x["groups_undocumented"] == "Finance Staff"
     assert out.gaps == []
 
@@ -277,9 +279,30 @@ def test_an_export_without_the_group_reads_as_it_did(tmp_path):
     assert row.hosts_count == 3
     assert set(row.extra) == {
         "hosts", "rows", "rows_with_account", "group_name_present", "standard",
-        f"{ADD}_events", f"{REM}_events", f"{DEL}_events",
-        f"{ADD}_hosts", f"{REM}_hosts", f"{DEL}_hosts"}
+        f"{ADD_K}_events", f"{REM_K}_events", f"{DEL_K}_events",
+        f"{ADD_K}_hosts", f"{REM_K}_hosts", f"{DEL_K}_hosts"}
     assert row.extra["group_name_present"] == "no"
     assert "No row names the group" in row.notes and "Administrators" not in row.notes
     assert "machine's own" not in row.notes
     assert len(out.gaps) == 1 and "names no group" in str(out.gaps[0])
+
+
+def test_extra_keys_are_lowercase_snake_case():
+    assert reader._key("UserAccountAddedToGroup") == "user_account_added_to_group"
+    assert reader._key("UserGroupDeleted") == "user_group_deleted"
+    assert reader._key("SIDHistoryAdded") == "sid_history_added"
+    assert reader._key("(not recorded)") == "not_recorded"
+    assert reader._key("") == "unnamed"
+
+
+def test_no_group_change_key_has_a_capital_and_distinct_events_stay_apart(tmp_path):
+    rows = [_gn(ADD, "alpha", "00000220", n=2), _gn(REM, "bravo", "00000223"),
+            _gn("Odd Event", "alpha", "00000220"), _gn("odd_event", "bravo", "00000220", n=4),
+            _gn("", "alpha", "00000220")]
+    row, _ = _groups_row(tmp_path, rows)
+    assert all(k == k.lower() for k in row.extra), sorted(row.extra)
+    # Two spellings of one event are one count, not one overwriting the other.
+    assert row.extra["odd_event_events"] == "5" and row.extra["odd_event_hosts"] == "2"
+    assert row.extra["not_recorded_events"] == "1"
+    assert row.extra["group_544_user_account_added_to_group_events"] == "2"
+    assert row.extra["group_547_user_account_removed_from_group_events"] == "1"

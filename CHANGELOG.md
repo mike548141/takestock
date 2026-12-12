@@ -1061,6 +1061,14 @@ command line or a file format, and its entry says how.
 
 ### Changed
 
+- **The `falcon_logon_events` group change row writes lowercase snake_case
+  keys.** Its `extra` keys are now `user_account_added_to_group_events` and
+  `group_544_user_group_deleted_hosts` where they were `UserAccountAddedToGroup_events`
+  and `group_544_UserGroupDeleted_hosts`, so a reader's output does not read as a
+  high-entropy secret to a scanner. The values are unchanged. Two event names that
+  read as one key are added together, not one over the other.
+  Anything that reads those keys by their old names needs the new ones.
+
 - **Every library reader checks that its exports are whole.** Each reader
   declares what its files must hold (`READS` in its module) and reads them
   against that (`takestock.readers._table`). A file without a column the answer
