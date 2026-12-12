@@ -1354,6 +1354,15 @@ command line or a file format, and its entry says how.
 
 ### Fixed
 
+- **The configuration register matches a host, DNS or certificate name in any
+  capitals.** Two sources that spelled one name `WEB-01` and `web-01` made two
+  items. They are now one, shown in the spelling the key ledger recorded first,
+  with every spelling kept as an alias. A `keys.jsonl` written before this is
+  read as it is and its keys hold; where it has two keys for one name, the next
+  build that sees the name merges them into the older and records the redirect.
+  Every other identifier is matched as it is written, as before. See
+  `docs/CMDB.md` § *Keys and identity*.
+
 - **A source with no reading no longer contests one that has.** In the
   configuration register, an `encryption_verdict` of `unknown`, or a
   `post_quantum_signature` of `gap` or `n/a`, was marked as disagreeing with

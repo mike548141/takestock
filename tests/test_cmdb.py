@@ -342,6 +342,87 @@ def test_keys_outlive_a_rebuild(tmp_path):
     assert ledger.mint() not in labels
 
 
+@pytest.mark.parametrize(("kind", "lower", "upper", "same"), [
+    ("hostname", "web-01.example.test", "WEB-01.Example.TEST", True),
+    ("estate-name", "www.example.test", "WWW.example.test", True),
+    ("estate-name", "certificate:www.example.test", "certificate:WWW.EXAMPLE.TEST", True),
+    ("estate-name", "web-01.example.test:443/tcp", "WEB-01.example.test:443/tcp", True),
+    ("estate-name", "credential:build-key", "credential:Build-Key", False),
+    ("estate-name", "cloud:Example:main:bucket:logs", "cloud:Example:main:bucket:Logs", False),
+    ("estate-name", "product:widget", "product:Widget", False),
+    ("resource-id", "example/main/aB1", "example/main/ab1", False),
+    ("agent-id", "a1b2", "A1B2", False),
+    ("serial", "sn-7f", "SN-7F", False),
+])
+def test_only_host_dns_and_certificate_names_match_in_any_capitals(kind, lower, upper, same):
+    ledger = cmdb.KeyLedger()
+    key = ledger.key_for([(kind, lower)])
+    assert (ledger.key_for([(kind, upper)]) == key) is same
+    if same:
+        assert [a.identifier for a in ledger.aliases(key)] == [lower, upper]
+
+
+def _old_record(key, *aliases):
+    return {"key": key, "aliases": [{"kind": k, "identifier": i, "source": "example",
+                                     "first_seen": "2030-01-01", "last_seen": "2030-01-01"}
+                                    for k, i in aliases]}
+
+
+def test_a_ledger_holding_one_name_twice_keeps_its_keys_and_merges_into_the_older():
+    old = [_old_record("CI-000001", ("hostname", "web-01")),
+           _old_record("CI-000002", ("hostname", "WEB-01"), ("hostname", "WEB-02")),
+           _old_record("CI-000003", ("hostname", "web-02")),
+           _old_record("CI-000004", ("hostname", "db-01"))]
+    ledger = cmdb.KeyLedger.from_records(old)
+    assert ledger.records() == old
+    with pytest.raises(ValueError, match="merged_at"):
+        ledger.key_for([("hostname", "WEB-01")])
+    assert ledger.key_for([("hostname", "WEB-01")], merged_at="2030-01-15") == "CI-000001"
+    assert ledger.merges == [{"at": "2030-01-15", "kept": "CI-000001", "retired": "CI-000002",
+                              "reason": "the same hostname in different capitals"}]
+    # The retired key's other name still finds the third item it is also on.
+    assert ledger.key_for([("hostname", "web-02")], merged_at="2030-01-15") == "CI-000001"
+    assert ledger.redirect("CI-000003") == "CI-000001"
+    assert ledger.key_for([("hostname", "db-01")]) == "CI-000004"
+
+
+def _rows_in_two_spellings():
+    by_name = {row["name"]: row for row in cmdbfake.rows()}
+    out = []
+    for name in ("endpoint www.example.test", "certificate www.example.test", "tls app-01"):
+        upper = copy.deepcopy(by_name[name])
+        upper.update(host=upper["host"].upper(), source="example_scan",
+                     source_name="Example port scan")
+        out += [by_name[name], upper]
+    return out
+
+
+def test_one_name_in_two_spellings_is_one_item_shown_one_way(tmp_path):
+    rows = _rows_in_two_spellings()
+    first = cmdb.build(cmdbfake.write_observation(tmp_path / "a", assets=rows))
+    names = {(i.item_class, i.label) for i in first.items.values() if i.family != "Software"}
+    assert names == {("DNS Name", "www.example.test"), ("Certificate", "www.example.test"),
+                     ("Server", "app-01.example.test"),
+                     ("Network Service", "app-01.example.test 443/tcp")}
+    assert not [(k, a) for k, attrs in first.resolved().items()
+                for a, r in attrs.items() if a in ("name", "hostname") and r.contested]
+    certificate = next(k for k, i in first.items.items() if i.item_class == "Certificate")
+    assert len([e for e in first.edges
+                if e.kind == "presents" and e.to_key == certificate]) == 2
+
+    # The next build reads the other spelling first and shows the same names and keys.
+    ledger = cmdb.KeyLedger.from_records(first.ledger.records())
+    again = cmdb.build(cmdbfake.write_observation(tmp_path / "b", assets=rows[::-1]),
+                       ledger=ledger)
+    assert {k: i.label for k, i in again.items.items()} == {
+        k: i.label for k, i in first.items.items()}
+    published = again.resolved()
+    assert {r[a].value for r in published.values() for a in ("name", "hostname") if a in r} == {
+        "www.example.test", "app-01.example.test", "app-01.example.test 443/tcp",
+        "OpenSSL", "OpenSSL 3.0.13"}
+    assert not again.ledger.merges
+
+
 # ── The build ──────────────────────────────────────────────────────────────
 
 

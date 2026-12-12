@@ -646,13 +646,23 @@ aliases in this order, most stable first:
 | `serial` | A hardware serial number |
 | `address` | A network address, used only when nothing better exists |
 
+A host, DNS or certificate name is the same name in any capitals (RFC 4343),
+so `WEB-01` and `web-01` are one item. It is shown in the spelling the ledger
+recorded first, and every spelling is kept as an alias. This covers every
+`hostname`, and an `estate-name` that is a host, DNS or certificate name or a
+listener on one. Every other identifier is matched as it is written: the name
+of a credential, a cloud resource, a product or a vendor, and a `resource-id`,
+`agent-id`, `serial` or `address`.
+
 A MAC address may never be a key: modern client operating systems rotate a
 private one per network. It is held as an attribute instead.
 
 When one row names identifiers that already belong to two items (a host
 name on one, an agent id on another), the items are **merged**: the key found
 through the most stable identifier is kept, the other redirects to it, and the merge is recorded with its
-date and reason.
+date and reason. Two items an earlier ledger holds for one name in different
+capitals are merged the same way, into the older key, when the name is next
+seen.
 
 To keep keys stable across builds, pass the previous `keys.jsonl` with
 `--keys`.

@@ -681,18 +681,47 @@ class Alias:
     last_seen: str = ""
 
 
+#: The ``estate-name`` identifiers that are a host, DNS or certificate name: the
+#: name alone, ``certificate:<name>``, or a listener's ``<name>:<port>/<transport>``.
+_NAME_IDENTIFIER = re.compile(r"(?:certificate:)?([^:]+)(?::\d+/\w+)?")
+
+
+def _caseless_name(kind: str, identifier: str) -> str:
+    """The host, DNS or certificate name in ``identifier``, which is the same
+    name in any capitals (RFC 4343); empty for an identifier matched as written.
+
+    By alias kind: a ``hostname`` is such a name, and so is an ``estate-name``
+    of the forms :data:`_NAME_IDENTIFIER` lists. Every other ``estate-name``
+    carries a prefix (a credential, a cloud resource, a product, a vendor) and
+    is a label whose capitals may tell two things apart. A ``resource-id``,
+    ``agent-id``, ``serial`` or ``address`` is kept as its issuer wrote it.
+    """
+    if kind == "hostname":
+        return identifier
+    found = _NAME_IDENTIFIER.fullmatch(identifier) if kind == "estate-name" else None
+    return found[1] if found else ""
+
+
+def _match_on(kind: str, identifier: str) -> tuple[str, str]:
+    """What the ledger compares for an identifier: two that give the same pair are one."""
+    return kind, identifier.lower() if _caseless_name(kind, identifier) else identifier
+
+
 class KeyLedger:
     """Mints surrogate keys and matches identifiers to them.
 
     Feed it a previous build's :meth:`records` (``keys.jsonl``) and the same
-    thing keeps the same key across builds.
+    thing keeps the same key across builds. Host, DNS and certificate names
+    match whatever their capitals; every spelling is kept as an alias.
     """
 
     prefix = "CI-"
 
     def __init__(self, schema: Schema | None = None) -> None:
         schema = schema or load_schema()
-        self._by_alias: dict[tuple[str, str], str] = {}
+        # More than one key only when the ledger was written while names that
+        # differ in their capitals were two items: `key_for` merges them.
+        self._by_alias: dict[tuple[str, str], list[str]] = {}
         self._aliases: dict[str, list[Alias]] = {}
         self._redirects: dict[str, str] = {}
         self._next = 1
@@ -715,6 +744,16 @@ class KeyLedger:
             key = self._redirects[key]
         return key
 
+    def spelling(self, key: str, name: str) -> str:
+        """``name`` in the capitals ``key`` was first recorded under, so an item
+        whose sources spell it differently is shown the same way in every build
+        that reads the earlier ledger."""
+        for alias in self.aliases(key):
+            held = _caseless_name(alias.kind, alias.identifier)
+            if held and held.lower() == name.lower():
+                return held
+        return name
+
     def keys(self) -> list[str]:
         return sorted(self._aliases)
 
@@ -736,7 +775,8 @@ class KeyLedger:
             key = str(record["key"])
             ledger._aliases[key] = [Alias(**a) for a in record.get("aliases", [])]
             for alias in ledger._aliases[key]:
-                ledger._by_alias[(alias.kind, alias.identifier)] = key
+                ledger._by_alias.setdefault(
+                    _match_on(alias.kind, alias.identifier), []).append(key)
             suffix = key.removeprefix(cls.prefix)
             if suffix.isdigit():
                 ledger._next = max(ledger._next, int(suffix) + 1)
@@ -759,7 +799,9 @@ class KeyLedger:
 
         Mints a key when none matches. When the identifiers match two or more
         existing keys they are merged, which needs ``merged_at`` and
-        ``reason``: the merge is recorded and the retired key redirects.
+        ``reason``: the merge is recorded and the retired key redirects. Two
+        keys an earlier ledger gave one name in different capitals are merged
+        the same way, into the older, with that as the reason.
         """
         pairs = [(str(k), str(v)) for k, v in candidates if str(v).strip()]
         for kind, _identifier in pairs:
@@ -772,8 +814,14 @@ class KeyLedger:
             raise ValueError("an item needs at least one identifier")
         pairs.sort(key=lambda p: self._rank[p[0]])
 
-        found = list(dict.fromkeys(self.redirect(self._by_alias[p])
-                                   for p in pairs if p in self._by_alias))
+        found: list[str] = []
+        for pair in pairs:
+            held_by = sorted({self.redirect(k) for k in self._by_alias.get(_match_on(*pair), [])})
+            if len(held_by) > 1:
+                held_by = [self._merge(held_by, merged_at=merged_at,
+                                       reason=f"the same {pair[0]} in different capitals")]
+            found += held_by
+        found = list(dict.fromkeys(self.redirect(k) for k in found))
         if not found:
             key = self.mint()
         elif len(found) == 1:
@@ -782,7 +830,7 @@ class KeyLedger:
             key = self._merge(found, merged_at=merged_at, reason=reason)
 
         for kind, identifier in pairs:
-            self._by_alias[(kind, identifier)] = key
+            self._by_alias[_match_on(kind, identifier)] = [key]
             held = self._aliases[key]
             for i, alias in enumerate(held):
                 if (alias.kind, alias.identifier) == (kind, identifier):
@@ -806,7 +854,6 @@ class KeyLedger:
         for losing in keys[1:]:
             self._redirects[losing] = winner
             for alias in self._aliases.pop(losing, []):
-                self._by_alias[(alias.kind, alias.identifier)] = winner
                 if (alias.kind, alias.identifier) not in {
                         (a.kind, a.identifier) for a in self._aliases[winner]}:
                     self._aliases[winner].append(alias)
@@ -1536,6 +1583,7 @@ class _Builder:
         self._label: dict[str, str] = {}
         # Each instrument that saw a machine, as (collector id, display name).
         self._sources_by_machine: dict[str, set[tuple[str, str]]] = {}
+        # Each DNS name, in lower case, and its item.
         self._names: dict[str, str] = {}
         self._installs: dict[tuple[str, str], int] = {}
         # (machine, listener) -> (strength, valid_at, actor, recorded_at) of the contains edge.
@@ -1694,12 +1742,15 @@ class _Builder:
     def _listener_key(self, asset: Mapping[str, Any], service: str) -> str:
         return self._named_key("estate-name", f"{asset.get('host') or ''}:{service}", asset)
 
+    def _listener_name(self, listener: str, asset: Mapping[str, Any], service: str) -> str:
+        return f"{self.ledger.spelling(listener, str(asset.get('host') or ''))} {service}"
+
     def _set(self, key: str, item_class: str, label: str) -> None:
         current = self._class.get(key)
         if current is None or current == _UNTYPED_CLASS:
             self._class[key] = item_class
         if label and not self._label.get(key):
-            self._label[key] = label
+            self._label[key] = self.ledger.spelling(key, label)
 
     # Pass 1: what items exist, and of which class
 
@@ -1709,7 +1760,7 @@ class _Builder:
             for name in _listed_names(asset):
                 listed = self._named_key("estate-name", name, asset)
                 self._set(listed, "DNS Name", name)
-                self._names.setdefault(name, listed)
+                self._names.setdefault(name.lower(), listed)
             for entry in _release_entries(asset):
                 product, release = self._entry_keys(asset, entry)
                 self._set(product, "Software Product", entry["product"])
@@ -1738,7 +1789,7 @@ class _Builder:
                 self._set(key, "Credential", str(asset.get("name") or ""))
             elif _is_name_row(asset):
                 self._set(key, "DNS Name", host)
-                self._names[host] = key
+                self._names[host.lower()] = key
         for machine in self._plan:
             self._set(self._plan_key(machine), _UNTYPED_CLASS, str(machine["name"]))
 
@@ -1765,8 +1816,9 @@ class _Builder:
             self._sources_by_machine.setdefault(key, set()).add(source)
             service = _service(asset)
             if service and host:
-                self._set(self._listener_key(asset, service), "Network Service",
-                          f"{host} {service}")
+                listener = self._listener_key(asset, service)
+                self._set(listener, "Network Service",
+                          self._listener_name(listener, asset, service))
         for name, machine in self._listed_machines(asset):
             self._set(machine, _UNTYPED_CLASS, name)
             self._sources_by_machine.setdefault(machine, set()).add(source)
@@ -1794,6 +1846,9 @@ class _Builder:
         self._check_code(attribute, value, actor)
         if attribute not in self.schema.class_attributes(self._class.get(key, "")):
             return
+        if attribute in ("name", "hostname") and isinstance(value, str):
+            # Two spellings of one name do not disagree; each is kept as an alias.
+            value = self.ledger.spelling(key, value)
         if value == "" or value is None:
             value = Absence("not-measured", note=f"{actor.name} gave no value for this attribute")
         self.assertions.append(Assertion(
@@ -1871,7 +1926,7 @@ class _Builder:
                 self._say(key, "vendor_name", str(extra["vendor"]).strip(),
                           DECLARED if extra.get("declared") is True else INFERRED, seen, actor)
             if self._class.get(key) == "Certificate":
-                name_key = self._names.get(str(asset.get("host") or ""))
+                name_key = self._names.get(str(asset.get("host") or "").lower())
                 if name_key:
                     self._edge("presents", name_key, key, strength, seen, actor,
                                qualifier=_TRANSPARENCY_QUALIFIER
@@ -1918,7 +1973,8 @@ class _Builder:
         if service and asset.get("host"):
             listener = self._listener_key(asset, service)
             port, _, transport = service.partition("/")
-            self._say(listener, "name", f"{asset.get('host')} {service}", strength, seen, actor)
+            self._say(listener, "name", self._listener_name(listener, asset, service),
+                      strength, seen, actor)
             self._say(listener, "port", port, strength, seen, actor)
             self._say(listener, "transport", transport, strength, seen, actor)
             self._say(listener, "protocol", str(asset.get("protocol") or ""), strength, seen, actor)
