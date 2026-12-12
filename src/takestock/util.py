@@ -68,7 +68,8 @@ def dig(name: str, rtype: str = "A", short: bool = True) -> list[str]:
     out = run(args, timeout=20)
     if out.startswith(ERROR_PREFIX):
         return []
-    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    # A line starting with ";" is dig's own comment (a timeout, say), not a record.
+    return [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith(";")]
 
 
 def keychain_secret(item: str) -> str:

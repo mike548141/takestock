@@ -84,6 +84,8 @@ class Surface:
     # apart from failures and the void count means nothing.
     void_measured: bool = False
     resolver: str = ""
+    # Names whose lookup failed (no reply, or an error code), so nothing is known of them.
+    unread: list[str] = field(default_factory=list)
 
     @property
     def addresses(self) -> int:
@@ -208,6 +210,8 @@ def expand(domain: str, resolve: Resolver = dns_resolver) -> Surface:
     surface.record = record
     if not record:
         surface.published = False
+        if answer.status == INCONCLUSIVE:
+            surface.unread.append(domain)
         return surface
     _walk(domain, record, surface, resolve, seen, depth=0)
     surface.hosts = list(dict.fromkeys(surface.hosts))
@@ -216,6 +220,7 @@ def expand(domain: str, resolve: Resolver = dns_resolver) -> Surface:
     surface.policies = list(dict.fromkeys(surface.policies))
     surface.unresolved = list(dict.fromkeys(surface.unresolved))
     surface.unexpandable = list(dict.fromkeys(surface.unexpandable))
+    surface.unread = list(dict.fromkeys(surface.unread))
     return surface
 
 
@@ -277,6 +282,10 @@ def _recurse(target: str, surface: Surface, resolve: Resolver,
     seen.add(target)
     nested, answer = _record_and_answer(target, resolve)
     _note_answer(surface, answer, counts_as)
+    if not nested and answer.status == INCONCLUSIVE:
+        surface.unread.append(target)
+        surface.unresolved.append(f"{target} (policy not read: the DNS lookup failed)")
+        return
     if not nested:
         voided = answer.status == VOID
         surface.unresolved.append(
@@ -292,6 +301,8 @@ def _mx_hosts(domain: str, resolve: Resolver, surface: Surface | None = None,
     answer = ask(resolve, domain.strip().rstrip("."), "MX")
     if surface is not None:
         _note_answer(surface, answer, counts_as)
+        if answer.status == INCONCLUSIVE and not answer.records:
+            surface.unread.append(domain)
     out = []
     for line in answer.records:
         parts = line.split()
@@ -317,6 +328,9 @@ def _add_host(surface: Surface, host: str, resolve: Resolver,
             counts_as += " — no A record; AAAA present, so this voids for an "\
                          "IPv4 evaluation and not an IPv6 one"
             note = f"{host} (named by SPF, has an IPv6 address but no IPv4 one)"
+    elif answer.status == INCONCLUSIVE:
+        surface.unread.append(host)
+        note = f"{host} (named by SPF, address not read: the DNS lookup failed)"
     _note_answer(surface, answer, counts_as)
     surface.unresolved.append(note)
 

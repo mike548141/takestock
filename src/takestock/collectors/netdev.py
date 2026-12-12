@@ -10,7 +10,8 @@ that vocabulary; nothing here parses a vendor's configuration grammar, so a
 grammar that changes between releases cannot silently stop finding a control.
 
 **The export** is a CSV, by default ``inbox/netdev-controls.csv`` (set
-``netdev_inbox.devices`` to move it). Columns, matched case-blind:
+``netdev_inbox.devices`` to move it). Columns, matched ignoring case, with
+spaces and hyphens read as underscores:
 
 =================  =========================================================
 ``device``         the device or link name (required)
@@ -36,13 +37,13 @@ expected device class. With an export, each expected class that has no row
 is its own gap, and a scope row states what the export covers without
 claiming a share of the estate.
 
+The file is checked against :data:`READS` as the readers library's exports are.
 A missing or unreadable export never stops the run: it becomes a gap that
 names the file, so the failure costs one re-run with the file supplied.
 """
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -51,10 +52,36 @@ from ..config import display_path, inbox_path, load_baseline, load_port_encrypti
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
 from ..plaintext import FRONT_UNRESEARCHED, FRONTABLE_NOT_APPLICABLE, fronting_advice
 from ..policy import Policy
+from ..readers import _table
 from ..util import file_mtime_date
 
 SOURCE = "netdev"
 DEFAULT_PATH = "inbox/netdev-controls.csv"
+
+#: Each column, and the headings it may carry.
+HEADINGS: dict[str, tuple[str, ...]] = {
+    "device": ("device", "name", "hostname", "host"),
+    "control": ("control", "control_type", "type"),
+    "device_class": ("device_class", "class", "category"),
+    "state": ("state", "status", "enabled"),
+    "algorithms": ("algorithms", "algorithm", "ciphers", "proposal"),
+    "key_custody": ("key_custody", "custody", "key_holder"),
+    "site": ("site", "location"),
+    "vendor": ("vendor", "model", "platform"),
+    "peer": ("peer", "far_end", "remote", "ssid", "interface"),
+    "evidence": ("evidence", "command", "source"),
+    "collected_on": ("collected_on", "date", "as_at"),
+}
+READS = {"devices": _table.ReadSpec(
+    what="network device export",
+    limits=_table.NO_LIMIT_KNOWN,  # written by hand, or by a script of the operator's own
+    needed=("device", "control"),
+    optional={
+        "state": "Whether a control that names no algorithm is on or off is not known.",
+        "algorithms": "What any control uses is not known, so none that is on is graded.",
+        "key_custody": "Who holds the keys of any device is not known."},
+    # A row with no class is flagged, and each expected class no row names has a gap of its own.
+    also=("device_class", "site", "vendor", "peer", "evidence", "collected_on"))}
 
 #: control → (protocol policy grades it under, data state, baseline tables its tokens may name)
 CONTROLS: dict[str, tuple[str, str, tuple[str, ...]]] = {
@@ -230,24 +257,6 @@ def management_remedy(control: str, fronting_notes: Mapping[str, str]) -> str:
     return fronting_notes.get(control) or FRONTING_REMEDY
 
 
-def _read(path: Path) -> tuple[list[dict], str]:
-    if not path.exists():
-        return [], ""
-    try:
-        with path.open(newline="") as f:
-            return list(csv.DictReader(f)), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
-
-
-def _col(row: Mapping, *names: str) -> str:
-    for n in names:
-        for k, v in row.items():
-            if k and str(k).strip().lower() == n:
-                return (str(v) if v is not None else "").strip()
-    return ""
-
-
 def _slug(text: str) -> str:
     return "-".join(text.strip().lower().split()) or "unstated"
 
@@ -323,8 +332,8 @@ def _class_gap(cls: str, export_arrived: bool) -> str:
 def _unfed_gaps(shown: str, expected: list[str], fatal: str) -> list[str]:
     gaps: list[str] = [coverage.gap(
         coverage.NOT_COLLECTED,
-        f"{shown} — the network and out-of-band management export has not been supplied"
-        + (f" or could not be read ({fatal})" if fatal else "")
+        f"{shown} — the network and out-of-band management export "
+        + (f"was not read: {fatal}" if fatal else "has not been supplied")
         + ". The management plane and internal links are the part no outside probe can "
         "reach, so nothing else in this observation covers them",
         impact_kind=coverage.CHANGES_CONCLUSION,
@@ -368,19 +377,22 @@ def _notes(label: str, state: str, algorithms: str, custody: str, peer: str, sit
 def asset_from_row(r: Mapping, policy: Policy, fronting_notes: Mapping[str, str],
                    mtime: str) -> CryptoAsset | None:
     """The asset for one export row, or None when it names no device or no control."""
-    device = _col(r, "device", "name", "hostname", "host")
-    control = _col(r, "control", "control_type", "type").lower()
+    def cell(name: str) -> str:
+        return _table.value(r, *HEADINGS[name])
+
+    device = cell("device")
+    control = cell("control").lower()
     if not device or not control:
         return None
-    device_class = _col(r, "device_class", "class", "category").lower()
-    state = _col(r, "state", "status", "enabled").lower()
-    algorithms = _col(r, "algorithms", "algorithm", "ciphers", "proposal")
-    custody = _col(r, "key_custody", "custody", "key_holder")
-    site = _col(r, "site", "location")
-    vendor = _col(r, "vendor", "model", "platform")
-    peer = _col(r, "peer", "far_end", "remote", "ssid", "interface")
-    evidence = _col(r, "evidence", "command", "source")
-    collected_on = _col(r, "collected_on", "date", "as_at")
+    device_class = cell("device_class").lower()
+    state = cell("state").lower()
+    algorithms = cell("algorithms")
+    custody = cell("key_custody")
+    site = cell("site")
+    vendor = cell("vendor")
+    peer = cell("peer")
+    evidence = cell("evidence")
+    collected_on = cell("collected_on")
 
     flags: set[str] = set()
     if device_class and device_class not in DEVICE_CLASSES:
@@ -475,19 +487,17 @@ def collect(target: Mapping, root: Path | None = None) -> tuple[list[CryptoAsset
     path = inbox_path(str(inbox.get("devices") or DEFAULT_PATH), root)
     shown = display_path(path, root)
     expected = _expected_classes(inbox)
-    rows, fatal = _read(path)
-    if not rows:
-        if path.exists() and not fatal:
-            fatal = "no data rows"
-        return [], _unfed_gaps(shown, expected, fatal)
+    reading = _table.read_checked(path, READS["devices"], HEADINGS)
+    if reading.problem:
+        return [], _unfed_gaps(shown, expected, reading.problem if path.exists() else "")
 
     policy = Policy(load_baseline())
     fronting_notes = fronting_notes_by_control(load_port_encryption())
     mtime = file_mtime_date(path) or ""
     assets: list[CryptoAsset] = []
-    gaps: list[str] = []
+    gaps: list[str] = [*reading.gaps()]
     unusable = 0
-    for r in rows:
+    for r in reading.rows:
         a = asset_from_row(r, policy, fronting_notes, mtime)
         if a is None:
             unusable += 1

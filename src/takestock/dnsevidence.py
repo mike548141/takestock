@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import config, tls_session
+from .digresponse import SETTLED_RCODES
 from .exits import guarded
 from .util import ERROR_PREFIX, USER_AGENT, run
 
@@ -157,6 +158,11 @@ class Lookup:
     rcode: str = ""
 
     @property
+    def settled(self) -> bool:
+        """True when the response code settles the question (see :class:`digresponse.Response`)."""
+        return not self.error and self.rcode in SETTLED_RCODES
+
+    @property
     def empty(self) -> bool:
         return not self.error and not self.answers
 
@@ -201,8 +207,11 @@ def lookup(name: str, rtype: str, resolver: str) -> Lookup:
               timeout=25)
     if out.startswith(ERROR_PREFIX):
         return Lookup(name, rtype, resolver, at, error=out.replace(ERROR_PREFIX, "").strip())
-    answers = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    return Lookup(name, rtype, resolver, at, answers=answers)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    # dig prints "no servers could be reached" and the like as a comment, not a record.
+    answers = [ln for ln in lines if not ln.startswith(";")]
+    return Lookup(name, rtype, resolver, at, answers=answers,
+                  error="" if answers or not lines else lines[-1].lstrip("; "))
 
 
 def corroborate(name: str, rtype: str, resolvers: tuple[str, ...] = ("",)) -> Corroborated:
@@ -622,7 +631,7 @@ def _read_subdomain(name: str, resolvers: tuple[str, ...]) -> SubdomainRecords:
         resolvers=[resolver_label(r) for r in resolvers],
         rcode=txt.rcode,
         agreed=all(q.agreed for q in every),
-        read=all(any(not lk.error for lk in q.lookups) for q in every),
+        read=all(any(lk.settled for lk in q.lookups) for q in every),
         spf_record=_pick_txt(txt.value, "v=spf1"),
         mx_records=list(mx.value),
         dkim_name=dkim_at,
@@ -796,7 +805,7 @@ def capture_subdomains(domain: str, names: list[str],
                        for r in read],
         "intermediate_dmarc": [
             {"name": n, "dmarc_name": q.name, "dmarc_record": _pick_txt(q.value, "v=DMARC1"),
-             "settled": q.agreed and any(not lk.error for lk in q.lookups)}
+             "settled": q.agreed and any(lk.settled for lk in q.lookups)}
             for n, q in zip(between, intermediate, strict=True)],
         "names_offered": len(found),
         "names_dropped_by_cap": truncated,

@@ -62,11 +62,11 @@ from urllib.parse import quote
 
 from .. import coverage, ctcache, dnsevidence, roles, zonefile
 from ..config import inbox_path
+from ..digresponse import SETTLED_RCODES
 from ..model import CryptoAsset, cert_expiry_flag, register_informational_prefixes
 from ..util import (
     cert_signature_token,
     days_remaining,
-    dig,
     http_get_full,
     http_json,
     keychain_secret,
@@ -262,6 +262,59 @@ def not_configured_gap(domains: int) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
+def _policy_unread(reading: dict) -> bool:
+    """True when a published MTA-STS policy's fetch ended without saying anything about it."""
+    return bool(reading.get("published") and reading.get("policy_fetched")
+                and not reading.get("policy_reachable")
+                and reading.get("policy_certificate_valid") is None)
+
+
+def coverage_gaps(assets: list[CryptoAsset]) -> list[coverage.Gap]:
+    """What the DNS and policy reads left unread, from the rows they produced.
+
+    A mail record whose lookup did not settle has no row; :func:`collect`
+    reports it as a failure.
+    """
+    found = [a for a in assets if a.data_state == "discovery" and "ip_stack" in a.extra]
+    gaps = coverage.unread(
+        "ct_dns", "addresses",
+        [a.host for a in found if a.extra["ip_stack"] == STACK_UNREAD], len(found), "endpoint")
+
+    readings = {a.host: a.extra for a in assets if a.protocol == "mta-sts"}
+    mail: dict[str, dict] = {}
+    for a in assets:
+        if a.protocol == SUBDOMAIN_MAIL:
+            mail |= a.extra["names"]
+    readings |= {name: r["mta_sts"] for name, r in mail.items() if "mta_sts" in r}
+    published = [name for name, r in readings.items() if r.get("published")]
+    gaps += coverage.unread(
+        "ct_dns", "MTA-STS policy file",
+        [f"{name} ({readings[name]['policy_fetch_error'] or 'no response'})"
+         for name in published if _policy_unread(readings[name])], len(published), "domain")
+    gaps += coverage.unread(
+        "ct_dns", "mail records",
+        [f"{name} ({', '.join(r['not_read'])})" for name, r in mail.items() if r.get("not_read")],
+        len(mail), "mail-handling sub-domain")
+
+    sweeps = [a for a in assets if a.protocol == NED_SPF]
+    gaps += coverage.unread(
+        "ct_dns", "SPF, DKIM, DMARC and MX records",
+        [n for a in sweeps for n in [*a.extra["names_unread"], *a.extra["names_unsettled"]]],
+        sum(a.extra["names_read"] + len(a.extra["names_unread"]) for a in sweeps), "sub-domain",
+        "no answer came back, the answer was an error, or the resolvers disagreed")
+    gaps += coverage.unread(
+        "ct_dns", "some sub-domains' SPF, DKIM, DMARC and MX records",
+        [f"{a.host} ({a.extra['names_dropped_by_cap']} names)" for a in sweeps
+         if a.extra["names_dropped_by_cap"]], len(sweeps), "swept domain",
+        f"the sweep stops at {dnsevidence.SWEEP_MAX_NAMES} names")
+    gaps += coverage.unread(
+        "ct_dns", "whether a record is absent on its sub-domains",
+        [a.host for a in sweeps if not a.extra["control_usable"]], len(sweeps), "swept domain",
+        "a name that does not exist did not come back as missing, so no absence in that "
+        "sweep can be trusted")
+    return gaps
+
+
 def failure_gap(failures: list[str]) -> str:
     """The coverage-gap sentence for domains whose transparency read did not finish."""
     n = len(failures)
@@ -331,10 +384,12 @@ def _ct_read(cursor: _Cursor, api: str, note: Progress,
                               f"{ctcache.rate_limit_detail(resp)}. "
                               f"Wait and re-run, or set an API token in {TOKEN_ENV}.",
                               rate_limited=True, resp=resp)
-        if payload is None:
-            return _PagesRead(records, pages, False, f"no response on {where}",
-                              f"{domain}: Certificate Transparency lookup failed (no "
-                              f"response on {where})")
+        status = resp.get("status") or 0
+        if payload is None or (status >= 400 and not isinstance(payload, dict)):
+            why = f"HTTP {status}" if status >= 400 else "no response"
+            return _PagesRead(records, pages, False, f"{why} on {where}",
+                              f"{domain}: Certificate Transparency lookup failed ({why} "
+                              f"on {where})")
         if isinstance(payload, dict):
             code = payload.get("code", "error")
             return _PagesRead(records, pages, False, f"error '{code}' on {where}",
@@ -352,13 +407,12 @@ def _ct_read(cursor: _Cursor, api: str, note: Progress,
         note(f"      … {where}: {len(payload)} issuance(s), {len(records)} so far")
 
         after = str(payload[-1].get("id") or "")
-        if not after:
-            return _PagesRead(records, pages, False,
-                              "the last record carried no id, so no cursor could be formed", "")
-        if after in used:
-            return _PagesRead(records, pages, False,
-                              f"the cursor did not advance past {where} — the endpoint "
-                              "returned a page it had already given", "")
+        stopped = ("the last record carried no id, so no cursor could be formed" if not after
+                   else f"the cursor did not advance past {where} — the endpoint returned a "
+                        "page it had already given" if after in used else "")
+        if stopped:
+            return _PagesRead(records, pages, False, stopped,
+                              f"{domain}: Certificate Transparency read stopped early: {stopped}")
         used.add(after)
         cursor.after = after
 
@@ -835,7 +889,7 @@ def zone_population(domain: str, target: dict,
     ``dns_zones.complete_zones``. Otherwise ``complete`` is True only when all
     of these hold: the attestation names who made it (``attested_by``) and
     when (``attested_on``); a zone file whose origin is ``domain`` is
-    supplied; no line of it went unparsed; and every zone it delegates beneath
+    supplied; it holds records and no line of it went unparsed; and every zone it delegates beneath
     ``domain`` (an NS record below its apex, RFC 1034 §4.2.1) is supplied and
     attested in the same way. ``why_not`` says which failed. ``wildcard``
     says whether the zone file holds a wildcard owner, so a name that resolves
@@ -862,6 +916,8 @@ def zone_population(domain: str, target: dict,
         z = by_origin.get(origin)
         if z is None:
             return f"no zone file for {origin} was supplied"
+        if not z.records:
+            return f"the zone file for {origin} holds no record that could be read"
         if z.unparsed:
             return (f"{len(z.unparsed)} line(s) of the zone file for {origin} were not "
                     "understood, and a line not understood may hold a name")
@@ -883,9 +939,12 @@ def zone_population(domain: str, target: dict,
 
 
 def _ip_stack(host: str) -> dict[str, str]:
-    v4 = [a for a in dig(host, "A") if _looks_like_v4(a)]
-    v6 = [a for a in dig(host, "AAAA") if ":" in a]
-    if v4 and v6:
+    a, aaaa = read_txt(host, rtype="A"), read_txt(host, rtype="AAAA")
+    v4 = [r for r in a.answers if _looks_like_v4(r)]
+    v6 = [r for r in aaaa.answers if ":" in r]
+    if not (a.measured and aaaa.measured):
+        stack = STACK_UNREAD
+    elif v4 and v6:
         stack = "dual-stack"
     elif v4:
         stack = "ipv4-only"
@@ -902,8 +961,13 @@ def _looks_like_v4(value: str) -> bool:
     return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
 
 
+#: ``extra.ip_stack`` on a name whose address lookups did not both settle.
+STACK_UNREAD = ""
+
+
 def _stack_note(stack: str) -> str:
     return {
+        STACK_UNREAD: "address lookup not settled, so whether it resolves is not known",
         "dual-stack": "resolves over both IPv4 and IPv6",
         "ipv4-only": "resolves over IPv4 only",
         "ipv6-only": "resolves over IPv6 ONLY — an active check that probes IPv4 "
@@ -918,11 +982,6 @@ def _tls_rpt_record(lines: list[str]) -> tuple[str, bool, str]:
     published = "v=TLSRPTv1" in raw
     m = re.search(r"rua=([^;\s]+)", raw)
     return raw, published, (m.group(1) if m else "")
-
-
-#: Response codes that settle a lookup: the name exists (``NOERROR``) or does
-#: not (``NXDOMAIN``). Either way, a record missing from the answer is absent.
-SETTLED_RCODES = ("NOERROR", "NXDOMAIN")
 
 
 class MailLookupFailure(str):
@@ -1041,7 +1100,8 @@ def mta_sts_reading(domain: str, sts: TxtLookup, fetch_unpublished: bool = True
 
 
 def dkim_keys(domain: str, selectors: list[str] | None = None,
-              selector_sources: dict[str, list[str]] | None = None) -> list[dict[str, Any]]:
+              selector_sources: dict[str, list[str]] | None = None,
+              unread: list[str] | None = None) -> list[dict[str, Any]]:
     """The DKIM key records that answer under each selector tried beneath ``domain``.
 
     Each ``<selector>._domainkey.<domain>`` is asked for a CNAME first, since a
@@ -1055,13 +1115,17 @@ def dkim_keys(domain: str, selectors: list[str] | None = None,
     (:data:`takestock.dnsevidence.DEFAULT_DKIM_SELECTORS`). With
     ``selector_sources`` (:func:`takestock.dnsevidence.dkim_selector_sources`)
     each answer also gives ``selector_from``: where the selector came from.
+    A selector whose lookup did not settle is added to ``unread``, when given.
     """
     out = []
     for sel in selectors if selectors is not None else list(dnsevidence.DEFAULT_DKIM_SELECTORS):
         base = f"{sel}._domainkey.{domain}"
-        cname = dig(base, "CNAME")
+        cname = read_txt(base, rtype="CNAME").answers
         target_name = cname[0].rstrip(".") if cname else base
-        rec = " ".join(dig(target_name, "TXT")).replace('"', "")
+        txt = read_txt(target_name)
+        if not txt.measured and unread is not None:
+            unread.append(sel)
+        rec = " ".join(txt.answers).replace('"', "")
         if "p=" not in rec and "DKIM1" not in rec:
             continue
         key_match = re.search(r"p=([A-Za-z0-9+/=]*)", rec.replace(" ", ""))
@@ -1096,10 +1160,13 @@ def _email_assets(domain: str, ref_time: datetime | None = None,
               "source_name": SOURCE_DNS, "collected_at": collected_at,
               "data_state": "email-auth"}
 
-    mx = dig(domain, "MX")
-    out.append(CryptoAsset(name=f"MX {domain}", role=roles.email_record("mx", domain),
-                           protocol="mx", notes="; ".join(mx) or "none",
-                           extra={"records": mx}, **common))
+    mx = read_txt(domain, resolvers, rtype="MX")
+    if not mx.measured:
+        unsettled.append(f"MX ({mx.name}: {mx.why_unsettled()})")
+    else:
+        out.append(CryptoAsset(name=f"MX {domain}", role=roles.email_record("mx", domain),
+                               protocol="mx", notes="; ".join(mx.answers) or "none",
+                               extra={"records": mx.answers}, **common))
 
     rows, spf_dmarc_unsettled = _spf_dmarc_rows(domain, common, resolvers)
     out += rows
@@ -1144,7 +1211,8 @@ def _email_assets(domain: str, ref_time: datetime | None = None,
             extra={"record": rpt, "published": rpt_published,
                    "lookup": tls_rpt.evidence()}, **common))
 
-    for key in dkim_keys(domain, selectors, selector_sources):
+    unread: list[str] = []
+    for key in dkim_keys(domain, selectors, selector_sources, unread):
         sel, bits = key["selector"], key["key_bits"]
         flags = ["weak-key-1024"] if bits and bits <= 1024 else []
         out.append(CryptoAsset(
@@ -1156,6 +1224,8 @@ def _email_assets(domain: str, ref_time: datetime | None = None,
                    **({"selector_from": key["selector_from"]} if "selector_from" in key
                       else {})},
             **common))
+    if unread:
+        unsettled.append(f"DKIM (selectors {', '.join(unread)})")
 
     failures: list[str] = ([MailLookupFailure(
         f"ct_dns {domain}: DNS lookups that did not settle for {'; '.join(unsettled)}, so "
@@ -1359,6 +1429,7 @@ def _ned_assets(domain: str, names: list[str],
 # What :func:`mail_subdomain_records` reads, as named in its ``not_read`` entries.
 MAIL_SUB_MTA_STS = "MTA-STS"
 MAIL_SUB_TLS_RPT = "TLS-RPT"
+MAIL_SUB_DKIM = "DKIM"
 
 
 def mail_subdomain_records(name: str, selectors: list[str] | None = None,
@@ -1395,7 +1466,10 @@ def mail_subdomain_records(name: str, selectors: list[str] | None = None,
     else:
         out["not_read"][MAIL_SUB_TLS_RPT] = f"{rpt.name}: {rpt.why_unsettled()}"
     tried = selectors if selectors is not None else list(dnsevidence.DEFAULT_DKIM_SELECTORS)
-    out["dkim"] = dkim_keys(name, tried, selector_sources)
+    unread: list[str] = []
+    out["dkim"] = dkim_keys(name, tried, selector_sources, unread)
+    if unread:
+        out["not_read"][MAIL_SUB_DKIM] = f"selectors {', '.join(unread)}"
     out["dkim_selectors_tried"] = len(tried)
     return out
 

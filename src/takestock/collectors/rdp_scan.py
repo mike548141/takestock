@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, roles
+from .. import coverage, inside_scope, roles
 from ..identity import row_identity
 from ..inside_scope import MAX_HOSTS
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
@@ -331,4 +331,8 @@ def collect(target: dict, raw_dir: Path | None = None,
                           "unknown", "Remote desktop scan not performed — nmap unavailable")
                  for t in targets],
                 ["rdp_scan: nmap not found on PATH — no remote desktop host was probed"])
-    return [_probe(t, raw_dir, ref_time) for t in targets], []
+    assets = [_probe(t, raw_dir, ref_time) for t in targets]
+    unread = {f"{INCONCLUSIVE}{why}" for why in ("unresolved", "no-answer", "nmap-failed")}
+    return assets, [*coverage.unread(
+        SOURCE, "remote desktop", [f"{a.host}:{a.port}" for a in assets if unread & set(a.flags)],
+        len(assets), "port")]

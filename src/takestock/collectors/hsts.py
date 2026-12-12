@@ -405,7 +405,7 @@ def http3_advertised(alt_svc_h3: bool | None, dns_h3: bool | None) -> bool | Non
 def evidence(host: str, policy: HstsPolicy | None, detail: str = "") -> str:
     """The plain-language note for one endpoint's reading."""
     if policy is None:
-        return (f"No HTTPS response from {host}: the HSTS policy could not be read "
+        return (f"No usable HTTPS response from {host}: the HSTS policy could not be read "
                 f"({detail or 'no detail'}). Nothing is concluded either way — this row "
                 "says the check did not settle it, NOT that the endpoint publishes no "
                 "policy.")
@@ -609,9 +609,14 @@ def _read_once(host: str, raw_dir: Path | None, index: int) -> HeaderRead:
         (raw_dir / f"hsts-{host}{suffix}.txt").write_text(redact_capture(out))
     dump, address = split_connected_address(out)
     policy = parse_response(dump)
+    detail = "" if policy is not None else dump.strip()[:200]
+    status = 0 if policy is None else policy.status or 0
+    if policy is not None and not policy.present and (status == 429 or status >= 500):
+        # The server turned the request away, so a missing header says nothing about the site.
+        policy, detail = None, f"HTTP {status} and no policy header"
     return HeaderRead(policy=policy, address=address,
                       identity="" if policy is None else server_identity(dump),
-                      detail="" if policy is not None else dump.strip()[:200])
+                      detail=detail)
 
 
 def _reading_text(policy: HstsPolicy) -> str:
@@ -708,7 +713,7 @@ def coverage_gaps(target: dict, assets: list[CryptoAsset]) -> list[coverage.Gap]
     unreadable = [a for a in assets if a.extra.get("hsts_outcome") == UNREADABLE]
     if unreadable:
         gaps.append(coverage.gap(coverage.COULD_NOT_TEST, (
-            f"HSTS on {len(unreadable)} endpoint(s) — asked and got no HTTPS response, so "
+            f"HSTS on {len(unreadable)} endpoint(s) — asked and got no usable HTTPS response, so "
             "no Strict-Transport-Security policy was read there: "
             f"{', '.join(sorted(a.host for a in unreadable))}"),
             impact_kind=coverage.NARROWS_CONFIDENCE,
@@ -757,7 +762,7 @@ def collect(target: dict, raw_dir: Path | None = None,
     failures: list[str] = [reads_problem] if reads_problem else []
     if all(a.extra.get("hsts_outcome") == UNREADABLE for a in assets):
         failures.append(
-            f"hsts: none of the {len(assets)} endpoint(s) returned an HTTPS response, so no "
+            f"hsts: none of the {len(assets)} endpoint(s) returned a usable HTTPS response, so no "
             "Strict-Transport-Security policy was read anywhere. That pattern points at a "
             "local problem (name resolution, outbound access, TLS trust), not at the "
             "endpoints — this run says NOTHING about HSTS coverage.")

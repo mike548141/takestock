@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from .. import digresponse, dnsevidence, roles
+from .. import coverage, digresponse, dnsevidence, roles
 from ..digresponse import Response, norm, parse, send
 from ..model import CryptoAsset, register_informational_prefixes
 from ..util import now_date
@@ -156,11 +156,11 @@ class ServerReading:
 
     @property
     def answered(self) -> bool:
-        return any(r.answered for r in self.by_resolver.values())
+        return any(r.settled for r in self.by_resolver.values())
 
     @property
     def primary(self) -> Response | None:
-        return next((r for r in self.by_resolver.values() if r.answered), None)
+        return next((r for r in self.by_resolver.values() if r.settled), None)
 
     @property
     def records(self) -> list[Association]:
@@ -170,7 +170,7 @@ class ServerReading:
     @property
     def published_by_resolver(self) -> dict[str, bool]:
         return {dnsevidence.resolver_label(r): bool(associations(resp))
-                for r, resp in self.by_resolver.items() if resp.answered}
+                for r, resp in self.by_resolver.items() if resp.settled}
 
     @property
     def authenticated(self) -> bool:
@@ -181,7 +181,7 @@ class ServerReading:
         resp = self.primary
         return {"server": self.server, "queried": self.name,
                 "status": (resp.status if resp else "")
-                          or next((r.error for r in self.by_resolver.values() if r.error), ""),
+                          or next((r.error or r.status for r in self.by_resolver.values()), ""),
                 "authenticated": self.authenticated,
                 "records": [a.as_dict() for a in self.records],
                 "published_by_resolver": self.published_by_resolver}
@@ -195,7 +195,7 @@ def domains(target: dict) -> list[str]:
 def evaluate(domain: str, mx_by_resolver: dict[str, Response],
              readings: list[ServerReading], now: datetime) -> CryptoAsset:
     """The DANE row for one domain."""
-    mx_primary = next((r for r in mx_by_resolver.values() if r.answered), None)
+    mx_primary = next((r for r in mx_by_resolver.values() if r.settled), None)
     servers = mail_servers(mx_primary) if mx_primary else []
     mx_authenticated = bool(mx_primary and mx_primary.authenticated)
 
@@ -291,7 +291,7 @@ def collect(target: dict, ref_time: datetime | None = None,
 
     questions: list[tuple[str, str, str]] = []
     for d in population:
-        primary = next((r for r in mx[d].values() if r.answered), None)
+        primary = next((r for r in mx[d].values() if r.settled), None)
         for server in (mail_servers(primary) if primary else []):
             for r in resolvers:
                 questions.append((d, server, r))
@@ -308,10 +308,17 @@ def collect(target: dict, ref_time: datetime | None = None,
         readings = [ServerReading(server=s, name=tlsa_name(s), by_resolver=v)
                     for s, v in by_domain[d].items()]
         assets.append(evaluate(d, mx[d], readings, now))
-    failures = []
+    failures: list[str] = []
     if all(UNREADABLE in a.flags for a in assets):
         failures.append("dane: no resolver answered for any domain, so this run holds no "
                         "evidence about DANE either way")
+    else:
+        failures += coverage.unread(
+            "dane", "mail servers' certificate records (TLSA)",
+            [a.host + (f" ({a.extra['servers_unread']} of {a.extra['mail_servers_count']} "
+                       "mail servers)" if a.extra["servers_unread"] else "")
+             for a in assets if UNREADABLE in a.flags or a.extra["servers_unread"]],
+            len(assets), "domain")
     return assets, failures
 
 

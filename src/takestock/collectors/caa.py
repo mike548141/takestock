@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import ctcache, digresponse, dnsevidence, roles
+from .. import coverage, ctcache, digresponse, dnsevidence, roles
 from ..digresponse import Response, norm, parse, send
 from ..model import CryptoAsset, register_informational_prefixes
 from ..util import now_date
@@ -183,10 +183,10 @@ def evaluate(domain: str, apex_by_resolver: dict[str, Response],
     """The CAA row for one domain, from its apex readings and the certificates beneath it."""
     issuer_map = issuer_map or {}
     readings = {r: sorted((p.flags, p.tag, p.value) for p in properties(resp))
-                for r, resp in apex_by_resolver.items() if resp.answered}
+                for r, resp in apex_by_resolver.items() if resp.settled}
     distinct = {tuple(v) for v in readings.values()}
-    primary = next((r for r, resp in apex_by_resolver.items() if resp.answered), "")
-    answered = any(resp.answered for resp in apex_by_resolver.values())
+    primary = next((r for r, resp in apex_by_resolver.items() if resp.settled), "")
+    answered = any(resp.settled for resp in apex_by_resolver.values())
     props = properties(apex_by_resolver[primary]) if answered else []
     restricts, allowed = authorised(props, wildcard=False)
     wild_restricts, wild_allowed = authorised(props, wildcard=True)
@@ -357,7 +357,16 @@ def collect(target: dict, certificates: Iterable[CryptoAsset],
         apex = {r: parse(reader(d, r)) for r in resolvers}
         assets.append(evaluate(d, apex, certificates_under(d, certs), climbed, now,
                                issuer_map))
-    failures = []
+    failures: list[str] = []
     if all("caa-unreadable" in a.flags for a in assets):
         failures.append("caa: no resolver answered for any domain")
+    else:
+        failures += coverage.unread(
+            "caa", "CAA record", [a.host for a in assets if "caa-unreadable" in a.flags],
+            len(assets), "domain")
+        failures += coverage.unread(
+            "caa", "governing CAA record",
+            sorted({n for a in assets for n in a.extra["names_unreadable"]}),
+            len({norm(c.host) for d in population for c in certificates_under(d, certs)}),
+            "certificate name")
     return assets, failures

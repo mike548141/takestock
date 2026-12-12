@@ -23,9 +23,12 @@ opens a file and declares nothing.
 
 from __future__ import annotations
 
+from functools import cache
 from importlib import import_module
+from typing import TYPE_CHECKING
 
-from ..plugins import Plugin
+if TYPE_CHECKING:
+    from ..plugins import Plugin
 
 #: The library's modules, in the order their readers are listed.
 MODULES: tuple[str, ...] = ("cyclonedx", "oracle_tde", "commvault", "exchange_online", "vmware",
@@ -46,7 +49,9 @@ MODULES: tuple[str, ...] = ("cyclonedx", "oracle_tde", "commvault", "exchange_on
                             "privileged_coverage", "software_support")
 
 
+@cache
 def _load() -> list[Plugin]:
+    from ..plugins import Plugin
     out = []
     for name in MODULES:
         plugin = import_module(f"{__name__}.{name}").PLUGIN
@@ -57,15 +62,22 @@ def _load() -> list[Plugin]:
 
 
 #: Every reader in the library. A profile may also name them all with
-#: ``module: takestock.readers:PLUGINS``.
-PLUGINS: list[Plugin] = _load()
+#: ``module: takestock.readers:PLUGINS``. Loaded when first asked for, so that a built-in
+#: collector, which the readers import, can itself use :mod:`takestock.readers._table`.
+PLUGINS: list[Plugin]
+
+
+def __getattr__(name: str) -> list[Plugin]:
+    if name != "PLUGINS":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _load()
 
 
 def library() -> dict[str, Plugin]:
     """The library's readers, by plug-in name."""
-    return {p.name: p for p in PLUGINS}
+    return {p.name: p for p in _load()}
 
 
 def is_library_reader(plugin: object) -> bool:
     """Whether ``plugin`` is one of the library's own readers (the same object, not a namesake)."""
-    return any(plugin is p for p in PLUGINS)
+    return any(plugin is p for p in _load())

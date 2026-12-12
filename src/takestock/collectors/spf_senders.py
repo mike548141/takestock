@@ -27,7 +27,7 @@ from .. import coverage, inside_scope, roles, spf
 from ..coverage import Gap
 from ..model import CryptoAsset
 from ..util import now_date
-from .tls_scan import cert_not_read_failure
+from .tls_scan import cert_not_read_failure, cert_unread_gaps
 
 SOURCE_NAME = "Public DNS — recursive SPF expansion"
 SOURCE_PROBE = "Active STARTTLS scan (openssl) — relay named by an SPF record"
@@ -95,6 +95,10 @@ def collect(target: dict, ref_time: datetime | None = None, scan: bool = False,
     skip = already_measured(target)
     relays = _relays(surfaces, skip)
     gaps = coverage_gaps(surfaces, relays, skip, scan or carried is not None)
+    gaps += coverage.unread(
+        SOURCE_KEY, "SPF record, or a name it leads to,",
+        [s.domain + (f" ({', '.join(s.unread)})" if s.published else "")
+         for s in surfaces if s.unread], len(surfaces), "domain")
     if carried is not None:
         return assets + list(carried[0]), gaps + list(carried[1])
     if not scan:
@@ -120,6 +124,7 @@ def collect(target: dict, ref_time: datetime | None = None, scan: bool = False,
     gaps += [coverage.gap(coverage.COULD_NOT_TEST, line, nature=coverage.NO_DATA,
                           harvest="Install nmap and run again.")
              for line in cert_not_read_failure(SOURCE_KEY, assets)]
+    gaps += cert_unread_gaps(SOURCE_KEY, assets)
     return assets, gaps
 
 
@@ -195,7 +200,7 @@ def carried_gaps(rows: list[CryptoAsset], gap_texts: list[str]) -> list[Gap]:
     gaps += [coverage.gap(coverage.COULD_NOT_TEST, line, nature=coverage.NO_DATA,
                           harvest="Install nmap and run again.")
              for line in cert_not_read_failure(SOURCE_KEY, rows)]
-    return gaps
+    return gaps + cert_unread_gaps(SOURCE_KEY, rows)
 
 
 def _relays(surfaces: list[spf.Surface], skip: set[str]) -> list[tuple[str, list[str]]]:
@@ -240,6 +245,7 @@ def _surface_asset(s: spf.Surface, ref_time: datetime | None) -> CryptoAsset:
             **_void_fields(s, ref_time),
             **({"unresolved": "; ".join(s.unresolved)} if s.unresolved else {}),
             **({"unexpandable": "; ".join(s.unexpandable)} if s.unexpandable else {}),
+            **({"lookups_failed": ", ".join(s.unread)} if s.unread else {}),
         },
     )
 
@@ -269,6 +275,9 @@ def _void_fields(s: spf.Surface, ref_time: datetime | None) -> dict[str, object]
 
 
 def _surface_note(s: spf.Surface, read_at: str = "") -> str:
+    if not s.published and s.unread:
+        return ("the SPF record was not read: the DNS lookup failed, so whether this domain "
+                "publishes one is not known")
     if not s.published:
         return ("no SPF record published, so this domain authorises no sender and "
                 "denies none either")

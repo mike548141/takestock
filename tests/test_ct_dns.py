@@ -44,8 +44,8 @@ PAGES = {
 def _quiet(monkeypatch):
     monkeypatch.setattr(ct_dns, "token", lambda: "")
     monkeypatch.setattr(ct_dns, "CT_PAGE_PAUSE_SECONDS", 0.0)
-    monkeypatch.setattr(ct_dns, "dig", lambda name, rtype="A", short=True:
-                        ["192.0.2.80"] if rtype == "A" and name.startswith("www") else [])
+    monkeypatch.setattr(dnsevidence, "run", resolving(
+        {("www.example.com", "A"): ["192.0.2.80"]}))
 
 
 def serve(pages: dict, statuses: dict | None = None):
@@ -216,7 +216,6 @@ def email_rows(monkeypatch, table: dict, status: dict | None = None,
                selectors: list[str] | None = None,
                policy: tuple[str, dict] = ("__ERROR__ refused", {}),
                resolvers: tuple[str, ...] = ("",)):
-    monkeypatch.setattr(ct_dns, "dig", lambda n, t="A", short=True: table.get((n, t), []))
     monkeypatch.setattr(dnsevidence, "run", resolving(table, status))
     monkeypatch.setattr(ct_dns, "http_get_full", lambda url, *a, **k: policy)
     rows, failures = ct_dns._email_assets("example.com", NOW, selectors or [], resolvers)
@@ -309,7 +308,6 @@ def test_one_resolver_failing_while_another_answers_is_not_an_absence(monkeypatc
         if "@198.51.100.53" in cmd:
             return dig_text("SERVFAIL")
         return answers(cmd, timeout, stdin_text)
-    monkeypatch.setattr(ct_dns, "dig", lambda n, t="A", short=True: [])
     monkeypatch.setattr(dnsevidence, "run", split)
     monkeypatch.setattr(ct_dns, "http_get_full", lambda url, *a, **k: ("__ERROR__ refused", {}))
     rows, failures = ct_dns._email_assets("example.com", NOW, [], dnsfake.RESOLVERS)
@@ -427,7 +425,6 @@ def read_names(monkeypatch, table: dict, status: dict | None = None,
                policy: tuple[str, dict] = (POLICY, {"status": 200})) -> list[str]:
     """Stub DNS and the policy fetch from ``table``; return the URLs fetched."""
     fetched: list[str] = []
-    monkeypatch.setattr(ct_dns, "dig", lambda n, t="A", short=True: table.get((n, t), []))
     monkeypatch.setattr(dnsevidence, "run", resolving(table, status))
     monkeypatch.setattr(ct_dns, "http_get_full",
                         lambda url, *a, **k: (fetched.append(url), policy)[1])

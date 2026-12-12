@@ -10,7 +10,7 @@ that configuration from a supplied export.
 
 **The export** is a CSV, by default ``inbox/winrm-config.csv`` (set
 ``winrm_inbox.export`` in the target profile to move it), one row per host.
-Columns, matched case-blind:
+Columns, matched ignoring case, with spaces and hyphens read as underscores:
 
 * ``hostname`` (or ``computername``, ``host``, ``name``), and optionally a
   stable ``host_id`` (or ``device_id``, ``asset_id``) that survives a rename;
@@ -47,13 +47,13 @@ these rows read the setting the table can only guess at.
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Iterable
 from pathlib import Path
 
 from .. import coverage
 from ..config import display_path, inbox_path
 from ..model import CryptoAsset, register_informational_prefixes
+from ..readers import _table
 from ..util import file_mtime_date
 
 SOURCE = "winrm_config"
@@ -95,27 +95,12 @@ UNREADABLE = "unreadable"
 _TRUE = {"true", "1", "yes", "on", "enabled"}
 _FALSE = {"false", "0", "no", "off", "disabled"}
 
-_HOST_COLUMNS = ("hostname", "computername", "host", "name")
-_ID_COLUMNS = ("host_id", "device_id", "asset_id")
-
-
-def _read(path: Path) -> tuple[list[dict], str]:
-    """(rows, error); never raises, so an unreadable file is a gap, not a crash."""
-    if not path.exists():
-        return [], ""
-    try:
-        with path.open(newline="") as f:
-            return list(csv.DictReader(f)), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], str(exc)
-
-
-def _col(row: dict, *names: str) -> str:
-    for n in names:
-        for k, v in row.items():
-            if k and k.strip().lower() == n:
-                return (v or "").strip()
-    return ""
+#: Each column, and the headings it may carry.
+HEADINGS: dict[str, tuple[str, ...]] = {
+    "hostname": ("hostname", "computername", "host", "name"),
+    "host_id": ("host_id", "device_id", "asset_id"),
+    **{name: (name,) for name in SETTINGS},
+}
 
 
 def setting(raw: str) -> bool | str:
@@ -128,6 +113,22 @@ def setting(raw: str) -> bool | str:
     if text in _FALSE:
         return False
     return UNREADABLE
+
+
+#: The settings that do not decide whether a host is graded.
+_CONTEXT = tuple(s for s in SETTINGS if s not in DECIDING)
+READS = {"export": _table.ReadSpec(
+    what="WinRM configuration export",
+    limits=_table.NO_LIMIT_KNOWN,  # the output of a script the operator writes
+    needed=(("hostname", "host_id"),),
+    forms={name: lambda cell: setting(cell) != UNREADABLE for name in _CONTEXT},
+    optional={
+        ALLOW_UNENCRYPTED_CLIENT: ("Whether a host will send unencrypted messages to others is "
+                                   "not known."),
+        BASIC_CLIENT: "Whether a host will offer others a Basic password is not known.",
+        CREDSSP_SERVICE: "Whether a host accepts delegated credentials is not known.",
+        HTTPS_LISTENER: "Whether a host also listens over HTTPS is not known."},
+    also=DECIDING)}  # hosts with no value for a deciding setting have a gap of their own
 
 
 def posture(values: dict[str, bool | str]) -> tuple[str, set[str], dict[str, int]]:
@@ -200,8 +201,8 @@ def notes_for(values: dict[str, bool | str], verdict: str, counts: dict[str, int
 
 def identity(row: dict) -> tuple[str, str, str]:
     """(hostname, host_id, join_basis) for one exported row."""
-    hostname = _col(row, *_HOST_COLUMNS)
-    host_id = _col(row, *_ID_COLUMNS)
+    hostname = _table.value(row, *HEADINGS["hostname"])
+    host_id = _table.value(row, *HEADINGS["host_id"])
     return hostname, host_id, "host_id" if host_id else ("hostname" if hostname else "")
 
 
@@ -223,7 +224,7 @@ def _missing_export_gap(shown: str, fatal: str) -> str:
         f"{shown} (WinRM client and service configuration) — whether Windows hosts "
         "REQUIRE encrypted remote-administration messages or merely default to it; a "
         "listener on 5985 proves neither"
-        + (f"; the file is present but could not be read ({fatal})" if fatal else ""),
+        + (f". The file is present and was not read: {fatal}" if fatal else ""),
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("Windows servers are administered remotely, and nothing here says whether "
                 "they require that session to be encrypted. A server that accepts an "
@@ -244,15 +245,16 @@ def collect(target: dict, root: Path | None = None,
     inbox = target.get("winrm_inbox") or {}
     path = inbox_path(inbox.get("export", DEFAULT_EXPORT), root)
     shown = display_path(path, root)
-    rows, fatal = _read(path)
-    if not rows:
-        return [], [_missing_export_gap(shown, fatal)]
+    reading = _table.read_checked(path, READS["export"], HEADINGS)
+    if reading.problem:
+        return [], [_missing_export_gap(shown, reading.problem if path.exists() else "")]
+    rows = reading.rows
 
     mtime = file_mtime_date(path)
     source_name = (f"WinRM configuration export (file dated {mtime})" if mtime
                    else "WinRM configuration export (file date unavailable)")
     assets: list[CryptoAsset] = []
-    gaps: list[str] = []
+    gaps: list[str] = [*reading.gaps()]
     covered: set[str] = set()
     unnamed = duplicates = incomplete = 0
 
@@ -268,7 +270,7 @@ def collect(target: dict, root: Path | None = None,
         covered.add(key)
         if hostname:
             covered.add(hostname.casefold())
-        values: dict[str, bool | str] = {f: setting(_col(row, f)) for f in SETTINGS}
+        values: dict[str, bool | str] = {f: setting(_table.value(row, f)) for f in SETTINGS}
         verdict, flags, counts = posture(values)
         if verdict == "unknown":
             incomplete += 1

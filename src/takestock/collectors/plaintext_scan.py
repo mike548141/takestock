@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, roles
+from .. import coverage, inside_scope, roles
 from ..config import load_derived_ports, load_port_encryption
 from ..identity import names_by_address, report_as
 from ..inside_scope import MAX_HOSTS
@@ -850,6 +850,9 @@ def collect(target: dict, raw_dir: Path | None = None,
         failures += f
     for line in reach_summary(plan, assets):
         say(line)
+    failures += coverage.unread(
+        SOURCE, "cleartext services", sorted({a.host for a in assets if a.extra.get(
+            "plaintext_outcome") == UNREACHED}), plan.hosts, "host")
     return assets, failures
 
 

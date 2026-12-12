@@ -34,11 +34,10 @@ the generic set).
 from __future__ import annotations
 
 import concurrent.futures as futures
-import csv
 import shutil
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -48,6 +47,7 @@ from ..coverage import Gap
 from ..digresponse import norm, parse, send
 from ..dnsnames import declared_vendor_domains, registrable, second_level_labels, suffix_lookup
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
+from ..readers import _table
 from ..util import now_date
 
 SOURCE = "dns_zones"
@@ -79,6 +79,16 @@ register_informational_prefixes(
 
 #: Top-level labels reserved from the public DNS (RFC 2606, RFC 6761, RFC 6762).
 RESERVED_TLDS = frozenset({"test", "example", "invalid", "localhost", "local"})
+
+READS = {"resolved_names": _table.ReadSpec(
+    what="endpoint resolved-name export",
+    limits=_table.NO_LIMIT_KNOWN,  # any tool that logs lookups may have written it
+    needed=("name",), keys=("name",),
+    lost="A name the endpoints do look up is counted among the names nobody measured.")}
+
+#: What a ``reader`` answers when the run is offline. The caller says that once for the
+#: whole run, so no target is named as unread for it.
+OFFLINE = "offline: no lookup was made"
 
 #: Reads (name, resolver) and returns dig's text for an A query.
 Reader = Callable[[str, str], str]
@@ -112,29 +122,40 @@ def lookups(asset: CryptoAsset) -> tuple[str, dict[str, str]]:
 
 @dataclass
 class Held:
-    """The zone material supplied: public zones, private exports, export time, failures."""
+    """The zone material supplied: public zones, private exports, export time, failures.
+
+    ``partial`` says what was left out of each file that was read only in part.
+    """
 
     zones: list[zonefile.ZoneFile]
     private: list[tuple[str, list[zonefile.PrivateRecordSet], str]]
     exported_at: str
     unreadable: list[str]
+    partial: list[str] = field(default_factory=list)
 
 
 def load(directory: Path) -> Held:
     """Read every ``*.zone`` file and ``private/*.json`` export in ``directory``."""
-    zones, unreadable = [], []
+    zones, unreadable, partial = [], [], []
     for p in sorted(directory.glob("*.zone")):
         try:
-            zones.append(zonefile.read(p))
+            z = zonefile.read(p)
         except (OSError, ValueError) as exc:
             unreadable.append(f"{p.name}: {exc}")
+            continue
+        zones.append(z)
+        lines = sum(len(raw.splitlines()) for raw in z.unparsed)
+        if lines or not z.records:
+            partial.append(f"{p.name}: {len(z.records)} record(s) read"
+                           + (f" and {lines} line(s) left out" if lines else ""))
     private = [zonefile.read_private(p) for p in sorted((directory / "private").glob("*.json"))]
     stamp = ""
     try:
         stamp = (directory / STAMP_FILE).read_text(encoding="utf-8").strip()
     except OSError:
         pass
-    return Held(zones, private, stamp, unreadable)
+    partial += [f"private/{n}.json: {err}" for n, _, err in private if err]
+    return Held(zones, private, stamp, unreadable, partial)
 
 
 def reserved(origin: str) -> bool:
@@ -233,19 +254,13 @@ def _settings(target: Mapping) -> dict:
     return own if isinstance(own, dict) else {}
 
 
-def _resolved_names(target: Mapping, root: Path | None) -> tuple[set[str], bool]:
-    """Names in the endpoint resolved-name export, and whether one was read."""
+def _resolved_names(target: Mapping, root: Path | None) -> _table.Reading:
+    """The endpoint resolved-name export, read; nothing was read when the profile names none."""
     settings = _settings(target)
     rel = settings.get("resolved_names")
-    if not rel:
-        return set(), False
-    column = str(settings.get("resolved_names_column") or "name")
-    path = inbox_path(str(rel), root)
-    try:
-        with path.open(newline="", encoding="utf-8") as fh:
-            return {norm(str(r.get(column) or "")) for r in csv.DictReader(fh)} - {""}, True
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return set(), False
+    return _table.read_checked(
+        inbox_path(str(rel), root) if rel else None, READS["resolved_names"],
+        {"name": str(settings.get("resolved_names_column") or "name")})
 
 
 def no_zones_gap(unreadable: int) -> Gap:
@@ -261,6 +276,21 @@ def no_zones_gap(unreadable: int) -> Gap:
                 "other lookup happens to ask for them."),
         harvest=f"A zone export from the DNS host, placed in {DIRECTORY}/.",
         nature=coverage.NO_DATA)
+
+
+def partial_gap(held: Held) -> list[Gap]:
+    """The gap naming each supplied file that was not read in full, or [] when all were."""
+    short = [*(held.unreadable if held.zones else []), *held.partial]
+    if not short:
+        return []
+    return [coverage.gap(
+        coverage.NOT_MEASURED,
+        f"{DIRECTORY}/ was not read in full: {'; '.join(short)}",
+        impact_kind=coverage.NARROWS_CONFIDENCE,
+        impact="A record left out is in no count here, and where it points was not looked up.",
+        harvest=("Look at those lines in the file, and export the zone again if it was cut or "
+                 "damaged on the way."),
+        nature=coverage.LOW_FIDELITY)]
 
 
 def internal_zone_gap() -> Gap:
@@ -288,7 +318,7 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
     population = list(population)
     directory = inbox_path(DIRECTORY, root)
     held = load(directory) if directory.is_dir() else Held([], [], "", [])
-    gaps: list[Gap] = [internal_zone_gap()]
+    gaps: list[Gap] = [internal_zone_gap(), *partial_gap(held)]
     if not held.zones:
         gaps.insert(0, no_zones_gap(len(held.unreadable)))
         return [], gaps
@@ -387,7 +417,9 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
                 continue
             names.setdefault(r.owner, f"{r.rtype} {r.rdata[0] if r.rtype != 'CNAME' else r.target()}")
     measured = _hosts(population)
-    resolved, resolved_read = _resolved_names(target, root)
+    resolved_export = _resolved_names(target, root)
+    gaps += resolved_export.gaps()
+    resolved = {norm(next(iter(r.values()))) for r in resolved_export.rows} - {""}
     unmeasured = sorted(n for n in names if n not in measured and n not in resolved)
     resolved_only = sorted(n for n in names if n not in measured and n in resolved)
     assets.append(CryptoAsset(
@@ -401,7 +433,7 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
                f"another row of this run (certificates, scans, headers); "
                f"{len(resolved_only)} more appear only in the endpoints' "
                f"resolved-name export"
-               + ("" if resolved_read else " (none was read this run)")
+               + ("" if resolved_export.was_read else " (none was read this run)")
                + f"; {len(unmeasured)} appear in neither. A name here was not "
                "tested by anything else in this run, which is not the same as "
                "being unused or unsafe."),
@@ -445,6 +477,10 @@ def collect(target: Mapping, root: Path | None, population: Iterable[CryptoAsset
     unverified = sorted(t for t in readings if verdict_of(readings[t]) == "unverified")
     if unverified:
         flags.append(f"{UNVERIFIED}{len(unverified)}")
+    gaps += coverage.unread(
+        SOURCE, "whether the name exists was", [
+            t for t in unverified if not any(s.endswith(OFFLINE) for s in readings[t].values())],
+        len(readings), "record target", "too few resolvers gave a usable answer")
     caa_note, caa_differs = _caa_compare(served, population)
     if caa_differs:
         flags.append(CAA_DIFFERS)

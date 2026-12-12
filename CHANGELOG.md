@@ -1069,6 +1069,44 @@ command line or a file format, and its entry says how.
   read as one key are added together, not one over the other.
   Anything that reads those keys by their old names needs the new ones.
 
+- **The built-in readers of supplied files say what they did not read.**
+  `netdev`, `winrm_config`, `software_inventory` and the resolved-name export of
+  `dns_zones` are checked as the library's exports are (`READS` in each module),
+  so a column that is missing, a row or cell that cannot be read, or a file cut
+  part-way is a coverage gap. `dns_zones` names each zone file and private-zone
+  export it read only in part, with how many lines or record sets it left out,
+  and `ssh_audit_inbox` each file with no algorithm list, or some missing. An
+  export that is not UTF-8 no longer stops `ssh_audit_inbox`. A whole file gives
+  the rows it gave before. What else changes:
+  - A record in a zone file that has no data, holds bytes that are not UTF-8, or
+    sits in a bracket or quote that is never closed is left out and counted
+    (`ZoneFile.unparsed`); part of it used to be read as a record. A zone file
+    with no record in it is never taken as attested complete.
+  - `zonefile.read_private`'s error text also says how many record sets it did
+    not know the form of.
+  - `netdev` and `winrm_config` match a heading written with spaces or hyphens for
+    underscores (`Key Custody`, `key-custody`).
+  - `takestock.readers` loads the library when it is first asked for, not on
+    import.
+- **A source that does not answer is never read as "nothing there".** A
+  timeout, a SERVFAIL or REFUSED, an HTTP 429 or 5xx, and a port that gives no
+  reply are now a coverage gap that names what was not read, out of how many
+  (`coverage.unread`), or a collector failure, in every collector that asks a
+  live source. See `docs/COLLECTORS.md` § *When a source does not answer*. Some
+  rows change where a source did not answer:
+  - `dnssec` gives `inconclusive`, not `unsigned` or `island`, when the DS or
+    DNSKEY lookup failed, and `caa` and `dane` read such an answer as unreadable,
+    not as no record.
+  - `ct_dns` leaves `ip_stack` empty for a name whose address lookup failed,
+    where it said `unresolved`, and writes no MX row for a domain whose MX lookup
+    failed. A transparency search page that is an error, or repeats an earlier
+    page, is a failure and not the end of the list.
+  - `hsts` reads a 429 or 5xx answer with no policy header as unreadable, not as
+    a site that sets no policy.
+  - `spf_senders` tells a domain whose SPF lookup failed from one that publishes
+    none.
+  - A TLS row whose certificate nmap did not give says why in
+    `extra.cert_detail`.
 - **Every library reader checks that its exports are whole.** Each reader
   declares what its files must hold (`READS` in its module) and reads them
   against that (`takestock.readers._table`). A file without a column the answer

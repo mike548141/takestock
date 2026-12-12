@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from dnsfake import dig_text
 
 from takestock import config, dnsevidence, zonefile
 from takestock.collectors import ct_dns
@@ -67,12 +68,18 @@ def test_without_zone_files_the_selectors_are_unchanged():
         "mail2030", *dnsevidence.DEFAULT_DKIM_SELECTORS]
 
 
-def _dig(table: dict) -> object:
-    return lambda name, rtype="A", short=True: table.get((name, rtype), [])
+def _dig(table: dict, asked: list[tuple[str, str]] | None = None) -> object:
+    """A stand-in for ``dnsevidence.run``: ``dig`` transcripts answered from ``table``."""
+    def run(cmd: list[str], timeout: int = 60, stdin_text: str | None = None) -> str:
+        rtype, name = [c for c in cmd[1:] if not c.startswith(("+", "@"))][:2]
+        if asked is not None:
+            asked.append((name, rtype))
+        return dig_text(answer=[f"{name}. 300 IN {rtype} {r}" for r in table.get((name, rtype), [])])
+    return run
 
 
 def test_a_dkim_row_names_where_its_selector_came_from(monkeypatch):
-    monkeypatch.setattr(ct_dns, "dig", _dig({
+    monkeypatch.setattr(dnsevidence, "run", _dig({
         ("mail2030._domainkey.example.com", "TXT"): [KEY],
         ("selector1._domainkey.example.com", "TXT"): [KEY],
     }))
@@ -90,15 +97,9 @@ def test_collect_tries_the_zone_selectors_and_records_their_source(tmp_path: Pat
     (tmp_path / "dns-zones").mkdir()
     (tmp_path / "dns-zones" / "example.com.zone").write_text(ZONE)
     config.set_inbox(tmp_path)
-    asked: list[str] = []
-    table = {("mail2030._domainkey.example.com", "TXT"): [KEY]}
-
-    def dig(name: str, rtype: str = "A", short: bool = True) -> list[str]:
-        if "._domainkey." in name and rtype == "TXT":
-            asked.append(name)
-        return table.get((name, rtype), [])
-    monkeypatch.setattr(ct_dns, "dig", dig)
-    monkeypatch.setattr(dnsevidence, "run", lambda *a, **k: "__ERROR__ no resolver here")
+    asked: list[tuple[str, str]] = []
+    monkeypatch.setattr(dnsevidence, "run",
+                        _dig({("mail2030._domainkey.example.com", "TXT"): [KEY]}, asked))
     monkeypatch.setattr(ct_dns, "http_get_full", lambda *a, **k: ("__ERROR__ refused", {}))
     swept: list[dict] = []
     monkeypatch.setattr(ct_dns, "_ned_assets",
@@ -108,7 +109,7 @@ def test_collect_tries_the_zone_selectors_and_records_their_source(tmp_path: Pat
         {"discovery": {"email_domains": ["example.com"]}}, None, NOW, progress=lines.append)
 
     for selector in ("mail2030", "s1.eu", "news"):
-        assert f"{selector}._domainkey.example.com" in asked
+        assert (f"{selector}._domainkey.example.com", "TXT") in asked
     dkim = [a for a in assets if a.protocol == "dkim"]
     assert [(a.extra["selector"], a.extra["selector_from"]) for a in dkim] == [
         ("mail2030", [dnsevidence.SELECTOR_FROM_ZONE])]
@@ -119,8 +120,8 @@ def test_collect_tries_the_zone_selectors_and_records_their_source(tmp_path: Pat
 
 
 def test_a_mail_handling_sub_domain_reading_carries_the_source(monkeypatch):
-    monkeypatch.setattr(ct_dns, "dig", _dig({("news._domainkey.mail.example.com", "TXT"): [KEY]}))
-    monkeypatch.setattr(dnsevidence, "run", lambda *a, **k: "__ERROR__ no resolver here")
+    monkeypatch.setattr(dnsevidence, "run",
+                        _dig({("news._domainkey.mail.example.com", "TXT"): [KEY]}))
     sources = dnsevidence.dkim_selector_sources({}, ["news"])
     got = ct_dns.mail_subdomain_records("mail.example.com", list(sources), ("",), sources)
     assert [(k["selector"], k["selector_from"]) for k in got["dkim"]] == [

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, roles
+from .. import coverage, inside_scope, roles
 from ..identity import names_by_address, report_as
 from ..inside_scope import MAX_HOSTS
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
@@ -341,6 +341,7 @@ def collect(target: dict, raw_dir: Path | None = None,
 
     assets: list[CryptoAsset] = []
     failures: list[str] = []
+    silent: list[str] = []
     for n, host in enumerate(hosts):
         if n:
             _settle()
@@ -353,4 +354,6 @@ def collect(target: dict, raw_dir: Path | None = None,
         if not scan.reached:
             failures.append(f"smb_scan {host}: nmap produced no port table ({scan.detail}); "
                             "this run says nothing about SMB on that host.")
-    return assets, failures
+        elif no_answer(scan.state):
+            silent.append(host)
+    return assets, [*failures, *coverage.unread(SOURCE, "SMB", silent, len(hosts), "host")]

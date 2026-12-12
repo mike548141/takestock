@@ -1,10 +1,12 @@
-"""Every library reader says what its files must hold, and says so when one does not.
+"""Every reader of a supplied file says what it must hold, and says so when one does not.
 
-Two checks. The first reads each reader's source: a module that opens a file
-declares it in ``READS`` and reads it through :mod:`takestock.readers._table`,
-or is named here with the reason it checks the file itself. The second runs
-each of them over a small synthetic export of its own, damages one thing at a
-time, and expects exactly one more coverage gap than the whole export gives.
+Two checks. The first reads each library reader's source: a module that opens a
+file declares it in ``READS`` and reads it through
+:mod:`takestock.readers._table`, or is named here with the reason it checks the
+file itself. The second runs each of them, and each built-in collector that
+reads a supplied file, over a small synthetic export of its own, damages one
+thing at a time, and expects exactly one more coverage gap than the whole
+export gives.
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from dnsfake import RESOLVERS, dig_text
 from entra_helpers import ctx
 
 from takestock import config, coverage
+from takestock.collectors import dns_zones, netdev, software_inventory, ssh_audit, winrm_config
 from takestock.readers import (
     MODULES,
     _table,
@@ -74,6 +78,11 @@ OWN_CHECK: dict[str, str] = {
     "software_support": "a YAML manifest beside the profile, which names the CSV files",
 }
 
+#: The built-in collectors that read a supplied table. Zone files and ssh-audit's JSON are text,
+#: damaged further down.
+BUILT_IN = {"netdev": netdev, "winrm_config": winrm_config,
+            "software_inventory": software_inventory, "dns_zones": dns_zones}
+
 #: Calls that open or parse a file, by the name called.
 OPENS = frozenset({"open", "read_text", "read_bytes", "DictReader", "reader", "ZipFile",
                    "load_workbook", "iterparse"})
@@ -109,6 +118,11 @@ def test_a_reader_that_opens_a_file_declares_it(name):
     if found or "_checked(" in _source(name):
         assert module.READS, f"{name} declares nothing in READS"
         assert all(isinstance(s, _table.ReadSpec) for s in module.READS.values())
+
+
+@pytest.mark.parametrize("name", sorted(set(BUILT_IN) - {"dns_zones"}))
+def test_a_built_in_collector_opens_its_table_checked(name):
+    assert not unchecked_calls(Path(BUILT_IN[name].__file__).read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("name", OWN_CHECK)
@@ -160,6 +174,8 @@ class Case:
     settings: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     #: The main input as text, for a reader that checks that file itself.
     given: str = ""
+    #: How a built-in collector is run, from the target profile and the workspace.
+    collect: Callable[[dict, Path], Any] | None = None
 
 
 def _own(module: Any) -> dict[str, dict[str, str]]:
@@ -454,6 +470,46 @@ CASES: dict[str, Case] = {
                 vsphere_lists.DATASTORE_LIST: "no datastore list for (unnamed)"}),
 }
 
+ZONE = """$ORIGIN example.test.
+@ IN SOA ns1 host (1 2
+                   3 4 5)
+www IN A 192.0.2.1
+note IN TXT "a note"
+"""
+
+
+def _zones(target: dict, root: Path) -> Any:
+    folder = root / "inbox" / "dns-zones"
+    folder.mkdir(parents=True, exist_ok=True)
+    if not list(folder.glob("*.zone")):
+        (folder / "example.test.zone").write_text(ZONE, encoding="utf-8")
+    return dns_zones.collect(target, root, [], reader=lambda *_: dig_text("NOERROR"),
+                             resolvers=RESOLVERS)
+
+
+CASES |= {
+    "netdev": dataclasses.replace(_case(
+        netdev,
+        {"devices": {"device": "sw-{n}", "control": "ssh-mgmt", "device_class": "switch",
+                     "state": "enabled", "algorithms": "aes256-ctr", "key_custody": "device"}},
+        {"devices": "netdev_inbox.devices"}, settings={"netdev_inbox": {"expect": []}}),
+        collect=netdev.collect),
+    "winrm_config": dataclasses.replace(_case(
+        winrm_config,
+        {"export": {"hostname": "app-{n}", "host_id": "a{n}",
+                    **dict.fromkeys(winrm_config.SETTINGS, "false")}},
+        {"export": "winrm_inbox.export"}), collect=winrm_config.collect),
+    "software_inventory": dataclasses.replace(_case(
+        software_inventory,
+        {"export": {"host": "app-{n}", "product": "OpenSSL", "version": "3.0.{n}"}},
+        {"export": "software_inbox.export"}, heads=software_inventory._COLUMNS),
+        collect=software_inventory.collect),
+    "dns_zones": dataclasses.replace(_case(
+        dns_zones, {"resolved_names": {"name": "www-{n}.example.test"}},
+        {"resolved_names": "dns_zones.resolved_names"}, heads={"name": "name"}),
+        collect=_zones),
+}
+
 # Fewer devices than machines, so that a host row left out does not also open a coverage gap.
 CASES["falcon_estate_coverage"].files["discovered"].rows = 2
 
@@ -461,7 +517,7 @@ CASES["falcon_estate_coverage"].files["discovered"].rows = 2
 def test_every_reader_that_declares_a_file_has_a_case():
     declared = {n for n in MODULES if hasattr(
         __import__(f"takestock.readers.{n}", fromlist=["READS"]), "READS")}
-    assert declared == set(CASES) | set(OWN_CHECK)
+    assert declared | set(BUILT_IN) == set(CASES) | set(OWN_CHECK)
     for name, case in CASES.items():
         assert set(case.files) <= set(case.module.READS), name
         assert set(case.files) == set(case.module.READS) or name in OWN_CHECK, name
@@ -508,6 +564,8 @@ def run(tmp_path: Path, case: Case, damaged: str = "",
                 place[key] = dict(place.get(key) or {})
                 place = place[key]
             place[last] = str(path)
+    if case.collect:
+        return list(case.collect(settings, tmp_path)[1])
     context = dataclasses.replace(CONTEXT, plugin=case.module.PLUGIN, input=given,
                                   settings=settings)
     out = case.module.PLUGIN.step(context)
@@ -661,3 +719,79 @@ def test_each_limit_gives_its_source(case):
         for limit in spec.limits:
             assert limit.rows > 0 and limit.what and limit.past
             assert limit.source.startswith("https://")
+
+
+# ── the supplied files that are not tables ──────────────────────────────────
+
+PRIVATE = [
+    {"fqdn": "internal.example.", "type": "x/SOA", "soaRecord": {"host": "ns1.example.test"}},
+    {"fqdn": "app.internal.example.", "type": "x/A", "ttl": 60,
+     "aRecords": [{"ipv4Address": "192.0.2.5"}]}]
+SSH = {"target": "web-01.example.test:22", "banner": {"software": "Example"},
+       **{key: [{"algorithm": f"example-{key}"}] for key in ssh_audit.LISTS}}
+
+
+def _text_gaps(root: Path, at: str, content: bytes) -> list[str]:
+    """The gaps of the collector that reads the file ``at``, with ``content`` in it."""
+    files = {"inbox/dns-zones/example.test.zone": ZONE.encode(),
+             "inbox/dns-zones/private/internal.example.json": json.dumps(PRIVATE).encode(),
+             "inbox/ssh-audit/web-01.json": json.dumps(SSH).encode(), at: content}
+    for name, held in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(held)
+    found = (ssh_audit.collect_inbox({"ssh_inbox": {"dir": str(root / "inbox/ssh-audit")}}, root)
+             if "ssh-audit" in at else _zones({}, root))
+    return [g for g in found[1] if "Any internal DNS zone" not in g]
+
+
+def _json(value: object) -> bytes:
+    return json.dumps(value).encode()
+
+
+TEXT = {
+    "inbox/dns-zones/example.test.zone": (ZONE.encode(), {
+        "empty": (b"", "0 record(s) read"),
+        "utf16": (ZONE.encode("utf-16"), "0 record(s) read and"),
+        "another format": (b"<html>\n<p>Sign in\n</html>\n", "0 record(s) read and 3 line(s)"),
+        "not text": (ZONE.encode() + b"x IN TXT \"\xff\xff\"\n", "3 record(s) read and 1 line(s)"),
+        "an unknown record": (ZONE.encode() + b"x IN NEWTYPE 1\n", "3 record(s) read and 1 line(s)"),
+        "a record cut short": (ZONE.encode() + b"x IN A", "3 record(s) read and 1 line(s)"),
+        "a quote never closed": (ZONE.encode() + b'x IN TXT "cut', "3 record(s) read and 1 line(s)"),
+        "a bracket never closed": (ZONE.replace(")", "").encode(), "0 record(s) read and 4 line(s)"),
+    }),
+    "inbox/dns-zones/private/internal.example.json": (_json(PRIVATE), {
+        "empty": (b"", "private/internal.example.json: "),
+        "not text": (b"\xff\xff", "private/internal.example.json: "),
+        "cut": (_json(PRIVATE)[:-9], "private/internal.example.json: "),
+        "another format": (_json({"value": PRIVATE}), "not a JSON list of record sets"),
+        "nothing in it": (b"[]", "it holds no record set"),
+        "an object that is none": (_json([*PRIVATE, "x"]), "1 of its 3 record set(s)"),
+        "a renamed field": (_json([PRIVATE[0], {**PRIVATE[1], "type": "x/AAAA"}]),
+                            "1 of its 2 record set(s)"),
+        "a time to live in words": (_json([PRIVATE[0], {"type": "x/A", "ttl": "an hour"}]),
+                                    "1 of its 2 record set(s)"),
+    }),
+    "inbox/ssh-audit/web-01.json": (_json(SSH), {
+        "empty": (b"", "not parseable ssh-audit JSON"),
+        "not text": (b"\xff\xff" + _json(SSH), "not parseable ssh-audit JSON"),
+        "cut": (_json(SSH)[:-9], "not parseable ssh-audit JSON"),
+        "another format": (b'{"hosts": []}', "none of ssh-audit's algorithm lists"),
+        "a list missing": (_json({k: v for k, v in SSH.items() if k != "mac"}),
+                           "no MAC algorithm list"),
+        "a list of another form": (_json({**SSH, "kex": [{"renamed": "x"}]}),
+                                   "no key-exchange algorithm list"),
+    }),
+}
+
+
+@pytest.mark.parametrize("at", TEXT)
+def test_a_whole_text_file_says_nothing(tmp_path, at):
+    assert _text_gaps(tmp_path, at, TEXT[at][0]) == []
+
+
+@pytest.mark.parametrize(("at", "damage"), [(at, d) for at in TEXT for d in TEXT[at][1]])
+def test_a_damaged_text_file_is_one_gap_that_names_it(tmp_path, at, damage):
+    content, said = TEXT[at][1][damage]
+    [gap] = _text_gaps(tmp_path, at, content)
+    assert Path(at).name in gap and said in gap
+    assert coverage.kind_of(gap)

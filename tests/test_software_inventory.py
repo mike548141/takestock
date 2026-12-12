@@ -230,8 +230,9 @@ def test_a_missing_export_is_a_gap_and_no_rows(tmp_path):
 
 
 @pytest.mark.parametrize("header, lines, reason", [
-    ("machine,version", ["app-01.example.test,3.0.0"], "no host or no product column"),
-    (HEADER, [], "no data rows"),
+    ("machine,version", ["app-01.example.test,3.0.0"],
+     "package or packagename column (it has machine, version)"),
+    (HEADER, [], "holds no rows under its headings"),
 ])
 def test_an_unreadable_export_is_a_gap_saying_why(tmp_path, header, lines, reason):
     assets, gaps = export(tmp_path, *lines, header=header)

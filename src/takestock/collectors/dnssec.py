@@ -305,13 +305,18 @@ def assess(domain: str, reader: Reader, resolvers: tuple[str, ...],
     any_answer = any(p["status"] for p in per_resolver.values()) or soa_cd.answered
     state = classify(bool(ds), bool(keys), ad_votes, servfail_votes,
                      soa_cd.status == "NOERROR", any_answer)
+    # A lookup that did not settle shows no absence, so it cannot make a zone unsigned.
+    unread = [t for t, resp in (("DS", ds_resp), ("DNSKEY", key_resp)) if not resp.settled]
+    if unread and state in ("unsigned", "island"):
+        state = "inconclusive"
 
     flags: list[str] = []
     signatures: list[str] = []
     hashes: list[str] = []
     verdict = "unknown"
-    den: dict[str, Any] = (denial(domain, den_resp) if keys
-                           else {"mechanism": "none", "readable": True})
+    den: dict[str, Any] = ({"mechanism": "none", "readable": True} if not keys
+                           else denial(domain, den_resp) if den_resp.settled
+                           else {"mechanism": "unread", "readable": False})
     windows = signature_windows(domain, soa_cd, key_resp, now=now) if keys else []
 
     if state in ("unsigned", "island", "bogus"):
@@ -390,6 +395,7 @@ def assess(domain: str, reader: Reader, resolvers: tuple[str, ...],
             "signature_windows": windows,
             "shortest_signature_headroom_hours": headroom,
             "soa_with_checking_disabled": soa_cd.status or soa_cd.error,
+            **({"lookups_unread": unread} if unread else {}),
         })
 
 
@@ -433,9 +439,15 @@ def collect(target: dict, ref_time: datetime | None = None,
         return [], [f"dnssec: no resolver rejected the broken control zone {control_zone}, "
                     "so no validation reading this run could be trusted"]
     assets = [assess(d, reader, resolvers, control, now, control_zone) for d in population]
-    failures = []
+    failures: list[str] = []
     if all(a.extra["state"] == "unreadable" for a in assets):
         failures.append("dnssec: every domain was unreadable from every resolver")
+    else:
+        failures += coverage.unread(
+            "dnssec", "signing records (DS, DNSKEY)",
+            [a.host for a in assets
+             if a.extra["state"] == "unreadable" or "lookups_unread" in a.extra],
+            len(assets), "domain")
     return assets, failures
 
 

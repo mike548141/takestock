@@ -58,7 +58,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, tls_session
+from .. import coverage, inside_scope, tls_session
 from ..config import load_port_encryption
 from ..inside_scope import MAX_HOSTS
 from ..model import NA_VERDICT, CryptoAsset
@@ -796,4 +796,7 @@ def collect(target: Mapping, raw_dir: Path | None = None, ref_time: datetime | N
                             "so this pair was not measured. Absence here is not evidence of "
                             "anything.")
         assets += rows
-    return assets, failures
+    silent = [f"{a.host}:{a.port}" for a in assets
+              if a.extra.get("plaintext_outcome") == plaintext_scan.UNREACHED]
+    return assets, [*failures, *tls_scan.cert_unread_gaps(SOURCE, assets),
+                    *coverage.unread(SOURCE, "the service", silent, len(probes), "port")]

@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, roles, tls_negotiate, tls_session
+from .. import coverage, inside_scope, roles, tls_negotiate, tls_session
 from ..identity import row_identity
 from ..model import CryptoAsset, cert_expiry_flag, register_informational_prefixes
 from ..tls_session import COULD_NOT_ASK, OFFERED, REFUSED, TlsSession
@@ -401,8 +401,11 @@ def parse_subject_alt_names(out: str) -> list[str]:
     return sorted({n.strip().lower() for n in _SAN_TYPES.findall(block.group(1)) if n.strip()})
 
 
+#: How ``extra["cert_detail"]`` begins on a row whose certificate was not read; the reason follows.
+CERT_NOT_READ = "not read: "
+
 #: ``extra["cert_detail"]`` on a row whose certificate was not read because nmap is absent.
-CERT_NOT_READ_NO_NMAP = "not read: nmap is not on PATH"
+CERT_NOT_READ_NO_NMAP = f"{CERT_NOT_READ}nmap is not on PATH"
 
 
 def _program_missing(out: str) -> bool:
@@ -417,6 +420,8 @@ def attach_cert_detail(asset: CryptoAsset, host: str, port: int, raw_dir: Path |
     When nmap is not installed nothing is read: the row's notes say so and
     ``extra["cert_detail"]`` is :data:`CERT_NOT_READ_NO_NMAP`, which
     :func:`cert_not_read_failure` turns into one failure line per collector.
+    When nmap did not finish or showed no certificate, both say that instead,
+    for :func:`cert_unread_gaps`.
     """
     family = ["-6"] if is_ipv6_literal(host) else []
     out = run(["nmap", "-Pn", "-v", *family, "-p", str(port), "--script", "ssl-cert",
@@ -432,6 +437,11 @@ def attach_cert_detail(asset: CryptoAsset, host: str, port: int, raw_dir: Path |
         (raw_dir / f"nmap-cert-{host}-{port}.txt").write_text(out)
     cert = parse_ssl_cert(out)
     if cert is None:
+        why = (out.removeprefix(ERROR_PREFIX).strip() if out.startswith(ERROR_PREFIX)
+               else "nmap showed no certificate")
+        asset.extra["cert_detail"] = f"{CERT_NOT_READ}{why}"
+        asset.notes = "; ".join(b for b in [asset.notes, f"certificate detail not read: {why}"]
+                                if b)
         return
 
     not_after = parse_cert_time(cert["not_after"])
@@ -482,6 +492,17 @@ def cert_not_read_failure(source: str, assets: list[CryptoAsset]) -> list[str]:
             f"was not read for {len(skipped)} endpoint(s): {', '.join(skipped)}"]
 
 
+def cert_unread_gaps(source: str, assets: list[CryptoAsset]) -> list[coverage.Gap]:
+    """The gap naming every row whose certificate nmap was asked for and did not give."""
+    asked = [a for a in assets if "cert_not_after" in a.extra
+             or str(a.extra.get("cert_detail", "")).startswith(CERT_NOT_READ)]
+    return coverage.unread(
+        source, "certificate detail (key, names, expiry)",
+        [f"{a.host}:{a.port}" for a in asked
+         if a.extra.get("cert_detail", CERT_NOT_READ_NO_NMAP) != CERT_NOT_READ_NO_NMAP],
+        len(asked), "endpoint", "nmap did not finish or showed no certificate")
+
+
 def endpoints(target: dict) -> list[tuple[str, int, str]]:
     """(address to probe, port, name to report) for every endpoint this scan covers."""
     st = target.get("scan_targets", {}) or {}
@@ -515,4 +536,7 @@ def collect(target: dict, raw_dir: Path | None = None,
               for host, port, ident in hosts]
     failures = [f"{SOURCE} {a.host}:{a.port}: {a.notes}" for a in assets
                 if a.notes.startswith(SCAN_FAILED)]
-    return assets, failures
+    failures += coverage.unread(SOURCE, "TLS", [f"{a.host}:{a.port}" for a in assets
+                                                if a.notes == NO_TLS_RESPONSE],
+                                len(assets), "endpoint")
+    return assets, failures + [*cert_unread_gaps(SOURCE, assets)]

@@ -6,7 +6,9 @@ organisation configures, not only the names somebody happens to look up.
 absolute owner names, ``@``, a blank owner meaning "same as the line before",
 parenthesised multi-line records, quoted strings and ``;`` comments. Lines it
 cannot place are kept in ``ZoneFile.unparsed`` rather than dropped, so a
-reader can see what was not understood.
+reader can see what was not understood. So are a record with no data, one
+holding bytes that are not UTF-8, and everything from a bracket or quote that is
+never closed: each is what a damaged or cut file looks like.
 
 :func:`read_private` reads the JSON a cloud provider's command-line tool
 writes when it lists the record sets of a private DNS zone (one object per
@@ -125,9 +127,14 @@ def _logical_lines(text: str) -> list[tuple[bool, list[str], str]]:
         if pending.count("(") <= pending.count(")"):
             out.append((blank, [t for t in pending if t not in "()"], raw_acc))
             pending = None
-    if pending:
-        out.append((blank, [t for t in pending if t not in "()"], raw_acc))
+    if pending:  # a bracket never closed: no record, however much of the file it took in
+        out.append((blank, ["("], raw_acc))
     return out
+
+
+def _damaged(token: str) -> bool:
+    """Whether a field holds bytes that were not UTF-8, or is a quoted string cut short."""
+    return "\ufffd" in token or (token[0] == '"' and (len(token) < 2 or token[-1] != '"'))
 
 
 def parse(text: str, origin: str = "") -> ZoneFile:
@@ -171,7 +178,7 @@ def parse(text: str, origin: str = "") -> ZoneFile:
             elif head.upper() not in ("IN",):
                 break
             rest = rest[1:]
-        if not rest or rest[0].upper() not in TYPES:
+        if len(rest) < 2 or rest[0].upper() not in TYPES or any(_damaged(t) for t in toks):
             zone.unparsed.append(raw)
             continue
         zone.records.append(Record(owner=owner, ttl=ttl, rtype=rest[0].upper(),
@@ -213,7 +220,12 @@ class PrivateRecordSet:
 
 
 def read_private(path: Path) -> tuple[str, list[PrivateRecordSet], str]:
-    """Read ``<zone>.json``; returns (zone, record sets, error text or "")."""
+    """Read ``<zone>.json``; returns (zone, record sets, error text or "").
+
+    The error says why the file was not read, or how many of its record sets
+    were not: one that is no object or names no owner, or that lacks the field
+    its type's records are held in.
+    """
     zone = path.name.removesuffix(".json")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -221,9 +233,13 @@ def read_private(path: Path) -> tuple[str, list[PrivateRecordSet], str]:
         return zone, [], str(exc)
     if not isinstance(data, list):
         return zone, [], "not a JSON list of record sets"
+    if not data:
+        return zone, [], "it holds no record set"
     out: list[PrivateRecordSet] = []
+    unread = 0
     for item in data:
         if not isinstance(item, dict):
+            unread += 1
             continue
         rtype = str(item.get("type", "")).rsplit("/", 1)[-1].upper()
         entry = _PRIVATE_FIELDS.get(rtype)
@@ -233,9 +249,13 @@ def read_private(path: Path) -> tuple[str, list[PrivateRecordSet], str]:
             raw = item.get(key)
             rows = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
             records = [fn(r) for r in rows if isinstance(r, dict)]
+        if entry is None or entry[0] not in item or not item.get("fqdn"):
+            unread += 1
+        ttl = str(item.get("ttl") or 0)
         out.append(PrivateRecordSet(
             fqdn=_fqdn(str(item.get("fqdn", ""))), rtype=rtype,
-            ttl=int(item.get("ttl") or 0),
+            ttl=int(ttl) if ttl.isdecimal() else 0,
             auto_registered=bool(item.get("isAutoRegistered")),
             records=records))
-    return zone, out, ""
+    return zone, out, (f"{unread} of its {len(data)} record set(s) are not in the form the "
+                       "reader knows" if unread else "")

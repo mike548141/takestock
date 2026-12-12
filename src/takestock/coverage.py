@@ -284,6 +284,25 @@ def gap(kind: str, text: str, required: bool = True, *,
                harvest=harvest, nature=nature)
 
 
+def unread(source: str, what: str, names: Sequence[str], total: int, noun: str,
+           why: str = "no answer came back or the answer was an error") -> list[Gap]:
+    """The gap for the part of ``source`` that gave no usable answer, or [] when all of it did.
+
+    ``what`` is what was asked for, ``names`` the ``noun``s it was not read
+    for, out of ``total``, and ``why`` the reason.
+    """
+    if not names:
+        return []
+    return [gap(COULD_NOT_TEST, (
+        f"{source}: {what} not read for {len(names)} of {total} {noun}(s), because {why}: "
+        f"{', '.join(names)}"),
+        impact_kind=NARROWS_CONFIDENCE,
+        impact=("Nothing is known either way about the ones named. Every other reading "
+                "stands."),
+        harvest="Run the observation again.",
+        nature=NO_DATA)]
+
+
 # Readers. Each accepts a Gap or a plain string (from an older observation)
 # and falls back to the "not stated" value rather than raising.
 

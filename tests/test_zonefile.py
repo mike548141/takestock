@@ -74,7 +74,8 @@ def test_private_export_is_read(tmp_path):
         "not a record set",
     ]))
     zone, sets, error = zonefile.read_private(p)
-    assert (zone, error) == ("internal.example", "")
+    assert (zone, error) == ("internal.example", "2 of its 4 record set(s) are not in the form "
+                             "the reader knows")
     assert [(s.fqdn, s.rtype, s.records) for s in sets] == [
         ("app.internal.example", "A", [("192.0.2.5",)]),
         ("internal.example", "SOA", [("ns.example.test", "admin.example.test")]),

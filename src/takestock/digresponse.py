@@ -17,6 +17,9 @@ from .util import ERROR_PREFIX, run
 TIME = 8
 TRIES = 3
 
+#: The response codes that answer the question asked: the name exists, or it does not.
+SETTLED_RCODES = ("NOERROR", "NXDOMAIN")
+
 _HEADER = re.compile(r"status:\s*([A-Z]+)")
 _FLAGS = re.compile(r";; flags:([^;]*);")
 _SECTION = re.compile(r"^;; ([A-Z]+) SECTION:")
@@ -47,6 +50,15 @@ class Response:
     def answered(self) -> bool:
         """True when a server returned a response code (NOERROR, NXDOMAIN, ...)."""
         return not self.error and bool(self.status)
+
+    @property
+    def settled(self) -> bool:
+        """True when the answer settles the question, so a missing record is absent.
+
+        A SERVFAIL or a REFUSED (how a server turns away a client that asks
+        too often) is a response that says nothing about the record.
+        """
+        return not self.error and self.status in SETTLED_RCODES
 
     @property
     def authenticated(self) -> bool:

@@ -21,7 +21,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from .. import inside_scope, roles, tls_session
+from .. import coverage, inside_scope, roles, tls_session
 from ..identity import names_by_address, report_as
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
 from ..tls_session import COULD_NOT_ASK, OFFERED
@@ -189,4 +189,8 @@ def collect(target: dict, raw_dir: Path | None = None,
     names = names_by_address(target)
     assets = [report_as(measure(host, port, raw_dir, ref_time, role_by_host.get(host, "")), names)
               for host, port, _section in pairs]
-    return assets, tls_scan.cert_not_read_failure(SOURCE, assets)
+    silent = [f"{a.host}:{a.port}" for a in assets
+              if any(f.startswith(UNREACHED_FLAG) for f in a.flags)]
+    return assets, [*tls_scan.cert_not_read_failure(SOURCE, assets),
+                    *tls_scan.cert_unread_gaps(SOURCE, assets),
+                    *coverage.unread(SOURCE, "TLS", silent, len(assets), "port")]

@@ -92,6 +92,16 @@ def _algs(struct: dict, key: str) -> list[str]:
     return out
 
 
+#: The algorithm lists ssh-audit's JSON holds, and what each is of.
+LISTS = {"kex": "key-exchange", "key": "host-key", "enc": "cipher", "mac": "MAC"}
+
+
+def _lists_not_read(struct: dict) -> list[str]:
+    """The :data:`LISTS` the export lacks, or holds an entry of in a form not known."""
+    return [what for key, what in LISTS.items()
+            if not isinstance(struct.get(key), list) or len(_algs(struct, key)) < len(struct[key])]
+
+
 def _asset_from_struct(struct: dict, host: str, port: str) -> CryptoAsset:
     """A row from ssh-audit's ``-jj`` JSON (``banner``, ``kex``, ``key``, ``enc``, ``mac``)."""
     banner = struct.get("banner") or {}
@@ -156,6 +166,18 @@ def _report_as(asset: CryptoAsset, listener: Listener) -> CryptoAsset:
     return asset
 
 
+#: The note on a listener ssh-audit gave no result for.
+NO_RESULT = "ssh-audit produced no parseable JSON (host unreachable, port closed, or not SSH)"
+
+
+def _unread(assets: list[CryptoAsset], source: str) -> list[coverage.Gap]:
+    """The gap naming every probed listener that gave no reading."""
+    silent = [f"{a.host}:{a.port}" for a in assets
+              if a.notes == NO_RESULT or a.extra.get("ssh_kex") == []
+              or a.extra.get("nmap_state", "").endswith("filtered")]
+    return coverage.unread(source, "SSH", silent, len(assets), "listener")
+
+
 def _probe(binary: str, host: str, port: str, raw_dir: Path | None,
            ref_time: datetime | None = None) -> CryptoAsset:
     out = run([binary, "-jj", "-p", str(port), host], timeout=60)
@@ -164,9 +186,7 @@ def _probe(binary: str, host: str, port: str, raw_dir: Path | None,
     struct = _safe_json(out)
     collected_at = now_date(ref_time)
     if struct is None:
-        return _placeholder(host, port, "ssh-audit produced no parseable JSON "
-                            "(host unreachable, port closed, or not SSH)",
-                            "public", SOURCE_ACTIVE, collected_at)
+        return _placeholder(host, port, NO_RESULT, "public", SOURCE_ACTIVE, collected_at)
     asset = _asset_from_struct(struct, host, port)
     asset.source_class, asset.source_name, asset.collected_at = (
         "public", SOURCE_ACTIVE, collected_at)
@@ -185,8 +205,9 @@ def collect(target: dict, raw_dir: Path | None = None,
         return [], [refused]
     binary = _binary()
     if binary:
-        return [_report_as(_probe(binary, e.probe, e.port, raw_dir, ref_time), e)
-                for e in entries], []
+        probed = [_report_as(_probe(binary, e.probe, e.port, raw_dir, ref_time), e)
+                  for e in entries]
+        return probed, [*_unread(probed, SOURCE)]
     if not shutil.which("nmap"):
         return [_report_as(_placeholder(e.probe, e.port, "Not measured: neither ssh-audit (set "
                                         f"{BINARY_ENV}) nor nmap is available, so no probe "
@@ -205,7 +226,7 @@ def collect(target: dict, raw_dir: Path | None = None,
             assets.append(_report_as(asset, e))
         if failure:
             failures.append(failure)
-    return assets, failures
+    return assets, [*failures, *_unread(assets, SOURCE)]
 
 
 def collect_inbox(target: dict, root: Path | None = None) -> tuple[list[CryptoAsset], list[str]]:
@@ -249,11 +270,16 @@ def collect_inbox(target: dict, root: Path | None = None) -> tuple[list[CryptoAs
         return assets, gaps
 
     for path in files:
-        struct = _safe_json(path.read_text())
-        if struct is None:
+        try:
+            struct = _safe_json(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            struct = None
+        if struct is None or not any(_algs(struct, key) for key in LISTS):
+            why = ("not parseable ssh-audit JSON" if struct is None else
+                   "JSON with none of ssh-audit's algorithm lists in it")
             gaps.append(coverage.gap(
                 coverage.COULD_NOT_TEST,
-                f"{display_path(path, root)} — not parseable ssh-audit JSON, skipped",
+                f"{display_path(path, root)} — {why}, skipped",
                 impact_kind=coverage.NARROWS_CONFIDENCE,
                 impact=("One machine's SSH audit could not be read, so that machine is "
                         "absent from the administrative-access figures. Every other "
@@ -270,6 +296,17 @@ def collect_inbox(target: dict, root: Path | None = None) -> tuple[list[CryptoAs
                              if mtime else
                              f"{INBOX_SOURCE_PREFIX} (internal host, file date unavailable)")
         assets.append(asset)
+        lists = _lists_not_read(struct)
+        if lists:
+            gaps.append(coverage.gap(
+                coverage.NOT_MEASURED,
+                f"{display_path(path, root)} was not read in full: no {' or '.join(lists)} "
+                "algorithm list in it, or one with entries in a form the reader does not know",
+                impact_kind=coverage.NARROWS_CONFIDENCE,
+                impact=("A weak algorithm in a list that was not read is not shown for this "
+                        "machine. The lists that were read stand."),
+                harvest="Re-export that one file.",
+                nature=coverage.LOW_FIDELITY))
 
     return assets, gaps
 
@@ -532,4 +569,5 @@ def collect_inside(target: dict, raw_dir: Path | None = None,
                            "is available, so no probe was sent.")
                 assets.append(a)
     names = names_by_address(target)
-    return [report_as(a, names) for a in assets], failures
+    return [report_as(a, names) for a in assets], [*failures,
+                                                  *_unread(assets, f"{SOURCE} (inside)")]

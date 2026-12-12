@@ -628,15 +628,24 @@ def _probe(binary: str, ip: str, raw_dir: Path | None, ref_time: datetime | None
     ikev2 = probe_ikev2(binary, ip, budget, transcript)
     if raw_dir:
         (raw_dir / f"ike-scan-{scan_address(ip)}.txt").write_text("".join(transcript))
+    failures = sweep.failures(ip)
+    if ikev2[0] == IKEV2_ERROR:
+        failures.append(f"IKE {ip}: the IKEv2 probe did not run, so whether the gateway answers "
+                        "IKEv2 is not measured")
     return (_asset_from_transforms(ip, sweep.sa_bodies, ref_time, sweep, role, ident, ikev2),
-            sweep.failures(ip))
+            failures)
 
 
 def coverage_gaps(assets: Sequence[CryptoAsset]) -> list[coverage.Gap]:
-    """A gap naming every gateway whose row exists only because ike-scan was missing."""
+    """The gateways ike-scan was missing for, and those that answered nothing it sent."""
+    probed = [a for a in assets if "responded" in a.extra]
+    silent = coverage.unread(
+        SOURCE, "IKE", [a.host or a.ip for a in probed if not a.extra["responded"]
+                        and a.extra.get("ikev2") == IKEV2_SILENT],
+        len(probed), "VPN gateway")
     unmeasured = [a for a in assets if a.source_name == NOT_PERFORMED_SOURCE_NAME]
     if not unmeasured:
-        return []
+        return silent
     named = ", ".join(sorted(a.host or a.ip for a in unmeasured))
     return [coverage.gap(coverage.NOT_COLLECTED, (
         f"IKE/IPsec transform sweep on {len(unmeasured)} authorised VPN gateway(s) — the "

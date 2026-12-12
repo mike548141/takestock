@@ -122,6 +122,17 @@ add to one item rather than making two.
 Every key the profile can carry is listed in
 [`TARGET-PROFILE.md`](TARGET-PROFILE.md).
 
+### When a source does not answer
+
+A command that times out or does not run, a resolver that answers SERVFAIL or
+REFUSED, a web or search service that answers 429 or 5xx, and a port that
+gives no reply are all **unread**, never "nothing there". Nothing is graded
+from one. Each collector files a coverage gap that names what was not read and
+gives the count out of everything asked, or a collector failure that names the
+host or domain. Only an answer of NOERROR or NXDOMAIN shows that a DNS record
+is absent. Beyond a tool's own retries nothing is asked again: run the
+observation again.
+
 ## The passive collectors
 
 ### `ct_dns`
@@ -386,7 +397,16 @@ public export never contains; this is always recorded as a gap. Without
 `dig`, dangling targets cannot be checked and the gap says so. The scope row
 says so too: its note reads `NOT LOOKED UP`, it carries
 `dns-zone-targets-not-looked-up:<n>`, and it records no lookup time and no
-count of dangling records.
+count of dangling records. A target too few resolvers gave a usable answer for
+is named in a gap.
+
+**When a file is not whole.** One gap names each file that was not read in
+full, with how much was left out: lines of a zone file that are not a record
+the reader knows, hold no data or are not UTF-8, everything after a bracket or
+quote that is never closed, a zone file with no record in it, and a private
+export that is not JSON, holds nothing, or has record sets in another form. The
+records that were read are used. `resolved_names` is checked as
+[the library's exports](#when-an-export-is-not-whole) are.
 
 ## The active collectors
 
@@ -744,7 +764,10 @@ named by `ssh_inbox.dir`). Each file's `target` field names the host; the
 file's modification date is recorded as when the evidence was collected.
 
 **Cannot see** anything not supplied: a missing or empty folder is recorded
-as a coverage gap saying the internal SSH configuration was not checked.
+as a coverage gap saying the internal SSH configuration was not checked. A
+file that is not `ssh-audit` JSON, or has none of its algorithm lists in it, is
+left out and is a gap; so is each file that lacks some of the lists, or has a
+list in a form the reader does not know, though what it does hold is read.
 
 ### `winrm_config`
 
@@ -759,7 +782,7 @@ the configuration shows them.
 
 **The export** is a CSV, `inbox/winrm-config.csv` unless
 `winrm_inbox.export` names another file, one row per host. Columns are
-matched case-blind:
+matched ignoring case, with spaces and hyphens read as underscores:
 
 | Column | Holds |
 |---|---|
@@ -788,7 +811,10 @@ systems) without moving the verdict, which is about encryption. An HTTPS
 listener is recorded and moves nothing: it does not close the plain-HTTP
 path. The row is dated by the export file's modification date.
 
-**Coverage gaps.** A missing or unreadable export is one gap. So are rows
+**Coverage gaps.** The file is checked as [the library's
+exports](#when-an-export-is-not-whole) are: it needs a host column, and lacking
+one of the four context settings, or holding a value in one that is neither on
+nor off, is a gap. A missing or unreadable export is one gap. So are rows
 that name no host or repeat one (the first row for a host wins), hosts whose
 deciding settings are blank, and hosts another collector in the same run saw
 listening on 5985 that the export does not cover. That last check reads the
@@ -806,7 +832,8 @@ vendor's configuration language, so a change between firmware releases
 cannot silently stop a control being found.
 
 **The export** is a CSV, `inbox/netdev-controls.csv` unless
-`netdev_inbox.devices` names another file. Columns are matched case-blind:
+`netdev_inbox.devices` names another file. Columns are matched ignoring case,
+with spaces and hyphens read as underscores:
 
 | Column | Holds |
 |---|---|
@@ -853,8 +880,10 @@ With no export there is one gap for the file and one per expected class.
 With an export, each expected class that has no row is its own gap, rows
 naming no device or no control are a gap, and a **scope row** states what the
 export covers (controls, devices, classes present and absent) without
-claiming a share of the estate. A missing or unreadable export never stops
-the run.
+claiming a share of the estate. The file is checked as [the library's
+exports](#when-an-export-is-not-whole) are; without a `state`, `algorithms` or
+`key_custody` column it is read, with a gap saying what is then not known. A
+missing or unreadable export never stops the run.
 
 ### `software_inventory`
 
@@ -928,9 +957,10 @@ sets `support_status` (and `support_end` where the line gives a date it holds
 to); none, or more than one, leaves both blank. A status declared in the
 profile's `lifecycle:` block still wins.
 
-**Coverage gaps.** A missing or unreadable export, one with no host or no
-product column, and one with no data rows are each one gap, and the
-collector then writes no rows. Rows naming no machine or no product are a
+**Coverage gaps.** The file is checked as [the library's
+exports](#when-an-export-is-not-whole) are. A missing or unreadable export, one
+with no host or no product column, and one with no data rows are each one gap,
+and the collector then writes no rows. Rows naming no machine or no product are a
 gap, and so are provider rows with no version (each kept as
 `<provider> (version not recorded)`, flagged `version-unrecorded`). A
 **scope row** states how many rows and machines the export lists and how
@@ -1013,7 +1043,8 @@ missing input instead.
 
 #### When an export is not whole
 
-Each reader declares what its files must hold (`READS` in its module) and
+Each reader, and each [ingest collector](#the-ingest-collectors) that reads a
+table, declares what its files must hold (`READS` in its module) and
 checks every file as it reads it. What it did not read is a coverage gap that
 says what that means for the answer and what to do. The *Coverage gaps* lists
 below add only what is particular to a reader.

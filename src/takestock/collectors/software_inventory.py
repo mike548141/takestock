@@ -74,7 +74,6 @@ missing or unreadable export is a coverage gap, never a clean result.
 
 from __future__ import annotations
 
-import csv
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -91,6 +90,7 @@ from ..config import (
 )
 from ..model import NA_VERDICT, CryptoAsset, register_informational_prefixes
 from ..policy import Policy
+from ..readers import _table
 from ..util import file_mtime_date, scan_address
 
 SOURCE = "software_inventory"
@@ -133,6 +133,12 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
     "vendor": ("vendor", "publisher", "manufacturer"),
     "path": ("path", "installpath", "installlocation", "location", "filepath"),
 }
+READS = {"export": _table.ReadSpec(
+    what="software inventory",
+    limits=_table.NO_LIMIT_KNOWN,  # any inventory tool may have written it
+    needed=("host", "product"),
+    # A provider with no version has a gap of its own; the other two are context.
+    also=("version", "vendor", "path"))}
 
 _EPOCH = re.compile(r"^\d+:")
 
@@ -141,33 +147,6 @@ _EPOCH = re.compile(r"^\d+:")
 
 def _fold_header(cell: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (cell or "").lower())
-
-
-def columns(header: list[str]) -> dict[str, str]:
-    """The header cell read for each field (``host``, ``product`` ...); absent fields are left out."""
-    folded: dict[str, str] = {}
-    for cell in header:
-        folded.setdefault(_fold_header(cell), cell)
-    out: dict[str, str] = {}
-    for name, spellings in _COLUMNS.items():
-        for s in spellings:
-            if s in folded:
-                out[name] = folded[s]
-                break
-    return out
-
-
-def _read(path: Path) -> tuple[list[dict], list[str], str]:
-    """(rows, header, error); never raises, so an unreadable file is a gap, not a crash."""
-    if not path.exists():
-        return [], [], ""
-    try:
-        with path.open(newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            rows = list(reader)
-            return rows, list(reader.fieldnames or []), ""
-    except (OSError, UnicodeDecodeError, csv.Error) as exc:
-        return [], [], str(exc)
 
 
 # ── matching against the register ──
@@ -385,7 +364,7 @@ def _missing_gap(shown: str, fatal: str) -> coverage.Gap:
         coverage.NOT_COLLECTED,
         f"{shown} (software inventory): which cryptographic providers are installed, at which "
         "versions, and which machines carry a version that cannot negotiate a current protocol"
-        + (f"; the file is present but could not be read ({fatal})" if fatal else ""),
+        + (f". The file is present and was not read: {fatal}" if fatal else ""),
         impact_kind=coverage.CHANGES_CONCLUSION,
         impact=("Nothing here names the libraries and runtimes behind the services that were "
                 "measured, so no installed version that caps below TLS 1.3 can be found, and "
@@ -430,25 +409,18 @@ def collect(target: Mapping, root: Path | None = None) -> tuple[list[CryptoAsset
     inbox = target.get("software_inbox") or {}
     path = inbox_path(str(inbox.get("export") or DEFAULT_EXPORT), root)
     shown = display_path(path, root)
-    rows, header, fatal = _read(path)
-    cols = columns(header)
-    if path.exists() and not fatal:
-        if "host" not in cols or "product" not in cols:
-            fatal = "no host or no product column in its header"
-        elif not rows:
-            fatal = "no data rows"
-    if fatal or not rows:
-        return [], [_missing_gap(shown, fatal)]
+    reading = _table.read_checked(path, READS["export"], _COLUMNS, key=_fold_header)
+    if reading.problem:
+        return [], [_missing_gap(shown, reading.problem if path.exists() else "")]
 
     mtime = file_mtime_date(path) or ""
     source_name = (f"Software inventory export (file dated {mtime})" if mtime
                    else "Software inventory export (file date unavailable)")
 
-    def cell(row: dict, name: str) -> str:
-        return str(row.get(cols[name]) or "").strip() if name in cols else ""
-
-    records = [{name: cell(row, name) for name in _COLUMNS} for row in rows]
-    return assess(target, records, shown=shown, source_name=source_name, mtime=mtime)
+    records = [{name: next((row[s] for s in spellings if s in row), "")
+                for name, spellings in _COLUMNS.items()} for row in reading.rows]
+    assets, gaps = assess(target, records, shown=shown, source_name=source_name, mtime=mtime)
+    return assets, [*reading.gaps(), *gaps]
 
 
 def assess(target: Mapping, records: list[dict], *, shown: str, source_name: str, mtime: str,

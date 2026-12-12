@@ -204,7 +204,7 @@ def _ct_dns(run: Run) -> tuple[list[CryptoAsset], list[str], list]:
                                  nature=coverage.LOW_FIDELITY))
     if run.ct_failures and not run.ct_deferral.pending:
         gaps.append(_ct_failure_gap(run.ct_failures))
-    return rows, failures, gaps
+    return rows, failures, [*gaps, *ct_dns.coverage_gaps(rows)]
 
 
 def _relay_probe(run: Run) -> Callable[[str, str], tuple[CryptoAsset, list[str]]] | None:
@@ -261,7 +261,7 @@ def _caa(run: Run) -> tuple[list[CryptoAsset], list[str], list]:
 
 
 def _offline_reader(*_args: object) -> str:
-    return f"{ERROR_PREFIX} offline: no lookup was made"
+    return f"{ERROR_PREFIX} {_mod('dns_zones').OFFLINE}"
 
 
 def _dns_zones(run: Run) -> tuple[list[CryptoAsset], list[str], list]:
@@ -460,6 +460,7 @@ def resume_ct(run: Run) -> StepOutput:
     run.ct_failures += failures
     if run.ct_failures:
         gaps.append(_ct_failure_gap(run.ct_failures))
+    gaps += ct_dns.coverage_gaps(rows)
     gaps = [coverage.attributed(g, "ct_dns") for g in gaps]
     run.assets += rows
     run.gaps += gaps

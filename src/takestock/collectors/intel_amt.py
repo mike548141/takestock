@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .. import __version__, inside_scope, tls_session
+from .. import __version__, coverage, inside_scope, tls_session
 from ..config import load_port_encryption
 from ..identity import names_by_address, report_as
 from ..inside_scope import MAX_HOSTS
@@ -354,5 +354,9 @@ def collect(target: dict, raw_dir: Path | None = None, ref_time: datetime | None
             assets.append(asset_for(host, port, out, table, ref_time))
             if port == TLS_PORT and not tls_missing and _reached(parse_curl(out)):
                 assets.append(measure_tls(host, raw_dir, ref_time))
+    probed = [a for a in assets if "amt_outcome" in a.extra]
+    silent = [f"{a.host}:{a.port}" for a in probed if a.extra["amt_outcome"] == NO_ANSWER]
+    failures += [*tls_scan.cert_unread_gaps(SOURCE, assets),
+                 *coverage.unread(SOURCE, "Intel AMT", silent, len(probed), "port")]
     names = names_by_address(target)
     return [report_as(a, names) for a in assets], failures
