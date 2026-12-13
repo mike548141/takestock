@@ -1,5 +1,6 @@
 {
   "licence": "Apache-2.0",
+  "visibility": "public",
   "advisory": {
     "datescan": {
       "why": "adopting the check: the reference guides date their sources as '1 October 2026', the form the sources themselves use; 66 findings to convert to YYYY-MM-DD or mark",
