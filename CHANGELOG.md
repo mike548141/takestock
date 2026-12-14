@@ -24,7 +24,8 @@ command line or a file format, and its entry says how.
   optional `STATUSNAMES` column), never by position, and is otherwise kept
   with the pod unpaired. Byte-order marks, UTF-16, tabs, `oc`'s own warnings
   and tables with no blank line between them are read, and any part of a file
-  that cannot be is a coverage gap naming the file, never a row of blanks.
+  that cannot be, an error `oc` printed after a table included, is a coverage
+  gap naming the file, never a row.
   `openshift_export.read_folder` returns the reading as dicts,
   `register` gives one row per cluster, workload and image, and
   `python3 -m takestock.readers.openshift_export <folder>` prints it as JSON.
@@ -90,16 +91,17 @@ command line or a file format, and its entry says how.
   keys it needs, two clusters with one id, a cluster `home` that is no place,
   and a template naming a field or list column that does not exist each stop
   `compose` with `DeclarationError`, which names where the mistake is. A key
-  starting `x-` is passed over. A template can print a box's fields and
-  nothing else: attributes and indexes are refused.
+  starting `x-` is passed over, at any level. A template can print a box's
+  fields and nothing else: attributes and indexes are refused.
 
 - **Estate boxes say what they could not read, place or tell apart.** A count
   whose file or column was not read is empty, not 0. `warnings` gains lists
   and export files not read, exports no cluster names, clusters no machine
   matches, machines a cluster's prefix finds that its export does not list as
-  nodes (now drawn as ordinary machines), a cluster's `home` that disagrees
-  with its machines' power state, and ESXi versions and server models no table
-  lists. Pods are counted only on node machines that are not powered off. Two
+  nodes (now drawn as ordinary machines), a cluster whose nodes were found by
+  their prefix alone because its export lists none, a cluster's `home` that
+  disagrees with its machines' power state, and ESXi versions and server models
+  no table lists. Pods are counted only on node machines that are not powered off. Two
   things that would share a box id are each given one of their own, with a
   warning.
 

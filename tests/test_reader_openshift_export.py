@@ -399,6 +399,61 @@ def test_rows_printed_to_other_widths_are_read_cell_by_cell(tmp_path):
     assert u["why"].startswith("1 line(s) not read") and "'shop half-a-row'" in u["why"]
 
 
+WORKLOADS = _table(("NAMESPACE", "NAME", "READY", "IMAGES"),
+                   ("shop", "deployment.apps/web", "1/1", "web:1.0"))
+OPERATORS = _table(("NAME", "AGE"), ("cert-tool.ns", "9d"))
+
+
+@pytest.mark.parametrize(("kind", "table"), [
+    ("pods", PODS), ("workloads", WORKLOADS), ("operators", OPERATORS),
+    ("pods", "\n".join("\t".join(line.split()) for line in PODS.splitlines()) + "\n")],
+    ids=["pods", "workloads", "operators", "tabs"])
+@pytest.mark.parametrize("message", [
+    "Error from server (Forbidden): cronjobs.batch is forbidden: User \"viewer\" cannot list them",
+    "error: the server doesn't have a resource type \"x\"", "Unable to connect to the server: EOF"])
+def test_an_error_printed_after_a_table_is_not_a_row_of_it(tmp_path, kind, table, message):
+    """``oc`` prints the tables it could list, then its errors, so one can end the last table."""
+    whole, c = _read(tmp_path, kind, table), _read(tmp_path, kind, table + message + "\n")
+    assert c[kind] == whole[kind] and c["namespaces"] == whole["namespaces"]
+    [u] = c["unread"]
+    assert u["whole"] is False and u["why"].startswith("1 line(s) not read")
+    assert message[:20] in u["why"]
+
+
+def test_a_value_that_runs_into_the_next_column_is_not_cut_in_two(tmp_path):
+    c = _read(tmp_path, "workloads", WORKLOADS + "a-longer-namespace deployment.apps/till   1/1\n")
+    assert [w["name"] for w in c["workloads"]] == ["web"]
+    assert "does not line up with its heading" in c["unread"][0]["why"]
+
+
+@pytest.mark.parametrize("name", ["Web", "web_1", "-web", "web-", "a b"])
+def test_a_name_no_cluster_could_hold_is_no_row(tmp_path, name):
+    c = _read(tmp_path, "nodes", _table(("NAME", "STATUS", "ROLES"), ("n1", "Ready", "worker"),
+                                        (name, "Ready", "worker")))
+    assert [n["name"] for n in c["nodes"]] == ["n1"]
+    assert any("has a NAME that Kubernetes would not allow" in u["why"] for u in c["unread"])
+
+
+@pytest.mark.parametrize("namespace", ["a..b", "apps/shop"])
+def test_a_namespace_is_one_name_and_not_a_kind_before_it(tmp_path, namespace):
+    c = _read(tmp_path, "workloads", _table(("NAMESPACE", "NAME", "READY"),
+                                            ("shop", "deployment.apps/web", "1/1"),
+                                            (namespace, "deployment.apps/till", "1/1")))
+    assert [w["name"] for w in c["workloads"]] == ["web"]
+    assert any("has a NAMESPACE that Kubernetes" in u["why"] for u in c["unread"])
+
+
+@pytest.mark.parametrize(("kind", "rows"), [
+    ("routes", (("NAMESPACE", "NAME", "HOST"), ("namespace", "name", "name.example.test"),
+                ("shop", "web", "web.example.test"))),
+    ("operators", (("NAMESPACE", "NAME", "CHANNEL"), ("shop", "cat", "name"), ("shop", "dog", "stable"))),
+    ("operators", (("NAME", "AGE"), ("name", "9d"), ("cert-tool.ns", "9d")))])
+def test_a_row_that_holds_a_headings_words_is_a_row(tmp_path, kind, rows):
+    c = _read(tmp_path, kind, _table(*rows))
+    assert [tuple(r.values()) for r in c[kind]] == list(rows[1:])
+    assert c["unread"] == []
+
+
 @pytest.mark.parametrize(("kind", "data", "why"), [
     ("pods", "error: You must be logged in\n", "'error: You must be logged in'"),
     ("pods", _table(("NAME", "READY"), ("web-0", "1/1")), "a heading with NAMESPACE, POD, STATUS"),
@@ -429,6 +484,8 @@ def test_absent_columns_and_repeated_or_blank_rows_are_reported(tmp_path):
     assert [p["name"] for p in c["pods"]] == ["a"]
     [u] = c["unread"]
     assert "no column CONTAINERS, IMAGES" in u["why"]
+    assert openshift_export.unread_columns(c, "pods") == {"CONTAINERS", "IMAGES"}
+    assert openshift_export.unread_columns(c, "nodes") == set()
     assert "1 row(s) not read, repeating" in u["why"] and "with no NAMESPACE or no POD" in u["why"]
 
 

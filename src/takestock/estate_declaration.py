@@ -8,13 +8,14 @@ declaration is checked first, and :class:`DeclarationError` names the place of
 the first mistake found:
 
 * a key that is not one of the declaration's, at any level (a key starting
-  ``x-`` is the caller's own and is passed over, so a file can keep YAML
-  anchors);
+  ``x-`` is the caller's own and is taken out first, by :func:`own_keys_out`,
+  so a file can keep YAML anchors);
 * a value of the wrong shape, a rule without the keys it needs, a regular
   expression that does not compile, two clusters with one ``id``;
 * a template (``subs``, ``roles``, ``facts`` or a sentence in ``text``) naming
   a field its kind of box does not have, or a list column no list read has,
-  whether or not this run draws a box of that kind (:class:`TemplateError`).
+  whether or not this run draws a box of that kind, or a sentence in ``text``
+  naming a field where the one it replaces has none (:class:`TemplateError`).
 
 An OpenShift cluster may also declare scalars of its own for its templates to
 name; :func:`unused_cluster_keys` finds those no template names.
@@ -184,6 +185,16 @@ def _scalar(value: Any, where: str) -> None:
         raise _refuse(where, f"should be one value, not {value!r}")
 
 
+def _number(value: Any, where: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _refuse(where, f"should be a whole number, not {value!r}")
+
+
+def _true_or_false(value: Any, where: str) -> None:
+    if not isinstance(value, bool):
+        raise _refuse(where, f"should be true or false, not {value!r}")
+
+
 def _any(value: Any, where: str) -> None:
     """Checked elsewhere."""
 
@@ -235,7 +246,7 @@ def _keys(known: dict[str, Check], required: tuple[str, ...] = (),
             elif other is not None:
                 if v is not None:
                     other(v, f"{where}.{name}")
-            elif not name.startswith("x-"):
+            else:
                 near = difflib.get_close_matches(name, known, 1)
                 raise _refuse(where, f"has no key {name!r}" + (
                     f"; did you mean {near[0]!r}?" if near else
@@ -303,9 +314,11 @@ _DECLARATION = _keys({
         "node_roles": _list(_keys({"match": _regex, "role": _scalar}, ("match", "role"))),
         "namespace_groups": _keys({
             "rules": _list(_namespace_rule),
-            "defs": _each(_keys({**{k: _scalar for k in ("label", "icon", "role", "sub", "order")}})),
+            "defs": _each(_keys({**{k: _scalar for k in ("label", "icon", "role", "sub")},
+                                 "order": _number})),
             "default": _scalar}),
-        "strip_prefixes": _list(_scalar), "strip_min": _scalar, "hide_idle_namespaces": _scalar,
+        "strip_prefixes": _list(_scalar), "strip_min": _number,
+        "hide_idle_namespaces": _true_or_false,
         "component_roles": _each(_scalar), "workload_kinds": _each(_scalar),
         "image_software": _list(_keys({"match": _regex, "sw": _scalars}, ("match", "sw")))}),
     "hosts": _keys({
@@ -316,6 +329,29 @@ _DECLARATION = _keys({
     "text": _each(_scalar),
     "sources": _keys({k: _keys({"src": _scalars, "prov": _scalars}) for k in SOURCE_KINDS}),
 })
+
+
+def own_keys_out(value: Any) -> tuple[Any, list[str]]:
+    """``value`` without any key that starts ``x-``, at any depth, and those keys."""
+    if isinstance(value, dict):
+        out, taken = {}, [str(k) for k in value if str(k).startswith("x-")]
+        for k, v in value.items():
+            if not str(k).startswith("x-"):
+                out[k], more = own_keys_out(v)
+                taken += more
+        return out, taken
+    if isinstance(value, list):
+        parts = [own_keys_out(v) for v in value]
+        return [v for v, _ in parts], [k for _, keys in parts for k in keys]
+    return value, []
+
+
+def values(value: Any) -> set[str]:
+    """Every value in ``value`` at any depth, as text in lower case: the names it uses."""
+    if isinstance(value, dict | list):
+        return {v for part in (value.values() if isinstance(value, dict) else value)
+                for v in values(part)}
+    return {str(value).casefold()}
 
 
 def cluster_scalars(cluster: dict) -> dict[str, Any]:
@@ -342,7 +378,9 @@ def check(declaration: dict, text: dict[str, str], headings: dict[str, set[str]]
     keys and fields bound the declaration's own ``text``. ``headings`` gives the
     folded column headings of the ``vm`` and ``host`` lists read; a kind whose
     list was not read has no entry, and its ``col[...]`` fields are not checked.
+    Keys starting ``x-`` are passed over.
     """
+    declaration, _own = own_keys_out(declaration)
     _DECLARATION(declaration, "")
     clusters = (declaration.get("openshift") or {}).get("clusters") or []
     ids = [str(c["id"]) for c in clusters]
@@ -373,6 +411,9 @@ def check(declaration: dict, text: dict[str, str], headings: dict[str, set[str]]
             raise _refuse(where, "is no sentence estate boxes use"
                           + (f"; did you mean {near[0]!r}?" if near else ""))
         allowed = set(template_fields("text", text[key]))
+        if not allowed and sentence is not None and re.search(r"\{[^{}]*\}", str(sentence)):
+            raise TemplateError(f"the declaration's {where} names a field in {sentence!r}, but the "
+                                "sentence it replaces has none, so it would be drawn as written")
         if allowed and sentence is not None and (key != "running_on" or clusters):
             _check_template(f"the declaration's {where}", "text", sentence,
                             fields("apps") if key == "running_on" else allowed, None)
@@ -385,5 +426,4 @@ def unused_cluster_keys(declaration: dict) -> list[tuple[str, str]]:
              for name in template_fields(kind, template)}
     named |= set(template_fields("text", (declaration.get("text") or {}).get("running_on") or ""))
     return [(str(c["id"]), str(k)) for c in (declaration.get("openshift") or {}).get("clusters") or []
-            for k in c if str(k) not in CLUSTER_KEYS and str(k) not in named
-            and not str(k).startswith("x-")]
+            for k in own_keys_out(c)[0] if str(k) not in CLUSTER_KEYS and str(k) not in named]

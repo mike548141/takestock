@@ -598,6 +598,18 @@ def test_with_no_node_list_to_go_by_the_prefix_decides(tmp_path):
     nodes = _index(other)["alpha@a/nodes"]["children"]
     assert len(nodes) == 2 and not any("Pods" in dict(n["facts"]) for n in nodes)
     assert any("drawn as its nodes by their prefix alone" in w for w in other["warnings"])
+    assert not any("prefix alone" in w for w in bare["warnings"])      # it names no export to ask
+
+
+@pytest.mark.parametrize("nodes", [None, "No resources found\n"])
+def test_an_export_with_no_node_list_says_the_prefix_decided(tmp_path, nodes):
+    if nodes:
+        (tmp_path / "alpha-nodes.txt").write_text(nodes)
+    reading = _export(tmp_path, pods=(("shop", "web-0", "Running", "alpha-1", "web"),))
+    out = estate_boxes.compose(_lists({"A": [_vm("alpha-1"), _vm("alpha-files")]}), reading, _cluster())
+    assert len(_index(out)["alpha@a/nodes"]["children"]) == 2
+    assert any("alpha's export gives no list of nodes" in w and "by their prefix alone" in w
+               for w in out["warnings"])
 
 
 def test_a_node_and_its_copy_are_in_their_clusters_environment():
@@ -781,6 +793,85 @@ def test_a_count_is_empty_where_its_file_was_not_read(tmp_path):
     out = estate_boxes.compose(lists, openshift_export.read_folder(tmp_path), decl)
     assert _index(out)["alpha@a"]["facts"] == [["routes", "0"]]     # read, and there are none
     assert any("alpha-pods.txt was not read in full" in w for w in out["warnings"])
+
+
+def test_a_count_is_empty_where_its_column_was_not_read(tmp_path):
+    """The counts with the pods file whole, then without each column one of them rests on."""
+    decl = {**_cluster(), "facts": {
+        "namespace": [[k, "{" + k + "}"] for k in ("pods", "workloads", "owners", "bare_pods")],
+        "workload": [["pods", "{pods}"]], "pod": [["node", "{node}"], ["containers", "{containers}"]]}}
+    lists = _lists({"A": [_vm("alpha-1")]})
+
+    def facts(without: str = "") -> tuple[dict, ...]:
+        folder = tmp_path / (without or "whole")
+        folder.mkdir()
+        _export(folder, nodes=("alpha-1",), workloads=(("shop", "statefulset.apps/web"),),
+                pods=(("shop", "web-0", "Running", "alpha-1", "web"),
+                      ("shop", "by-hand", "Running", "alpha-1", "<none>")))
+        pods = folder / "alpha-pods.txt"
+        pods.write_text(pods.read_text().replace(without, "X" * len(without)) if without
+                        else pods.read_text())
+        ids = _index(estate_boxes.compose(lists, openshift_export.read_folder(folder), decl))
+        node = dict(ids["vm/A/alpha-1"]["facts"]).get("Pods")
+        return (node, *(dict(ids[i]["facts"]) for i in ("alpha/shop", "alpha/shop/web",
+                                                        "pod/alpha/shop/web-0")))
+    namespace = {"pods": "2", "workloads": "2", "owners": "0", "bare_pods": "1"}
+    pod = {"node": "alpha-1", "containers": "1"}
+    assert facts() == ("2", namespace, {"pods": "1"}, pod)
+    assert facts("NODE") == (None, namespace, {"pods": "1"}, {"containers": "1"})
+    assert facts("IMAGES") == ("2", namespace, {"pods": "1"}, {"node": "alpha-1"})
+    assert facts("OWNER") == ("2", {"pods": "2", "workloads": "1"}, {}, pod)
+    for folder, left in (("OWNER", {"pods": "2"}), ("whole", {"pods": "2", "bare_pods": "1"})):
+        (tmp_path / folder / "alpha-workloads.txt").unlink()
+        ids = _index(estate_boxes.compose(
+            lists, openshift_export.read_folder(tmp_path / folder), decl))
+        assert dict(ids["alpha/shop"]["facts"]) == left
+
+
+def test_a_pods_node_and_status_are_facts_only_where_they_were_read(tmp_path):
+    _export(tmp_path, nodes=("alpha-1",), pods=(("shop", "by-hand", "Running", "alpha-1", "<none>"),))
+    pods = tmp_path / "alpha-pods.txt"
+
+    def facts() -> dict:
+        ids = _index(estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}),
+                                          openshift_export.read_folder(tmp_path), _cluster()))
+        return dict(ids["pod/alpha/shop/by-hand"]["facts"])
+    assert "Node" in facts()
+    pods.write_text(pods.read_text().replace("NODE", "XXXX"))
+    assert "Node" not in facts()
+
+
+def test_the_namespaces_are_not_counted_where_neither_file_that_names_them_was_read(tmp_path):
+    decl = {**_cluster(), "facts": {"apps": [["namespaces", "{namespaces}"]]}}
+    reading = _export(tmp_path, nodes=("alpha-1",), workloads=(("shop", "statefulset.apps/web"),))
+
+    def said(reading: dict) -> list:
+        ids = _index(estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}), reading, decl))
+        return ids["alpha@a/apps"]["facts"] if "alpha@a/apps" in ids else []
+    assert said(reading) == [["namespaces", "1"]]
+    (tmp_path / "alpha-workloads.txt").unlink()
+    assert said(openshift_export.read_folder(tmp_path)) == []
+
+
+def test_a_key_passed_over_that_a_pods_owner_is_named_is_said(tmp_path):
+    decl = _cluster()
+    decl["openshift"] = {**decl["openshift"], "component_roles": {"x-cache": "Cache", "x-none": "None"}}
+    reading = _export(tmp_path, nodes=("alpha-1",),
+                      pods=(("shop", "x-cache-0", "Running", "alpha-1", "x-cache"),))
+    [said] = [w for w in estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}), reading, decl)["warnings"]
+              if "passed over" in w]
+    assert "'x-cache'" in said and "x-none" not in said
+
+
+def test_a_namespace_group_with_no_order_comes_where_one_with_none_given_does(tmp_path):
+    decl = _cluster()
+    decl["openshift"] = {**decl["openshift"], "namespace_groups": {
+        "rules": [{"prefix": "a", "group": "a"}, {"prefix": "b", "group": "b"}],
+        "defs": {"a": {"order": None}, "b": {"order": -1}}}}
+    reading = _export(tmp_path, nodes=("alpha-1",), workloads=(
+        ("a-shop", "statefulset.apps/web"), ("b-shop", "statefulset.apps/web")))
+    ids = _index(estate_boxes.compose(_lists({"A": [_vm("alpha-1")]}), reading, decl))
+    assert [g["label"] for g in ids["alpha@a/apps"]["children"]] == ["b", "a"]
 
 
 def test_a_hosts_machines_are_counted_only_where_the_list_places_them():

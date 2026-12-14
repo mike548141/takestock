@@ -29,8 +29,11 @@ kinds, and the command each holds the output of:
 words separated by single spaces being one column and two or more spaces
 separating columns, and each row is cut at the columns' starting positions.
 A row whose cells start elsewhere (``oc`` can print a long list in parts of
-different widths) is read cell by cell when it has one per column. A line is
-a heading only when it names the columns the kind needs (:data:`READS`), so a
+different widths) is read cell by cell when it has one per column. A line that
+the columns would cut through a word, or whose namespace or name is none
+Kubernetes allows, is no row: an error ``oc`` printed after a table reads as
+neither. A line is a heading only when it names the columns the kind needs
+(:data:`READS`) and, inside a table, is in capitals as ``oc`` writes one, so a
 second table with no blank line before it is found, and the warnings ``oc``
 prints are passed over. Files may be UTF-8 or UTF-16, with or without a
 byte-order mark, and a table may be separated by tabs.
@@ -176,6 +179,14 @@ NEVER_EMPTY = ("cluster", "nodes", "pods", "workloads")
 #: What ``oc`` prints beside a table when its messages are saved with its output.
 _MESSAGE = re.compile(r"Warning: |No resources found|[IW]\d{4} \d\d:\d\d:\d\d\.\d+ ")
 
+#: The columns that hold a Kubernetes object's name, and what one can be: lower-case letters,
+#: digits and hyphens, in parts joined by dots; ``NAME`` is ``<kind>.<group>/<name>`` where a
+#: table holds more than one kind.
+_PART = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_OBJECT = rf"{_PART}(?:\.{_PART})*"
+_NAMES = {"NAMESPACE": re.compile(_OBJECT), "POD": re.compile(_OBJECT),
+          "NAME": re.compile(rf"(?:{_OBJECT}/)?{_OBJECT}")}
+
 #: What follows ``<workload name>-`` in the name of the owner each kind creates.
 #: Kubernetes writes a deployment's template hash in ten characters only, and a
 #: cronjob's scheduled time in minutes (seconds before 1.21), so no two overlap
@@ -246,9 +257,10 @@ def decode(data: bytes) -> str:
 def fit_row(line: str, header: str) -> Row | None:
     """One row under ``header``, or None when its cells cannot be told apart.
 
-    Cells start where the heading's columns do. A row printed to other widths is
-    read cell by cell when it has exactly one for each column, and a table
-    separated by tabs is cut at them.
+    Cells start where the heading's columns do, each after a space, so a sentence
+    or a value too long for its column is never cut into cells. A row printed to
+    other widths is read cell by cell when it has exactly one for each column,
+    and a table separated by tabs is cut at them.
     """
     if "\t" in header:
         names, cells = header.split("\t"), line.split("\t")
@@ -259,7 +271,8 @@ def fit_row(line: str, header: str) -> Row | None:
     cols = columns(header)
     starts, last = {start for _name, start in cols}, cols[-1][1]
     runs = list(_COLUMN.finditer(line.rstrip()))
-    if all(m.start() in starts or m.start() >= last for m in runs):
+    if (all(m.start() in starts or m.start() >= last for m in runs)
+            and all(line[start - 1].isspace() for start in starts if 0 < start < len(line))):
         return split_row(line, cols)
     if len(runs) == len(cols):
         return {name.upper(): "" if m.group(0) in NONE_VALUES else m.group(0)
@@ -272,7 +285,8 @@ def read_tables(text: str, needed: tuple[str, ...]) -> tuple[list[list[Row]], li
 
     Returns the tables; a sentence for each stretch of lines that was not read;
     and the columns any heading named. A heading starts a table wherever it
-    stands, and messages ``oc`` prints are passed over.
+    stands, if it is in capitals where a table is still open, since a row may
+    hold the same words. Messages ``oc`` prints are passed over.
     """
     out: list[list[Row]] = []
     unread: list[tuple[str, str, int]] = []   # why, the first line, how many lines
@@ -286,17 +300,20 @@ def read_tables(text: str, needed: tuple[str, ...]) -> tuple[list[list[Row]], li
         if _MESSAGE.match(line):
             continue
         names = {name.upper() for name, _start in columns(line)}
-        if names.issuperset(needed):
+        if names.issuperset(needed) and (not header or line == line.upper()):
             header = line
             named |= names
             out.append([])
             continue
         row = fit_row(line, header) if header else None
-        if row is not None:
+        misnamed = [n for n, form in _NAMES.items()
+                    if (row or {}).get(n) and not form.fullmatch((row or {})[n])]
+        if row is not None and not misnamed:
             out[-1].append(row)
             continue
-        why = ("does not line up with its heading" if header else
-               "is not under a heading with " + ", ".join(needed))
+        why = ("is not under a heading with " + ", ".join(needed) if not header else
+               "does not line up with its heading" if row is None else
+               f"has a {misnamed[0]} that Kubernetes would not allow")
         if unread and unread[-1][0] == why:
             unread[-1] = (why, unread[-1][1], unread[-1][2] + 1)
         else:
@@ -438,9 +455,9 @@ def owner_workload(pod: dict, workloads: list[dict]) -> dict | None:
     return found[0] if len(found) == 1 else None
 
 
-def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
+def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool, list[str]]:
     """One file's rows; the API URL (the cluster file's first line); why any part of it was
-    not read; and whether nothing in it was."""
+    not read; whether nothing in it was; and the columns its headings do not name."""
     api = ""
     if kind == "cluster":
         lines = [ln for ln in text.splitlines() if ln.strip() and not _MESSAGE.match(ln)]
@@ -465,13 +482,13 @@ def _read_kind(kind: str, text: str) -> tuple[list[Row], str, list[str], bool]:
         why.append(f"{blank} row(s) not read, with no {' or no '.join(keys)}")
     if again:
         why.append(f"{again} row(s) not read, repeating an earlier row's {' and '.join(keys)}")
+    absent = [str(c) for c in spec.optional if c not in named]
     if found:
-        absent = [str(c) for c in spec.optional if c not in named]
         if absent:
             why.append("no column " + ", ".join(absent))
     elif kind in NEVER_EMPTY and not why:
         why.append("it holds no table")
-    return rows, api, why, not rows and bool(why)
+    return rows, api, why, not rows and bool(why), absent if found else []
 
 
 def unread_kinds(cluster: dict) -> set[str]:
@@ -483,12 +500,19 @@ def unread_kinds(cluster: dict) -> set[str]:
             *(u["kind"] for u in cluster.get("unread") or [] if u["whole"])}
 
 
+def unread_columns(cluster: dict, kind: str) -> set[str]:
+    """The columns a cluster's file of one kind was read without. What rests on one is not known."""
+    return {c for u in cluster.get("unread") or [] if u["kind"] == kind
+            for c in u.get("columns") or []}
+
+
 def read_cluster(label: str, files: dict[str, Path]) -> dict:
     """The reading of one cluster's files (``{kind: path}``).
 
     A kind with no file is listed in ``missing``. A file some or all of which
-    could not be read is in ``unread``: ``{"kind", "file", "why", "whole"}``,
-    ``whole`` when nothing in it was.
+    could not be read is in ``unread``: ``{"kind", "file", "why", "whole",
+    "columns"}``, ``whole`` when nothing in it was, and ``columns`` the ones
+    (of :data:`READS`' ``optional``) its table does not have.
     """
     out: dict = {"cluster": label, "api": "", "version": "", "files": sorted(p.name for p in
                                                                                 files.values()),
@@ -496,8 +520,10 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
     rows: dict[str, list[Row]] = {k: [] for k in KINDS}
     reasons: dict[str, list[str]] = {}
     nothing: dict[str, bool] = {}
+    absent_columns: dict[str, list[str]] = {}
     for kind in (k for k in KINDS if k in files):
-        rows[kind], api, why, whole = _read_kind(kind, decode(files[kind].read_bytes()))
+        rows[kind], api, why, whole, absent_columns[kind] = _read_kind(
+            kind, decode(files[kind].read_bytes()))
         out["api"] = out["api"] or api
         reasons[kind], nothing[kind] = why, whole
     if rows["nodes"]:
@@ -509,7 +535,7 @@ def read_cluster(label: str, files: dict[str, Path]) -> dict:
     for kind, why in reasons.items():
         if why:
             out["unread"].append({"kind": kind, "file": files[kind].name, "why": "; ".join(why),
-                                  "whole": nothing[kind]})
+                                  "whole": nothing[kind], "columns": absent_columns[kind]})
     out["version"] = next((r["VERSION"] for r in rows["cluster"] if r.get("VERSION")), "")
 
     sizes = {r.get("NAME", ""): r for r in rows["node-sizes"]}

@@ -127,6 +127,7 @@ subs:
   vm: ["{note:.70}", "{os}"]
   host: ["{model}", "ESXi {esxi}", "{vms:machine|machines}"]
   workload: ["{role}", "{image_short}", "{pods:pod running|pods running}"]
+  cluster: ["{generation}", "{release}"]
 roles:
   cluster_recovery: "A standby copy of {id}, kept at {site}"
 facts:
@@ -162,11 +163,17 @@ drawn, and `compose` stops with `DeclarationError` naming where the first
 mistake is: a key that is not one of those above, at any level; a value of the
 wrong shape; a rule without the keys it needs; a regular expression that does
 not compile; two clusters with one `id`; a cluster `home` that is not a place
-some site draws into (it is the place id, not the site's label); or a template
-naming a field its kind does not have. A key starting `x-` is the caller's own
-and is passed over, so a file can hold YAML anchors. One kind of key cannot be
-checked this way: a cluster may declare any scalar for its templates to name,
-so one that no template names is a line in `warnings`.
+some site draws into (it is the place id, not the site's label); a template
+naming a field its kind does not have; or a sentence in `text` naming a field
+where the one it replaces has none. `strip_min` and a namespace group's `order`
+are whole numbers, and `hide_idle_namespaces` is `true` or `false`. A key
+starting `x-` is the caller's own and is passed over, at any level, so a file
+can hold YAML anchors. That goes for a key that is a name too: a machine called
+`x-ray-1` cannot be given a note, nor a group called `x-lab` a label. `warnings`
+says so when something read has the name, or the declaration itself uses it
+elsewhere, as a group rule does. One kind of key cannot be checked this way: a
+cluster may declare any scalar for its templates to name, so one that no
+template names is a line in `warnings`.
 
 **What is trusted.** The declaration is trusted as the caller's code is: its
 regular expressions run as written, and a slow one is slow. Its templates can
@@ -213,7 +220,8 @@ cluster's `prefix` (the longest, where several do) and which its export lists
 as nodes. A machine the prefix finds and the export does not list is drawn as
 an ordinary machine: in its own group, with its guest type's software and no
 pod count. Where there is no node list, or no name in it matches a machine,
-the prefix alone decides. A node is drawn in its cluster's environment, not
+the prefix alone decides, and `warnings` says so for a cluster whose export was
+read. A node is drawn in its cluster's environment, not
 the one its name suggests, and so is its copy in the physical view.
 
 **Whose pod it is.** A pod belongs to the workload whose kind creates an owner
@@ -260,7 +268,14 @@ CPUs, memory (the list's `Memory Size` column, or `Memory Size (MB)` or
 exported cluster also says how many running pods the export schedules on it.
 A count is of something read. Where the file or column it comes from was not
 read (pods, routes, operators, a host's machines) it is empty and its fact is
-left out; 0 means the source was read and held none.
+left out; 0 means the source was read and held none. So with no `NODE` column in
+the pods file a node's pods are not counted, with no `IMAGES` column a pod's
+containers are not, and with no `OWNER` column a workload's pods are not: each
+pod is then drawn on its own under its namespace, whose `workloads` counts those
+the workloads export lists and whose `owners` and `bare_pods` are empty. With no
+workloads file a namespace's `workloads` and `owners` are empty, though the
+owners of its running pods are drawn, and with no pods file either the `apps`
+box's `namespaces` is empty.
 These are the defaults; a declaration's `facts` replaces them per kind.
 
 **Software.** The ids a box cites from the bundled tables come back under

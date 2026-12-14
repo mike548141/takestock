@@ -1714,16 +1714,19 @@ label is the file name's, never anything inside the files.
 `oc` prints fixed-width tables, and each is read by its heading: a run of
 words separated by single spaces is one column, and each row is cut where the
 heading's columns start. The workloads file holds one table per kind. A line
-is a heading only when it names the columns that kind of file needs, so a
-table with no blank line before it is still found, and warnings `oc` printed
-into the file are passed over. A row laid out to other widths is read cell by
-cell when it has one cell per column. Tabs, Windows line endings, and UTF-8 or
+is a heading only when it names the columns that kind of file needs and, inside
+a table, is in capitals as `oc` writes one, so a table with no blank line before
+it is still found, and warnings `oc` printed into the file are passed over. A
+row laid out to other widths is read cell by cell when it has one cell per
+column. Tabs, Windows line endings, and UTF-8 or
 UTF-16 with or without a byte-order mark are read too.
 
 A file that is missing is listed in a coverage gap. So is whatever could not
 be read in a file that is there: a table without the columns it needs (a
-namespaced kind saved without `-A`, for one), a row that fits no heading, a
-repeated row, or a nodes, pods, workloads or cluster file with nothing in it.
+namespaced kind saved without `-A`, for one), a line that fits no heading or
+gives a name Kubernetes would not allow (an error `oc` printed after a table,
+for one), a repeated row, or a nodes, pods, workloads or cluster file with
+nothing in it.
 The gap names the file and quotes the first such line, and those lines give no
 rows.
 
@@ -1750,10 +1753,12 @@ gives what it creates the name of the pod's owner:
 An owner whose name only extends a workload's name is something else (an
 index an operator runs as `web-search` beside a deployment `web`), and its
 pods stay under their namespace with their owner's name. With the optional
-`OWNERKIND` column the owner's kind must agree as well; without it, an
-operator's resource that has exactly a statefulset's or daemonset's name
-cannot be told from it. A Job started by hand from a cronjob has a name of
-its own, so its pods are given to no workload.
+`OWNERKIND` column the owner's kind must agree as well. Without it, anything
+whose name happens to have one of the forms above cannot be told from what that
+workload creates: an operator's resource with exactly a statefulset's or
+daemonset's name, for one, or a Job someone called `<name>-12` beside a
+deploymentconfig of that name. A Job started by hand from a cronjob has a name
+of its own, so its pods are given to no workload.
 
 **Digests.** `CONTAINERS` and `IMAGES` follow the pod spec's container order,
 but `DIGESTS` follows the container statuses, which the kubelet lists by

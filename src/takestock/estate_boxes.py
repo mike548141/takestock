@@ -67,6 +67,7 @@ checks it first, and a mistake in it stops :func:`compose` with
     icons: {pod: box}         # per kind; see ICONS
     subs:                     # per kind: a template, or a list of parts
       vm: ["{note:.70}", "{os}"]
+      cluster: ["{generation}", "{release}"]
       host: ["{model}", "ESXi {esxi}", "{vms:machine|machines}"]
     roles: {cluster_recovery: "A standby copy of {id}"}
     facts:                    # per kind: [label, template] or [label, template, if empty]
@@ -305,7 +306,7 @@ class _Composer:
     def __init__(self, lists: dict, reading: dict | None, declaration: dict | None) -> None:
         self.lists = lists or {}
         self.reading = reading or {}
-        self.d = declaration or {}
+        self.d, self.own_keys = estate_declaration.own_keys_out(declaration or {})
         read = {"vm": _headings(self.lists.get("vms")), "host": _headings(self.lists.get("hosts"))}
         estate_declaration.check(self.d, TEXT, {k: v for k, v in read.items() if v})
         self.text = {**TEXT, **{str(k): str(v) for k, v in (self.d.get("text") or {}).items()
@@ -344,9 +345,12 @@ class _Composer:
         self.image_sw = [(re.compile(str(r["match"])), _ids(r["sw"]))
                          for r in os_.get("image_software") or []]
         self.workload_kinds = {str(k): str(v) for k, v in (os_.get("workload_kinds") or {}).items()}
-        self.strip_min = int(os_.get("strip_min") or 1)
+        self.strip_min = os_.get("strip_min") or 1
         self.hide_idle = bool(os_.get("hide_idle_namespaces"))
         self.exported = {c["cluster"]: c for c in self.reading.get("clusters") or []}
+        # Cluster id -> the columns of its pods file that are not known (all of them, with no file).
+        self.pods_without: dict[str, set[str]] = {str(c["id"]): self._pods_without(c)
+                                                  for c in self.os_clusters}
         self._pod_phys: dict[tuple[str, str, str], str] = {}
         self.home: dict[str, str] = {}             # cluster id -> the place it runs at
         self.recovery: dict[str, set[str]] = {}    # cluster id -> the places with a standby copy
@@ -513,6 +517,12 @@ class _Composer:
     def export_of(self, c: dict) -> dict | None:
         """The reading of cluster ``c``'s exports, or None when it names none or none was read."""
         return self.exported.get(str(c["export"])) if c.get("export") else None
+
+    def _pods_without(self, c: dict) -> set[str]:
+        export = self.export_of(c)
+        if export is None or "pods" in openshift_export.unread_kinds(export):
+            return {str(col) for col in openshift_export.READS["pods"].optional}
+        return openshift_export.unread_columns(export, "pods")
 
     def listed_nodes(self, c: dict) -> set[str]:
         """The short names, folded, of the nodes cluster ``c``'s export lists; empty when not known."""
@@ -736,6 +746,10 @@ class _Composer:
                         f"No machine was found for {', '.join(sorted(absent))}, which OpenShift "
                         f"cluster {cid}'s export lists as nodes, so the pods on them have no place "
                         "in the physical view.")
+        elif export:
+            self.warnings.append(
+                f"OpenShift cluster {cid}'s export gives no list of nodes, so the machines whose "
+                "names start with its prefix are drawn as its nodes by their prefix alone.")
         lit = Counter(vm["place"] for vm in members if not vm["dark"])
         places = {vm["place"] for vm in members}
         declared = str(c.get("home") or "")
@@ -746,7 +760,7 @@ class _Composer:
         for vm in members:
             vm["env"] = self.cluster_env(c, vm["place"])
         self._warn_home(c, places, lit)
-        if export is None or "pods" in openshift_export.unread_kinds(export):
+        if export is None or "NODE" in self.pods_without[cid]:
             return
         pods: dict[str, list[dict]] = {}
         for p in export["pods"]:
@@ -948,6 +962,12 @@ class _Composer:
             if label not in read:
                 out.append(f"The declaration names site {label!r}, but no list with that label was "
                            "read.")
+        names = self._read_names() | estate_declaration.values(self.d)
+        passed = sorted(k for k in set(self.own_keys) if k.casefold() in names)
+        if passed:
+            out.append(f"The declaration has {', '.join(map(repr, passed))} as a key, passed over as "
+                       "every key starting 'x-' is, but something read has that name, or the "
+                       "declaration names it elsewhere.")
         for cid, key in estate_declaration.unused_cluster_keys(self.d):
             out.append(f"OpenShift cluster {cid} declares {key!r}, which is not one of a cluster's "
                        "own keys and which no template names.")
@@ -965,7 +985,7 @@ class _Composer:
             missing = [k for k in export.get("missing") or [] if k in _DRAWN_KINDS]
             if missing:
                 out.append(f"OpenShift export {label!r} has no file for {', '.join(missing)}, so "
-                           "what they would show is not drawn and not counted.")
+                           "what only they would show is not drawn and not counted.")
             for u in export.get("unread") or []:
                 out.append(f"OpenShift export file {u['file']} was not read in full: {u['why']}.")
         for (what, name), n in sorted(self._ungraded_hosts.items()):
@@ -978,6 +998,18 @@ class _Composer:
             out.append(f"{n} container(s) run image {repo!r}, which no table or declared rule "
                        "ties to a graded product and version, so they cite no software.")
         return out
+
+    def _read_names(self) -> set[str]:
+        """Every name in what was read that a key of the declaration can be, in lower case."""
+        lists = [(self.lists.get(k) or {}) for k in ("vms", "hosts")]
+        rows = [r for sites in lists for site in sites.values() for r in site]
+        held = [(o, keys) for e in self.exported.values() for what, keys in (
+            ("workloads", ("name", "kind")), ("pods", ("owner", "owner_kind")))
+            for o in e.get(what) or []]
+        return {name.casefold() for name in (
+            *(str(label) for sites in lists for label in sites),
+            *(_f(r, k) for r in rows for k in ("Name", "Cluster")),
+            *(str(o.get(k) or "") for o, keys in held for k in keys))}
 
     def _env_rank(self, env: str) -> tuple[int, str]:
         return (self.env_order.index(env) if env in self.env_order else len(self.env_order), env)
@@ -1107,14 +1139,15 @@ class _Composer:
         t = self.text
         pods = {(p["namespace"], p["name"]): p for p in export["pods"]}
         running_in = Counter(p["namespace"] for p in export["pods"] if p["status"] == "Running")
-        counted = "pods" not in openshift_export.unread_kinds(export)
+        unread = openshift_export.unread_kinds(export)
+        counted = "pods" not in unread
         by_group: dict[str, list[str]] = {}
         for ns in export["namespaces"]:
             if self.hide_idle and counted and not running_in[ns]:
                 continue
             by_group.setdefault(self.ns_group_of(ns), []).append(ns)
         groups = []
-        for g in sorted(by_group, key=lambda g: (self.ns_defs.get(g, {}).get("order", 0), g)):
+        for g in sorted(by_group, key=lambda g: (self.ns_defs.get(g, {}).get("order") or 0, g)):
             defs = self.ns_defs.get(g, {})
             label = str(defs.get("label") or (t["default_ns_group"] if g == self.ns_default else g))
             gbox: Box = {"id": f"{cid}@{place}/apps/{g}", "kindLabel": t["ns_group_kind"],
@@ -1128,7 +1161,9 @@ class _Composer:
             groups.append(self.stamp(self.dress(gbox, "ns_group", fields, own), "ns_group"))
         fields = {**cf, "cluster": cf["label"],
                   "pods": sum(running_in.values()) if counted else "",
-                  "namespaces": sum(len(v) for v in by_group.values())}
+                  # The namespaces are those the two files name.
+                  "namespaces": ("" if {"pods", "workloads"} <= unread else
+                                 sum(len(v) for v in by_group.values()))}
         box = {"id": f"{cid}@{place}/apps", "env": env, "kindLabel": t["apps_kind"],
                "label": self.render("apps", t["running_on"], fields), "children": groups}
         return self.stamp(self.dress(box, "apps", fields), "apps")
@@ -1158,19 +1193,25 @@ class _Composer:
                                 "images": list(images), "pods": [p["name"] for p in owned],
                                 "unlisted": True}})
         self.distinct(boxes, "id", lambda b: f"{cid}/{ns}/{b['w']['name']}", lambda b: b["kind"])
-        children = [self.workload_box(cid, b["id"], b["w"], pods, running != "") for b in boxes]
+        children = [self.workload_box(cid, b["id"], b["w"], pods) for b in boxes]
         children += bare
         label = self.strip_label(ns)
         box = {"id": f"{cid}/{ns}", "label": label, "kindLabel": t["namespace_kind"],
                "facts": [[t["fact_namespace"], ns]], "children": children}
         # The count is what the namespace box holds, so an owner's pods count once
-        # between them and a pod on its own counts as a workload of its own.
-        fields = {"name": ns, "label": label, "workloads": len(children),
-                  "owners": len(boxes) - listed, "bare_pods": len(bare),
+        # between them and a pod on its own counts as a workload of its own. Where
+        # no pod's owner is known, it is the workloads the export lists. Where those were not
+        # read, running pods' owners are drawn and neither count can be given.
+        known = "OWNER" not in self.pods_without[cid]
+        read = "workloads" not in openshift_export.unread_kinds(export)
+        fields = {"name": ns, "label": label,
+                  "workloads": "" if not read else len(children) if known else listed,
+                  "owners": len(boxes) - listed if known and read else "",
+                  "bare_pods": len(bare) if known else "",
                   "pods": running, "full_name": ns if label != ns else ""}
         return self.stamp(self.dress(box, "namespace", fields), "namespace")
 
-    def workload_box(self, cid: str, box_id: str, w: dict, pods: dict, counted: bool) -> Box:
+    def workload_box(self, cid: str, box_id: str, w: dict, pods: dict) -> Box:
         t = self.text
         role = self.component_roles.get(w["name"], "")
         owned = [pods[(w["namespace"], n)] for n in w["pods"]]
@@ -1189,7 +1230,8 @@ class _Composer:
                   "role": role, "ready": w["ready"], "revision": w.get("revision") or "",
                   "age": w.get("age") or "", "schedule": w.get("schedule") or "",
                   "image": first, "image_short": _image_short(first) if first else "",
-                  "images": ", ".join(w["images"]), "pods": len(running) if counted else "",
+                  "images": ", ".join(w["images"]),
+                  "pods": "" if "OWNER" in self.pods_without[cid] else len(running),
                   "namespace": w["namespace"]}
         box: Box = {"id": box_id, "label": label, "kindLabel": t["workload_kind"],
                     "sub": " · ".join(x for x in (role, w["ready"]) if x),
@@ -1209,7 +1251,8 @@ class _Composer:
         t = self.text
         box: Box = {"id": f"pod/{cid}/{p['namespace']}/{p['name']}", "label": p["name"],
                     "kindLabel": t["pod_kind"], "sub": p["status"],
-                    "facts": [[t["fact_status"], p["status"]], [t["fact_node"], p["node"]]],
+                    "facts": [[t[k], p[v]] for k, v in (("fact_status", "status"),
+                                                        ("fact_node", "node")) if p[v]],
                     "children": [self.container_box(cid, p, c, n)
                                  for n, c in enumerate(p["containers"], 1)]}
         alt = self._pod_phys.get((cid, p["namespace"], p["name"]))
@@ -1218,7 +1261,8 @@ class _Composer:
         fields = {"name": p["name"], "status": p["status"], "node": p["node"],
                   "node_short": short(p["node"]), "owner": p["owner"],
                   "owner_kind": p.get("owner_kind") or "", "namespace": p["namespace"],
-                  "workload": p.get("workload") or "", "containers": len(p["containers"])}
+                  "workload": p.get("workload") or "",
+                  "containers": "" if "IMAGES" in self.pods_without[cid] else len(p["containers"])}
         return self.stamp(self.dress(box, "pod", fields), "pod")
 
     def container_box(self, cid: str, pod: dict, c: dict, n: int) -> Box:
