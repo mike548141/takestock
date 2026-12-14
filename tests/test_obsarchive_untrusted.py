@@ -1,0 +1,314 @@
+"""Unpacking a manifest and an archive someone else wrote changes nothing outside its own folder.
+
+Each test hands the readers a crafted manifest, a crafted archive or both,
+with a file and a folder outside as bait, and asserts that neither changed.
+A function that takes a path from a manifest or an archive belongs here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from takestock import obsarchive
+
+HOLDER, TAKER = "2030-06-01T0000Z", "2030-06-15T0000Z"
+BOM = b'{"bomFormat": "CycloneDX"}'
+PLANTED = b"bytes the supplier chose\n"
+
+
+def _file(path: str, data: bytes, **more: object) -> dict:
+    return {"path": path, "type": "file", "bytes": len(data), "mtime": "2030-06-01T00:00:00Z",
+            "sha256": hashlib.sha256(data).hexdigest(), **more}
+
+
+def _add(tar: tarfile.TarFile, name: str, data: bytes | None = None, *, link: str = "",
+         kind: bytes = tarfile.SYMTYPE) -> None:
+    info = tarfile.TarInfo(name)
+    if data is None:
+        info.type, info.linkname = kind, link
+        tar.addfile(info)
+    else:
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+
+class Supplied:
+    """An observations folder from someone else, beside a file and a folder that are not theirs."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path / "observations"
+        self.root.mkdir()
+        self.outside = tmp_path / "outside"
+        self.outside.mkdir()
+        self.precious = self.outside / "precious.txt"
+        self.precious.write_text("not theirs\n")
+        self.entries: list[dict] = []
+
+    def archive(self, stamp: str, members: list[dict], stored: list[tuple[str, dict]],
+                name: str = "") -> dict:
+        """Write one archive with the members given, and an entry listing whatever is asked."""
+        # An observation named by a path still gets its archive in the folder.
+        path = self.root / (name or f"{stamp if obsarchive.is_stamp(stamp) else 'x'}.tgz")
+        with tarfile.open(path, "w:gz") as tar:
+            for name, how in stored:
+                _add(tar, name, **how)
+        entry = {"observation": stamp, "archive": path.name, "bytes": path.stat().st_size,
+                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "members": members}
+        self.entries.append(entry)
+        # Written by hand: the writer refuses most of these.
+        (self.root / obsarchive.MANIFEST).write_text(
+            json.dumps({"schema": obsarchive.SCHEMA, "archives": self.entries}))
+        return entry
+
+    def holder(self, data: bytes = PLANTED) -> None:
+        self.archive(HOLDER, [_file("bom.cdx.json", BOM), _file("evidence/x.bin", PLANTED)],
+                     [(f"{HOLDER}/bom.cdx.json", {"data": BOM}),
+                      (f"{HOLDER}/evidence/x.bin", {"data": data})])
+
+    def read_everything(self) -> list[str]:
+        """Use every reader on every observation; returns what the listing gave."""
+        listed = [p.name for p in obsarchive.observations(self.root)]
+        for entry in self.entries:
+            for upto in (0, 1, 2):
+                for read in (lambda e=entry, n=upto: obsarchive.unpacked(
+                                 self.root, e["observation"], n),
+                             lambda e=entry, n=upto: obsarchive.extract(
+                                 self.root, e["observation"], self.root / "full", upto=n)):
+                    try:
+                        read()
+                    except (OSError, ValueError, tarfile.TarError):
+                        pass
+        return listed
+
+    def untouched(self) -> None:
+        assert self.precious.read_text() == "not theirs\n"
+        assert [p.name for p in self.outside.iterdir()] == ["precious.txt"]
+
+
+@pytest.fixture
+def supplied(tmp_path, monkeypatch) -> Supplied:
+    monkeypatch.setattr(obsarchive, "_registered_light", [])
+    monkeypatch.setattr(obsarchive, "_registered_light_prefixes", [])
+    monkeypatch.setattr(obsarchive, "_archive_dirs", [])
+    return Supplied(tmp_path)
+
+
+UP = "../../../outside"
+
+
+@pytest.mark.parametrize("path", [
+    f"evidence/../{UP}/planted.bin", f"{UP}/planted.bin", "{outside}/planted.bin",
+    f"raw/ct-x/../../{UP}/planted.bin", f"{UP}/precious.txt"])
+def test_a_held_member_is_not_written_where_its_path_points(supplied, path):
+    path = path.format(outside=supplied.outside)
+    supplied.holder()
+    entry = supplied.archive(TAKER, [_file("bom.cdx.json", BOM),
+                                     _file(path, PLANTED, held_in=HOLDER)],
+                             [(f"{TAKER}/bom.cdx.json", {"data": BOM})])
+    listed = supplied.read_everything()
+    supplied.untouched()
+    assert listed == [HOLDER]
+    assert any("not a plain relative path" in p
+               for p in obsarchive.check_shape({"archives": [entry]}))
+    with pytest.raises(ValueError, match="not a plain relative path"):
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+
+
+@pytest.mark.parametrize("name", ["../../outside", "{outside}", "..", ".", "",
+                                  f"{TAKER}/../../../outside", f"{TAKER}\n"])
+def test_an_observation_is_never_a_path(supplied, name):
+    name = name.format(outside=supplied.outside)
+    entry = supplied.archive(name, [_file("bom.cdx.json", BOM)],
+                             [(f"{name}/bom.cdx.json", {"data": BOM})])
+    listed = supplied.read_everything()
+    supplied.untouched()
+    assert listed == []
+    assert any("not a time stamp" in p for p in obsarchive.check_shape({"archives": [entry]}))
+    with pytest.raises(ValueError, match="not an observation's time stamp"):
+        obsarchive.unpacked(supplied.root, name)
+
+
+@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE])
+@pytest.mark.parametrize("path", ["bom.cdx.json", "evidence/x.bin"])
+def test_a_link_where_the_manifest_lists_a_file_is_refused(supplied, kind, path):
+    data = {"bom.cdx.json": BOM, "evidence/x.bin": PLANTED}
+    # A symbolic link is read from its own folder, a hard link from the unpacking folder.
+    up = "../../" if kind == tarfile.LNKTYPE else "../../../" + "../" * path.count("/")
+    stored = [(f"{TAKER}/{p}", {"link": f"{up}outside/precious.txt", "kind": kind}
+               if p == path else {"data": d}) for p, d in data.items()]
+    entry = supplied.archive(TAKER, [_file(p, d) for p, d in data.items()], stored)
+    supplied.read_everything()
+    supplied.untouched()
+    assert obsarchive.archive_matches(supplied.root, entry)[0] == f"differs: {path}"
+    with pytest.raises(ValueError, match=f"{path} is not the kind of member"):
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "again")
+
+
+@pytest.mark.parametrize("data", [PLANTED, b"other bytes than the manifest's\n"])
+@pytest.mark.parametrize("link, target", [("evidence/x.bin", f"../{UP}/precious.txt"),
+                                          ("evidence", UP)])
+def test_a_held_member_is_not_written_through_a_link_in_the_archive(supplied, data, link, target):
+    supplied.holder(data)
+    supplied.archive(TAKER, [_file("bom.cdx.json", BOM),
+                             _file("evidence/x.bin", PLANTED, held_in=HOLDER)],
+                     [(f"{TAKER}/bom.cdx.json", {"data": BOM}),
+                      (f"{TAKER}/{link}", {"link": target})])
+    supplied.read_everything()
+    supplied.untouched()
+
+
+def test_a_held_member_is_not_written_through_a_link_the_manifest_lists(supplied):
+    supplied.holder()
+    supplied.archive(TAKER, [_file("bom.cdx.json", BOM),
+                             {"path": "evidence", "type": "symlink", "target": UP,
+                              "mtime": "2030-06-01T00:00:00Z"},
+                             _file("evidence/x.bin", PLANTED, held_in=HOLDER)],
+                     [(f"{TAKER}/bom.cdx.json", {"data": BOM}),
+                      (f"{TAKER}/evidence", {"link": UP})])
+    supplied.read_everything()
+    supplied.untouched()
+    with pytest.raises(ValueError, match="is a link"):
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "again")
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "{stamp}/notes.txt", "{stamp}/bom.cdx.json"])
+def test_an_archive_member_the_manifest_does_not_list_is_refused(supplied, name):
+    name = name.format(stamp=TAKER)
+    entry = supplied.archive(TAKER, [_file("bom.cdx.json", BOM)],
+                             [(f"{TAKER}/bom.cdx.json", {"data": BOM}), (name, {"data": BOM})])
+    assert obsarchive.archive_matches(supplied.root, entry)
+    with pytest.raises(ValueError, match="twice, or is not listed"):
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+
+
+def test_fetched_bytes_that_differ_are_never_given_the_members_name(supplied):
+    supplied.holder(b"other bytes than the manifest's\n")
+    supplied.archive(TAKER, [_file("bom.cdx.json", BOM),
+                             _file("evidence/x.bin", PLANTED, held_in=HOLDER)],
+                     [(f"{TAKER}/bom.cdx.json", {"data": BOM})])
+    with pytest.raises(ValueError, match=f"evidence/x.bin from {HOLDER}.tgz does not match"):
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+    assert list((supplied.root / "full" / TAKER / "evidence").iterdir()) == []
+
+
+def test_no_other_field_of_a_held_member_reaches_a_path(supplied):
+    """A hash is text someone else wrote too: it must not steer the name written to."""
+    (supplied.outside / "precious.part").write_text("not theirs\n")
+    steer = "/../../../../outside/precious"
+    for stamp, how in ((HOLDER, {}), (TAKER, {"held_in": HOLDER})):
+        member = {**_file("evidence/x.bin", PLANTED, **how), "sha256": steer}
+        stored = [] if how else [(f"{stamp}/evidence/x.bin", {"data": PLANTED})]
+        supplied.archive(stamp, [member], stored)
+    supplied.read_everything()
+    assert (supplied.outside / "precious.part").read_text() == "not theirs\n"
+
+
+def test_only_a_heavy_member_may_be_held(supplied):
+    supplied.holder()
+    entry = supplied.archive(TAKER, [_file("bom.cdx.json", PLANTED, held_in=HOLDER)], [])
+    assert any("may be held in another archive" in p
+               for p in obsarchive.check_shape({"archives": [entry]}))
+    assert supplied.read_everything() == [HOLDER]
+
+
+@pytest.mark.parametrize("twice", ["path", "observation"])
+def test_nothing_is_removed_on_an_entry_listed_twice(supplied, twice):
+    """One of the two is what gets checked, and the other is what a folder would be removed for."""
+    mine, theirs = b"only here\n", b"what the archive really has\n"
+    (supplied.root / TAKER / "evidence").mkdir(parents=True)
+    (supplied.root / TAKER / "evidence" / "mine.bin").write_bytes(mine)
+    (supplied.root / "latest").symlink_to("2030-07-02T0000Z")
+    (supplied.root / "2030-07-02T0000Z").mkdir()
+    stored = [(f"{HOLDER}/evidence/mine.bin", {"data": theirs})]
+    both = [_file("evidence/mine.bin", mine), _file("evidence/mine.bin", theirs)]
+    if twice == "path":
+        supplied.archive(HOLDER, both, stored)
+    else:
+        for member in reversed(both):
+            supplied.archive(HOLDER, [member], stored)
+    for run in (obsarchive.archive_past(supplied.root, say=lambda _line: None),
+                obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None)):
+        assert run[0] == [] and f"{twice} is listed twice" in run[1][0]
+    assert (supplied.root / TAKER / "evidence" / "mine.bin").read_bytes() == mine
+
+
+def test_an_archive_is_never_another_observations(supplied):
+    """Archiving the later run would write over the file the earlier one's bytes are held in."""
+    mine, later = b"only here\n", "2030-07-01T0000Z"
+    for stamp, data in ((TAKER, mine), (later, BOM)):
+        (supplied.root / stamp / "evidence").mkdir(parents=True)
+        (supplied.root / stamp / "evidence" / "mine.bin").write_bytes(data)
+    (supplied.root / "2030-07-02T0000Z").mkdir()
+    (supplied.root / "latest").symlink_to("2030-07-02T0000Z")
+    entry = supplied.archive(HOLDER, [_file("evidence/mine.bin", mine)],
+                             [(f"{HOLDER}/evidence/mine.bin", {"data": mine})], f"{later}.tgz")
+    assert obsarchive.archive_matches(supplied.root, entry) == []
+    done, kept = obsarchive.archive_past(supplied.root, say=lambda _line: None)
+    assert (supplied.root / TAKER / "evidence" / "mine.bin").read_bytes() == mine
+    assert done == [] and f"{HOLDER}: archive is not named {HOLDER}.tgz" in kept[0]
+
+
+def test_an_archive_is_never_one_repack_would_remove(supplied):
+    for stamp, name in ((HOLDER, "a.tgz"), (TAKER, "a.tgz.pre-repack")):
+        supplied.archive(stamp, [_file("evidence/x.bin", PLANTED)],
+                         [(f"{stamp}/evidence/x.bin", {"data": PLANTED})], name)
+    done, stopped = obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None)
+    assert (supplied.root / "a.tgz.pre-repack").is_file()
+    assert done == [] and f"{HOLDER}: archive is not named {HOLDER}.tgz" in stopped[0]
+
+
+def test_a_marker_the_archive_brings_does_not_make_a_failed_unpacking_look_whole(supplied):
+    supplied.archive(TAKER, [_file("bom.cdx.json", BOM), _file(obsarchive._DONE, b"1"),
+                             _file("notes.txt", BOM)],
+                     [(f"{TAKER}/bom.cdx.json", {"data": BOM}),
+                      (f"{TAKER}/{obsarchive._DONE}", {"data": b"1"}),
+                      (f"{TAKER}/notes.txt", {"data": PLANTED})])
+    for _ in range(2):
+        with pytest.raises(ValueError, match="notes.txt does not match"):
+            obsarchive.unpacked(supplied.root, TAKER, 1)
+
+
+def test_a_link_where_archives_are_unpacked_is_refused_out_loud(supplied):
+    supplied.holder()
+    (supplied.root / obsarchive.UNPACKED).symlink_to(supplied.outside)
+    with pytest.raises(ValueError, match="unpacking would write and delete outside"):
+        obsarchive.observations(supplied.root)
+    with pytest.raises(ValueError, match="unpacking would write and delete outside"):
+        obsarchive.unpacked(supplied.root, HOLDER)
+    supplied.untouched()
+
+
+def test_links_waiting_in_the_supplied_folder_are_replaced_not_followed(supplied):
+    supplied.holder()
+    home = supplied.root / obsarchive.UNPACKED
+    home.mkdir()
+    (home / HOLDER).symlink_to(supplied.outside)
+    listed = supplied.read_everything()
+    supplied.untouched()
+    assert listed == [HOLDER]
+    # The same for the names the writers use while they work.
+    for stamp in ("2030-07-01T0000Z", "2030-07-02T0000Z"):
+        (supplied.root / stamp / "evidence").mkdir(parents=True)
+        (supplied.root / stamp / "evidence" / "y.bin").write_bytes(BOM)
+    (supplied.root / "latest").symlink_to("2030-07-02T0000Z")
+    for name in (f"{obsarchive.MANIFEST}.part", "2030-07-01T0000Z.tgz.part"):
+        (supplied.root / name).symlink_to(supplied.precious)
+    done, kept = obsarchive.archive_past(supplied.root, say=lambda _line: None)
+    assert (done, kept) == (["2030-07-01T0000Z"], [])
+    supplied.untouched()
+
+
+def test_a_marker_the_archive_brings_is_not_written_through(supplied):
+    marker = {"path": obsarchive._DONE, "type": "symlink", "mtime": "2030-06-01T00:00:00Z",
+              "target": "../../../outside/precious.txt"}
+    supplied.archive(TAKER, [_file("bom.cdx.json", BOM), marker],
+                     [(f"{TAKER}/bom.cdx.json", {"data": BOM}),
+                      (f"{TAKER}/{obsarchive._DONE}", {"link": marker["target"]})])
+    supplied.read_everything()
+    supplied.untouched()

@@ -365,22 +365,34 @@ command line or a file format, and its entry says how.
   `store_once=False` writes self-contained archives as before.
   `stored_index(manifest, root=...)` maps each stored heavy hash to its
   holder, leaving out archives not on this machine, and `archive(obs, held)`
-  takes that map. `archive_past` keeps a folder that differs from an archive
+  takes that map. `archive_past` reads each archive that stores heavy members
+  back in full, once a run, before it holds anything in it: one that is
+  damaged, stale or failed its own check holds nothing, and is named with the
+  reason beside the folders kept. It removes a folder only when the folder's
+  own archive and every archive its held members are in have been read back in
+  that run and are whole. `archive_past` keeps a folder that differs from an archive
   other archives hold members in, rather than rewriting it, and
   `held_by(manifest, stamp)` names those archives, since removing a
   holder's archive loses the members held in it.
 - **`obsarchive.repack(root, min_free=...)`** rewrites archives written
   without store-once, oldest first, so each heavy file an earlier archive on
   this machine stores is held there, unless another archive holds that
-  member in the one being rewritten. Each new archive is written beside the
+  member in the one being rewritten. An earlier archive is read back in full
+  before anything is held in it; one that fails is named in the result with
+  the reason, and the next archive storing the same bytes is used, if there
+  is one. Each new archive is written beside the
   old, read back in full and checked before it replaces it. The run stops,
   leaving that archive as it was, at one not beside the manifest, one whose
   hash differs from the manifest, one whose rewrite could leave less than
   `min_free` bytes free (on the assumption that the rewrite is no larger
   than the archive it replaces), or one whose rewrite fails a check
   (including one that would leave another archive's held member without its
-  holder), whose partial file is then removed. It resumes where it stopped
-  and leaves an archive with nothing to hold untouched. It returns the
+  holder) or whose new manifest cannot be written, whose partial file is then
+  removed. It resumes where it stopped
+  and leaves an archive with nothing to hold untouched. A run cut off while
+  swapping a new archive in leaves the old one as `<name>.pre-repack`, and
+  the next run puts it back, or removes it when the new archive is already
+  the one the manifest names. It returns the
   archives repacked and why it stopped.
 - **`obsarchive.register_light_prefix(*prefixes)`** adds every member whose
   path starts with a prefix (such as `raw/example-`) to the first tier, so
@@ -1398,6 +1410,37 @@ command line or a file format, and its entry says how.
   (`the rewrite would break another archive: …`), with the archive and the
   manifest left as they were. A problem the manifest already had before the
   rewrite does not stop it; `archive_matches` reports that one.
+
+- **An archive that lacks a file its manifest lists no longer unpacks as if
+  whole.** `obsarchive.extract` left the file out and said nothing. It now
+  raises `ValueError` naming the file, as it already did for a file whose
+  hash differs. `archive_matches` reports an archive it cannot read, instead
+  of raising, and a member that is in the archive twice or is of another type
+  than the manifest lists. `observations()` leaves out an archive whose
+  lightest files do not unpack, with a warning that names it and says why; before, it said
+  nothing, or for an archive cut short stopped the whole listing.
+
+### Security
+
+- **Unpacking an observation archive can no longer write or delete outside
+  its own folder.** Reading an `observations/` folder someone
+  else supplied trusted what it said about where files go. In 0.1.0, a
+  manifest entry whose observation was named by a path could make an ordinary
+  listing of past observations delete that folder, and a link packed where
+  the manifest lists a file was unpacked unchecked, so a reader was given the
+  file it pointed at. Now `check_shape`, and every function that unpacks,
+  refuse an observation that is not a time stamp, a member path that is not a
+  plain relative one or is listed twice, an archive not named after its
+  observation (`<observation>.tgz`, as `archive` always names it), and a member held in another archive from outside `evidence/` and
+  `cmdb/`. Among the members it is asked to unpack, `extract` refuses one the
+  manifest does not list there, or lists as another type or with another link
+  target; it writes nothing through a link, and gives a member fetched from
+  another archive its name only once its hash has matched. A symbolic link the
+  manifest does list is still unpacked as it stands, so a program that opens
+  it follows it. `archive_past` and `repack` do nothing while the manifest
+  fails `check_shape`. `observations()` raises `ValueError` when `.unpacked`
+  itself is a link: a person who has pointed it at another disk needs to
+  replace it with a real folder.
 
 ## [0.1.0] — 2026-10-17
 

@@ -459,3 +459,318 @@ def test_repack_is_not_stopped_by_a_problem_the_manifest_already_had(tmp_path):
     assert third is not None
     assert obsarchive.archive_matches(root, third) == [
         f"held elsewhere but not stored there: evidence/y.bin ({B})"]
+
+
+# An archive another one holds members in must really have them: each is read
+# back before anything is deleted because of it.
+
+
+def _break(path: Path, how: str) -> None:
+    """Damage an archive file: cut it short, empty it, take one member out, or move it away."""
+    if how == "cut short":
+        path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+    elif how == "empty":
+        path.write_bytes(b"")
+    elif how == "gone":
+        path.rename(path.with_name("elsewhere"))
+    else:
+        assert how == "stale"
+        rewritten = path.with_name("rewritten")
+        with tarfile.open(path, "r:gz") as old, tarfile.open(rewritten, "w:gz") as new:
+            for info in old:
+                if not info.name.endswith("shared.bin"):
+                    new.addfile(info, old.extractfile(info))
+        os.replace(rewritten, path)
+
+
+def _one_archived_one_to_go(root: Path) -> None:
+    """The first run archived; the second, with the same heavy file, still a folder."""
+    _run(root, FIRST, "first\n")
+    _run(root, SECOND, "second\n")
+    (root / "latest").symlink_to(SECOND)
+    assert obsarchive.archive_past(root, say=lambda _line: None) == ([FIRST], [])
+    (root / "latest").unlink()
+    _run(root, LATEST, "latest\n")
+    (root / "latest").symlink_to(LATEST)
+
+
+def _shared_is_still_there(root: Path, stamp: str) -> None:
+    """The run's heavy file can be had in full: from its folder, or by unpacking its archive."""
+    folder = root / stamp
+    if not folder.is_dir():
+        folder = obsarchive.extract(root, stamp, root / "out")
+    assert (folder / "evidence" / "shared.bin").read_bytes() == SHARED
+
+
+@pytest.mark.parametrize("how, why", [
+    ("cut short", "archive hash differs"), ("stale", "archive hash differs"),
+    ("empty", "archive hash differs")])
+def test_a_damaged_archive_holds_nothing(tmp_path, how, why):
+    _one_archived_one_to_go(tmp_path)
+    _break(tmp_path / f"{FIRST}.tgz", how)
+    done, kept = obsarchive.archive_past(tmp_path, say=lambda _line: None)
+    _shared_is_still_there(tmp_path, SECOND)
+    assert done == [SECOND]
+    assert kept == [f"{FIRST}: {why}: {FIRST}.tgz; nothing is held in it"]
+    entry = obsarchive.entry_for(obsarchive.read_manifest(tmp_path), SECOND)
+    assert entry is not None and "held_in" not in _member(entry, "evidence/shared.bin")
+
+
+def test_an_archive_reported_bad_is_not_relied_on_in_the_same_run(tmp_path):
+    _one_archived_one_to_go(tmp_path)
+    # The first run's folder is back beside its archive, and the archive is cut short.
+    back = obsarchive.extract(tmp_path, FIRST, tmp_path / "back")
+    back.rename(tmp_path / FIRST)
+    _break(tmp_path / f"{FIRST}.tgz", "cut short")
+    done, kept = obsarchive.archive_past(tmp_path, say=lambda _line: None)
+    _shared_is_still_there(tmp_path, SECOND)
+    assert (done, kept) == ([SECOND], [f"{FIRST}: archive hash differs: {FIRST}.tgz"])
+
+
+def test_an_archive_that_fails_its_read_back_holds_nothing_for_the_next_one(tmp_path, monkeypatch):
+    _run(tmp_path, FIRST, "first\n")
+    _run(tmp_path, SECOND, "second\n")
+    _run(tmp_path, LATEST, "latest\n")
+    (tmp_path / "latest").symlink_to(LATEST)
+    real = obsarchive._describe
+
+    def changed_while_packing(rel: str, p: Path) -> dict:
+        # The first run's file is packed after its hash was taken, and differs by then.
+        out = real(rel, p)
+        if FIRST in p.parts and rel == "evidence/shared.bin":
+            p.write_bytes(b"changed between the hash and the packing\n")
+        return out
+
+    monkeypatch.setattr(obsarchive, "_describe", changed_while_packing)
+    done, kept = obsarchive.archive_past(tmp_path, say=lambda _line: None)
+    first = obsarchive.entry_for(obsarchive.read_manifest(tmp_path), FIRST)
+    assert first is not None  # its hash is right for its file: only reading it back shows it
+    assert first["sha256"] == hashlib.sha256((tmp_path / f"{FIRST}.tgz").read_bytes()).hexdigest()
+    _shared_is_still_there(tmp_path, SECOND)
+    assert done == [SECOND] and len(kept) == 1
+    assert kept[0].startswith(f"{FIRST}: differs: evidence/shared.bin")
+
+
+@pytest.mark.parametrize("how, why", [("gone", "archive missing"),
+                                      ("cut short", "archive hash differs")])
+def test_a_folder_is_kept_while_the_archive_its_members_are_in_is_not_sound(tmp_path, how, why):
+    _two_past_runs(tmp_path)
+    back = obsarchive.extract(tmp_path, SECOND, tmp_path / "back")
+    back.rename(tmp_path / SECOND)
+    _break(tmp_path / f"{FIRST}.tgz", how)
+    done, kept = obsarchive.archive_past(tmp_path, say=lambda _line: None)
+    _shared_is_still_there(tmp_path, SECOND)
+    assert done == []
+    assert kept == [f"{SECOND}: cmdb/items.csv is held in {FIRST}: {why}: {FIRST}.tgz"]
+
+
+def test_an_archive_is_read_back_again_once_its_file_has_changed(tmp_path, monkeypatch):
+    _two_past_runs(tmp_path)
+    back = obsarchive.extract(tmp_path, SECOND, tmp_path / "back")
+    back.rename(tmp_path / SECOND)
+    _run(tmp_path, A, "older still\n").rename(tmp_path / "2030-05-01T0000Z")
+    real = obsarchive.shutil.rmtree
+
+    def then_break(path: Path) -> None:
+        # The first archive was read back for the run just archived, and is damaged after.
+        real(path)
+        if path.name == "2030-05-01T0000Z":
+            _break(tmp_path / f"{FIRST}.tgz", "cut short")
+
+    monkeypatch.setattr(obsarchive.shutil, "rmtree", then_break)
+    done, kept = obsarchive.archive_past(tmp_path, say=lambda _line: None)
+    assert done == ["2030-05-01T0000Z"]
+    assert kept[0].startswith(f"{SECOND}: cmdb/items.csv is held in {FIRST}: archive hash differs")
+    _shared_is_still_there(tmp_path, SECOND)
+
+
+@pytest.mark.parametrize("how", ["cut short", "stale"])
+def test_repack_holds_nothing_in_a_damaged_archive(tmp_path, how):
+    _two_past_runs(tmp_path, store_once=False)
+    _break(tmp_path / f"{FIRST}.tgz", how)
+    before = (tmp_path / f"{SECOND}.tgz").read_bytes()
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    _shared_is_still_there(tmp_path, SECOND)
+    assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
+    assert done == []
+    assert stopped == [f"{FIRST}: archive hash differs: {FIRST}.tgz; nothing is held in it"]
+
+
+def test_repack_keeps_the_old_archive_when_a_holder_is_damaged_meanwhile(tmp_path):
+    _two_past_runs(tmp_path, store_once=False)
+    before = (tmp_path / f"{SECOND}.tgz").read_bytes()
+
+    def say(line: str) -> None:
+        # Said after the first archive was read back and before the second is rewritten.
+        if line.startswith(f"repacking {SECOND}"):
+            _break(tmp_path / f"{FIRST}.tgz", "cut short")
+
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=say)
+    assert done == [] and stopped == [
+        f"{SECOND}: not rewritten: {FIRST}: archive hash differs: {FIRST}.tgz"]
+    assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
+    _shared_is_still_there(tmp_path, SECOND)
+
+
+def test_repack_uses_the_next_archive_when_the_oldest_is_damaged(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {B: {"x.bin": X}, C: {"x.bin": X}}
+    _packed(root, A, {"x.bin": X})
+    _packed(root, B, files[B])
+    _packed(root, C, files[C])
+    _break(root / f"{A}.tgz", "empty")
+    done, stopped = obsarchive.repack(root, min_free=0, say=lambda _line: None)
+    assert done == [C] and stopped == [f"{A}: archive hash differs: {A}.tgz; nothing is held in it"]
+    assert _held_in(root, B, "x.bin") is None and _held_in(root, C, "x.bin") == B
+    _all_sound(root, files)
+
+
+def test_the_oldest_archive_holds_a_member_and_never_one_that_is_itself_held(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    _packed(root, B, {"x.bin": X})
+    _packed(root, A, {"x.bin": X, "y.bin": Y}, {_sha(Y): C})
+    _packed(root, C, {"x.bin": X, "y.bin": Y}, {_sha(X): A})
+    _packed(root, D, {"y.bin": Y})
+    index = obsarchive.stored_index(obsarchive.read_manifest(root))
+    assert index[_sha(X)] == A and index[_sha(Y)] == C
+
+
+def test_only_the_heaviest_tier_is_held_whatever_the_map_names(tmp_path):
+    obs = _run(tmp_path, SECOND, "second\n")
+    everything = {hashlib.sha256(p.read_bytes()).hexdigest(): FIRST
+                  for p in obs.rglob("*") if p.is_file()}
+    entry = obsarchive.archive(obs, everything)
+    assert {m["path"] for m in entry["members"] if "held_in" in m} == {
+        "cmdb/items.csv", "evidence/own.txt", "evidence/shared.bin"}
+
+
+def test_repack_leaves_a_light_file_with_a_heavy_files_bytes_stored(tmp_path):
+    for stamp in (FIRST, SECOND):
+        _run(tmp_path, stamp, f"{stamp}\n")
+        (tmp_path / stamp / "copy.bin").write_bytes(SHARED)
+    _run(tmp_path, LATEST, "latest\n")
+    (tmp_path / "latest").symlink_to(LATEST)
+    obsarchive.archive_past(tmp_path, say=lambda _line: None, store_once=False)
+    assert obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None) == ([SECOND], [])
+    second = obsarchive.entry_for(obsarchive.read_manifest(tmp_path), SECOND)
+    assert second is not None and "held_in" not in _member(second, "copy.bin")
+    assert _member(second, "evidence/shared.bin")["held_in"] == FIRST
+
+
+def test_bytes_held_under_several_paths_are_all_fetched(tmp_path):
+    root = tmp_path / "obs"
+    root.mkdir()
+    files = {B: {"x.bin": X, "again.bin": X, "more.bin": X}}
+    _packed(root, A, {"x.bin": X, "y.bin": Y})
+    _packed(root, B, files[B], {_sha(X): A})
+    _all_sound(root, files)
+
+
+def test_an_archive_that_lacks_a_listed_member_does_not_unpack(tmp_path):
+    _two_past_runs(tmp_path, store_once=False)
+    _break(tmp_path / f"{SECOND}.tgz", "stale")
+    with pytest.raises(ValueError, match=f"{SECOND}/evidence/shared.bin is not in {SECOND}.tgz"):
+        obsarchive.extract(tmp_path, SECOND, tmp_path / "full")
+
+
+def test_a_damaged_archive_is_left_out_of_a_listing_with_the_reason(tmp_path):
+    _two_past_runs(tmp_path)
+    # Cut before its first member ends: cut later, the lightest members still unpack.
+    path = tmp_path / f"{FIRST}.tgz"
+    path.write_bytes(path.read_bytes()[:60])
+    with pytest.warns(UserWarning, match=f"archived observation {FIRST} is left out: "):
+        assert [p.name for p in obsarchive.observations(tmp_path)] == [SECOND, LATEST]
+
+
+def _undamaged(root: Path) -> None:
+    """Both runs unpack in full, and no part-written or set-aside file is left."""
+    for stamp in (FIRST, SECOND):
+        out = obsarchive.extract(root, stamp, root / "out")
+        assert (out / "evidence" / "shared.bin").read_bytes() == SHARED
+    assert [p.name for p in root.iterdir() if ".tgz." in p.name or p.name.endswith(".part")] == []
+
+
+def test_repack_puts_the_old_archive_back_when_the_manifest_cannot_be_written(tmp_path, monkeypatch):
+    _two_past_runs(tmp_path, store_once=False)
+    before = (tmp_path / f"{SECOND}.tgz").read_bytes()
+
+    def full(_root: Path, _manifest: dict) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(obsarchive, "write_manifest", full)
+        done, stopped = obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    assert done == [] and "the old one is back" in stopped[0]
+    assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
+    _undamaged(tmp_path)
+    assert obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None) == ([SECOND], [])
+    _undamaged(tmp_path)
+
+
+def test_repack_does_not_start_on_a_manifest_it_could_not_write(tmp_path):
+    _two_past_runs(tmp_path, store_once=False)
+    path = tmp_path / obsarchive.MANIFEST
+    manifest = json.loads(path.read_text())
+    manifest["archives"][0]["members"][0]["note"] = "a key the shape check does not allow"
+    path.write_text(json.dumps(manifest))
+    before = (tmp_path / f"{SECOND}.tgz").read_bytes()
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    assert done == [] and stopped[0].startswith(f"{obsarchive.MANIFEST}: {FIRST}/")
+    assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
+    _undamaged(tmp_path)
+
+
+@pytest.mark.parametrize("cut_at", [1, 2, 3])
+def test_repack_resumes_after_being_cut_off_inside_the_swap(tmp_path, monkeypatch, cut_at):
+    _two_past_runs(tmp_path, store_once=False)
+    real, calls = os.replace, []
+
+    def cut_off(src: object, dst: object) -> None:
+        # The swap is three renames: the old archive aside, the new one in, the manifest.
+        calls.append(dst)
+        if len(calls) == cut_at + 1:
+            raise KeyboardInterrupt
+        real(src, dst)  # type: ignore[arg-type]
+        if cut_at == 3 and len(calls) == 3:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(obsarchive.os, "replace", cut_off)
+        with pytest.raises(KeyboardInterrupt):
+            obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    assert (tmp_path / f"{SECOND}.tgz.pre-repack").is_file()
+    said: list[str] = []
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=said.append)
+    assert stopped == [] and done == ([] if cut_at == 3 else [SECOND])
+    assert "left by a run that was cut off" in said[0]
+    _undamaged(tmp_path)
+
+
+def test_repack_names_a_set_aside_archive_it_cannot_place(tmp_path):
+    _two_past_runs(tmp_path, store_once=False)
+    (tmp_path / f"{SECOND}.tgz").write_bytes(b"neither\n")
+    (tmp_path / f"{SECOND}.tgz.pre-repack").write_bytes(b"nor\n")
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    assert done == [] and stopped[0].startswith(f"{SECOND}: {SECOND}.tgz.pre-repack was left by")
+    assert (tmp_path / f"{SECOND}.tgz.pre-repack").read_bytes() == b"nor\n"
+
+
+def test_repack_reads_the_new_archive_back_before_the_swap(tmp_path, monkeypatch):
+    _two_past_runs(tmp_path, store_once=False)
+    before = (tmp_path / f"{SECOND}.tgz").read_bytes()
+    real = obsarchive.tarfile.TarFile.addfile
+
+    def drops_one(self: tarfile.TarFile, info: tarfile.TarInfo, fileobj: object = None) -> None:
+        if fileobj is not None and info.name.endswith("own.txt"):
+            while fileobj.read(1 << 16):  # type: ignore[attr-defined]
+                pass
+            return
+        real(self, info, fileobj)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(obsarchive.tarfile.TarFile, "addfile", drops_one)
+    done, stopped = obsarchive.repack(tmp_path, min_free=0, say=lambda _line: None)
+    assert done == [] and stopped == [f"{SECOND}: the new archive failed its read-back: "
+                                      "not in the archive: evidence/own.txt"]
+    assert (tmp_path / f"{SECOND}.tgz").read_bytes() == before
