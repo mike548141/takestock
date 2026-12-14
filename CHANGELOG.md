@@ -370,10 +370,15 @@ command line or a file format, and its entry says how.
   damaged, stale or failed its own check holds nothing, and is named with the
   reason beside the folders kept. It removes a folder only when the folder's
   own archive and every archive its held members are in have been read back in
-  that run and are whole. `archive_past` keeps a folder that differs from an archive
-  other archives hold members in, rather than rewriting it, and
-  `held_by(manifest, stamp)` names those archives, since removing a
-  holder's archive loses the members held in it.
+  that run and are whole. An archive that is a link to another file can be
+  read, and neither `archive_past` nor `repack` holds or removes anything on
+  the strength of it, since the file it points at may be written over. Nor
+  does `repack` put a set-aside `.pre-repack` file over an archive that is
+  already the one the manifest names, unless that archive is a link and the
+  set-aside file is the archive itself. `archive_past` keeps a folder that
+  differs from an archive other archives hold members in, rather than
+  rewriting it, and `held_by(manifest, stamp)` names those archives, since
+  removing a holder's archive loses the members held in it.
 - **`obsarchive.repack(root, min_free=...)`** rewrites archives written
   without store-once, oldest first, so each heavy file an earlier archive on
   this machine stores is held there, unless another archive holds that
@@ -1417,8 +1422,9 @@ command line or a file format, and its entry says how.
   hash differs. `archive_matches` reports an archive it cannot read, instead
   of raising, and a member that is in the archive twice or is of another type
   than the manifest lists. `observations()` leaves out an archive whose
-  lightest files do not unpack, with a warning that names it and says why; before, it said
-  nothing, or for an archive cut short stopped the whole listing.
+  lightest files do not unpack, with a warning that names it and says why;
+  before, it said nothing, or for an archive cut short stopped the whole
+  listing.
 
 ### Security
 
@@ -1431,11 +1437,12 @@ command line or a file format, and its entry says how.
   file it pointed at. Now `check_shape`, and every function that unpacks,
   refuse an observation that is not a time stamp, a member path that is not a
   plain relative one or is listed twice, an archive not named after its
-  observation (`<observation>.tgz`, as `archive` always names it), and a member held in another archive from outside `evidence/` and
-  `cmdb/`. Among the members it is asked to unpack, `extract` refuses one the
-  manifest does not list there, or lists as another type or with another link
-  target; it writes nothing through a link, and gives a member fetched from
-  another archive its name only once its hash has matched. A symbolic link the
+  observation (`<observation>.tgz`, as `archive` always names it), and a
+  member held in another archive from outside `evidence/` and `cmdb/`. Among
+  the members it is asked to unpack, `extract` refuses one the manifest does
+  not list there, or lists as another type or with another link target; it
+  writes nothing through a link, and gives a member fetched from another
+  archive its name only once its hash has matched. A symbolic link the
   manifest does list is still unpacked as it stands, so a program that opens
   it follows it. `archive_past` and `repack` do nothing while the manifest
   fails `check_shape`. `observations()` raises `ValueError` when `.unpacked`

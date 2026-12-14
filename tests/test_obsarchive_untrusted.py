@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import tarfile
 from pathlib import Path
 
@@ -252,6 +253,77 @@ def test_an_archive_is_never_another_observations(supplied):
     done, kept = obsarchive.archive_past(supplied.root, say=lambda _line: None)
     assert (supplied.root / TAKER / "evidence" / "mine.bin").read_bytes() == mine
     assert done == [] and f"{HOLDER}: archive is not named {HOLDER}.tgz" in kept[0]
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_nothing_rests_on_an_archive_that_is_a_link(supplied, own):
+    """The file it points at is the later run's archive, which archiving that run writes over."""
+    mine, later = b"only here\n", "2030-07-01T0000Z"
+    for stamp, data in ((TAKER, mine), (later, BOM)):
+        (supplied.root / stamp / "evidence").mkdir(parents=True)
+        (supplied.root / stamp / "evidence" / "mine.bin").write_bytes(data)
+    (supplied.root / "2030-07-02T0000Z").mkdir()
+    (supplied.root / "latest").symlink_to("2030-07-02T0000Z")
+    linked = supplied.root / f"{TAKER if own else HOLDER}.tgz"
+    supplied.archive(linked.stem, [_file("evidence/mine.bin", mine)],
+                     [(f"{linked.stem}/evidence/mine.bin", {"data": mine})])
+    linked.rename(supplied.root / f"{later}.tgz")
+    linked.symlink_to(f"{later}.tgz")
+    obsarchive.extract(supplied.root, linked.stem, supplied.root / "read")   # reading it is allowed
+    _done, kept = obsarchive.archive_past(supplied.root, say=lambda _line: None)
+    assert any(f"{linked.name} is a link to another file" in k for k in kept)
+    if (supplied.root / TAKER).exists():
+        assert (supplied.root / TAKER / "evidence" / "mine.bin").read_bytes() == mine
+    else:
+        obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+
+
+def test_repack_holds_nothing_in_an_archive_that_is_a_link(supplied):
+    for stamp in (HOLDER, TAKER):
+        supplied.archive(stamp, [_file("evidence/x.bin", PLANTED)],
+                         [(f"{stamp}/evidence/x.bin", {"data": PLANTED})])
+    (supplied.root / f"{HOLDER}.tgz").rename(supplied.root / "elsewhere.tgz")
+    (supplied.root / f"{HOLDER}.tgz").symlink_to("elsewhere.tgz")
+    done, stopped = obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None)
+    assert done == [] and "is a link to another file; nothing is held in it" in stopped[0]
+
+
+@pytest.mark.parametrize("points_at", [f"{TAKER}.tgz", "elsewhere.tgz"])
+def test_a_sound_archive_is_never_replaced_by_a_set_aside_file(supplied, points_at):
+    """One left beside it can be a link: to the archive itself, or to a file that will change."""
+    supplied.archive(TAKER, [_file("evidence/x.bin", PLANTED)],
+                     [(f"{TAKER}/evidence/x.bin", {"data": PLANTED})])
+    archive = supplied.root / f"{TAKER}.tgz"
+    shutil.copy(archive, supplied.root / "elsewhere.tgz")
+    aside = supplied.root / f"{TAKER}.tgz.pre-repack"
+    aside.symlink_to(points_at)
+    assert obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None) == ([], [])
+    assert archive.is_file() and not archive.is_symlink() and not aside.is_symlink()
+    obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+
+
+def test_a_linked_archive_that_reads_is_never_replaced_by_a_set_aside_link(supplied):
+    supplied.archive(TAKER, [_file("evidence/x.bin", PLANTED)],
+                     [(f"{TAKER}/evidence/x.bin", {"data": PLANTED})])
+    archive = supplied.root / f"{TAKER}.tgz"
+    archive.rename(supplied.root / "elsewhere.tgz")
+    archive.symlink_to("elsewhere.tgz")
+    (supplied.root / f"{TAKER}.tgz.pre-repack").symlink_to(archive.name)
+    done, stopped = obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None)
+    assert done == [] and "is a link to another file; not touched" in stopped[0]
+    obsarchive.extract(supplied.root, TAKER, supplied.root / "full")
+
+
+def test_a_set_aside_file_is_kept_while_the_new_archives_holder_is_not_sound(supplied):
+    supplied.archive(HOLDER, [_file("evidence/x.bin", PLANTED)],
+                     [(f"{HOLDER}/evidence/x.bin", {"data": PLANTED})])
+    supplied.archive(TAKER, [_file("evidence/x.bin", PLANTED, held_in=HOLDER)], [])
+    (supplied.root / f"{HOLDER}.tgz").write_bytes(b"damaged")
+    aside = supplied.root / f"{TAKER}.tgz.pre-repack"
+    aside.write_bytes(b"the old archive")
+    done, stopped = obsarchive.repack(supplied.root, min_free=0, say=lambda _line: None)
+    assert done == [] and aside.is_file()
+    assert f"may hold what {TAKER}.tgz no longer can: evidence/x.bin is held in" in stopped[0]
 
 
 def test_an_archive_is_never_one_repack_would_remove(supplied):

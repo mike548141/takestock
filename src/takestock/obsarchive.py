@@ -546,13 +546,24 @@ class _ReadBacks:
             self._found[key] = _file_problems(path, entry)
         return self._found[key]
 
+    def lasting(self, entry: dict, path: Path | None = None) -> list[str]:
+        """:meth:`file`, for an archive something will rest on after this run.
+
+        A link is not one: the file it points at is another's to rewrite.
+        """
+        path = path or archive_file(self.root, entry)
+        if path is not None and path.is_symlink():
+            return [f"{entry['archive']} is a link to another file"]
+        return self.file(entry, path)
+
     def whole(self, manifest: dict, entry: dict, path: Path | None = None) -> list[str]:
         """Why an observation could not be unpacked in full from this machine's archives.
 
         Its own archive file is read back, its held members are looked for in
         their holders' entries, and each holder's archive file is read back.
+        None of those files may be a link.
         """
-        problems = self.file(entry, path) + _held_problems(manifest, entry)
+        problems = self.lasting(entry, path) + _held_problems(manifest, entry)
         first: dict[str, str] = {}
         for m in entry["members"]:
             if "held_in" in m:
@@ -560,7 +571,7 @@ class _ReadBacks:
         for holder, rel in sorted(first.items()):
             theirs = entry_for(manifest, holder)
             if theirs is not None:
-                problems += [f"{rel} is held in {holder}: {p}" for p in self.file(theirs)[:1]]
+                problems += [f"{rel} is held in {holder}: {p}" for p in self.lasting(theirs)[:1]]
         return problems
 
 
@@ -849,10 +860,11 @@ def archive_past(root: Path, *, dry_run: bool = False,
     With ``store_once`` (the default), a heavy member whose bytes another
     archive on this machine already stores is held there rather than stored
     again. Every archive that stores heavy members is read back first, once
-    a run; one that does not hold what its entry lists is named in the second
-    list, and nothing is held in it. A folder is removed only when its own
-    archive, and every archive its held members are in, has been read back in
-    this run and holds them.
+    a run; one that does not hold what its entry lists, or is a link to
+    another file (which may be written over), is named in the second list, and
+    nothing is held in it. A folder is removed only when its own archive, and
+    every archive its held members are in, has been read back in this run,
+    holds them and is no link.
 
     A folder that differs from an archive other archives hold members in is
     kept, and that archive is not rewritten, because rewriting it could drop
@@ -894,7 +906,7 @@ def archive_past(root: Path, *, dry_run: bool = False,
         done.append(obs.name)
     for stamp in sorted(unsound):
         entry = entry_for(manifest, stamp)  # it may have been archived again since
-        why = checks.file(entry)[:1] if entry else []
+        why = checks.lasting(entry)[:1] if entry else []
         if why and not any(line.startswith(f"{stamp}: {why[0]}") for line in kept):
             kept.append(f"{stamp}: {why[0]}; nothing is held in it")
     return done, kept
@@ -910,7 +922,7 @@ def _sound_index(manifest: dict, checks: _ReadBacks, unsound: set[str], *,
     for a in manifest["archives"]:
         if a["observation"] == skip or not _stored_heavy(a) or archive_file(checks.root, a) is None:
             continue
-        if checks.file(a):
+        if checks.lasting(a):
             unsound.add(a["observation"])
         else:
             sound.append(a)
@@ -953,7 +965,8 @@ def repack(root: Path, *, min_free: int,
     rewrite that would leave any archive's held member without its holder
     fails its check.
 
-    An earlier archive that fails its read-back is named in the second list,
+    An earlier archive that fails its read-back, or is a link to another file
+    (which may be written over), is named in the second list,
     nothing is held in it, and the run goes on with the next archive that
     stores the same bytes, if there is one.
 
@@ -969,9 +982,11 @@ def repack(root: Path, *, min_free: int,
     :func:`check_shape` stops the run before it starts.
 
     A run cut off while it was swapping the new file in leaves the old one as
-    ``<name>.pre-repack``. The next run puts it back when it is the archive
-    the manifest names, removes it when the new archive is named and reads
-    back whole, and otherwise stops and names it.
+    ``<name>.pre-repack``. The next run removes it when the archive in place
+    is a real file, is the one the manifest names and can be unpacked in full.
+    It puts it back when it is the archive the manifest names and the one in
+    place is not, or is only a link while it is a real file. Otherwise it
+    stops and names it.
     """
     manifest = read_manifest(root)
     refused = check_shape(manifest)
@@ -990,7 +1005,7 @@ def repack(root: Path, *, min_free: int,
     def holder_of(sha: str) -> str | None:
         for stamp in stored.get(sha, []):
             theirs = entry_for(manifest, stamp)
-            problems = checks.file(theirs) if theirs else []
+            problems = checks.lasting(theirs) if theirs else []
             if theirs and not problems:
                 return stamp
             if problems and stamp not in unsound:
@@ -1062,7 +1077,7 @@ def repack(root: Path, *, min_free: int,
         # A holder that has changed or gone since it was read back is caught
         # here, while the old archive is still in place.
         problems = [f"{a['observation']}: {p}" for a in manifest["archives"]
-                    if a["observation"] in moves.values() for p in checks.file(a)]
+                    if a["observation"] in moves.values() for p in checks.lasting(a)]
         if problems:
             tmp.unlink(missing_ok=True)
             stopped.append(f"{stamp}: not rewritten: {problems[0]}")
@@ -1108,12 +1123,20 @@ def _finish_swaps(root: Path, manifest: dict, checks: _ReadBacks,
         before = root / f"{name}{_BEFORE}"
         if not _plain_name(name) or not before.is_file():
             continue
-        if not checks.file(entry, before):
-            os.replace(before, root / name)
-            say(f"{stamp}: put back {name} from {before.name}, left by a run that was cut off")
-        elif (root / name).is_file() and not checks.whole(manifest, entry, root / name):
+        # A link that reads as the archive gives way to the archive itself, never to another link.
+        there = root / name
+        replaceable = there.is_symlink() and not before.is_symlink()
+        placed = there.is_file() and not replaceable and not checks.file(entry, there)
+        problems = checks.whole(manifest, entry, there) if placed else []
+        if placed and not problems:
             before.unlink()
             say(f"{stamp}: removed {before.name}, left by a run that was cut off")
+        elif placed:
+            stopped.append(f"{stamp}: {before.name} was left by a run that was cut off, and may "
+                           f"hold what {name} no longer can: {problems[0]}; not touched")
+        elif not checks.file(entry, before):
+            os.replace(before, there)
+            say(f"{stamp}: put back {name} from {before.name}, left by a run that was cut off")
         else:
             stopped.append(f"{stamp}: {before.name} was left by a run that was cut off, and "
                            f"neither it nor {name} is the archive {MANIFEST} names; not touched")
