@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+import openpyxl  # type: ignore[import-untyped]
 import pytest
 from dnsfake import RESOLVERS, dig_text
 from entra_helpers import ctx
@@ -59,6 +60,8 @@ from takestock.readers import (
     falcon_zta,
     m365_bitlocker,
     oracle_tde,
+    prtg_sensors,
+    rvtools,
     vmware,
     vsphere_lists,
 )
@@ -82,6 +85,13 @@ OWN_CHECK: dict[str, str] = {
 #: damaged further down.
 BUILT_IN = {"netdev": netdev, "winrm_config": winrm_config,
             "software_inventory": software_inventory, "dns_zones": dns_zones}
+
+#: takestock modules outside ``readers/`` that a reader imports and that open a file, and why.
+OPENED_ELSEWHERE: dict[str, str] = {
+    "config": "takestock's own tables, and the target profile",
+    "flows": "a register in JSON or in a page; one in CSV is read through _table (test_flows.py)",
+    "model": "results it writes",
+}
 
 #: Calls that open or parse a file, by the name called.
 OPENS = frozenset({"open", "read_text", "read_bytes", "DictReader", "reader", "ZipFile",
@@ -134,6 +144,29 @@ def test_the_shared_helpers_open_no_file_unchecked():
     for path in READERS.glob("_*.py"):
         if path.name not in ("_table.py", "__init__.py"):
             assert not unchecked_calls(path.read_text(encoding="utf-8")), path.name
+
+
+def test_each_label_named_is_one_a_case_holds():
+    for reader, name, field in CHANGES_A_LABEL:
+        assert CASES[reader].files[name].row[field]
+
+
+def helpers(source: str) -> set[str]:
+    """The takestock modules outside ``readers/`` that a module in it imports."""
+    out = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.level == 2:
+            names = [a.name for a in node.names]
+            out |= {f"{node.module}.{n}" for n in names} | {node.module} if node.module else set(names)
+    return {m for m in out if (READERS.parent / (m.replace(".", "/") + ".py")).exists()}
+
+
+def test_a_file_opened_by_a_module_a_reader_imports_is_seen():
+    found = {m for path in READERS.glob("*.py") for m in helpers(path.read_text(encoding="utf-8"))}
+    opens = {m for m in found if unchecked_calls(
+        (READERS.parent / (m.replace(".", "/") + ".py")).read_text(encoding="utf-8"))}
+    assert {"flows", "config", "collectors.software_inventory"} <= found
+    assert opens == set(OPENED_ELSEWHERE), "check the file with _table, or name the module and why"
 
 
 @pytest.mark.parametrize("call", [
@@ -540,9 +573,10 @@ def _write(path: Path, rows: list[list[str]]) -> None:
         csv.writer(fh).writerows(rows)
 
 
-def run(tmp_path: Path, case: Case, damaged: str = "",
-        damage: Callable[[Path, list[list[str]]], None] = _write) -> list[coverage.Gap]:
-    """The reader's gaps over its export, with ``damage`` writing the file ``damaged``."""
+def outcome(tmp_path: Path, case: Case, damaged: str = "",
+            damage: Callable[[Path, list[list[str]]], None] = _write,
+            ) -> tuple[list[str], list[coverage.Gap]]:
+    """What the reader writes and its gaps, with ``damage`` writing the file ``damaged``."""
     settings: dict[str, Any] = {k: v for k, v in case.settings.items()}
     given: Path | None = None
     if case.given:
@@ -565,11 +599,18 @@ def run(tmp_path: Path, case: Case, damaged: str = "",
                 place = place[key]
             place[last] = str(path)
     if case.collect:
-        return list(case.collect(settings, tmp_path)[1])
+        records, gaps = case.collect(settings, tmp_path)[:2]
+        return [repr(r) for r in records], list(gaps)
     context = dataclasses.replace(CONTEXT, plugin=case.module.PLUGIN, input=given,
                                   settings=settings)
     out = case.module.PLUGIN.step(context)
-    return list(out.gaps)
+    return [*(repr(r) for r in out.records), repr(out.annotations)], list(out.gaps)
+
+
+def run(tmp_path: Path, case: Case, damaged: str = "",
+        damage: Callable[[Path, list[list[str]]], None] = _write) -> list[coverage.Gap]:
+    """The reader's gaps over its export, with ``damage`` writing the file ``damaged``."""
+    return outcome(tmp_path, case, damaged, damage)[1]
 
 
 def _new(tmp_path: Path, case: Case, name: str,
@@ -613,11 +654,93 @@ def test_a_missing_column_is_one_gap_that_names_it(tmp_path, case, name):
         assert new[0].impact and new[0].harvest
 
 
+#: Columns whose loss alone changes a row and gives no gap, and why none is owed. Nothing is
+#: counted, matched or graded by any of them.
+CHANGES_A_LABEL: dict[tuple[str, str, str], str] = {
+    ("falcon_windows_os_security", "machines", "mac"): "the scope row lists the columns not read",
+    ("entra_workload_signins", "service_principals", "Service principal name"):
+        "the row is named by the application, which is the other column that will do",
+    ("commvault", "copies", "storage_policy"): "the row is named by the pool",
+    ("commvault", "copies", "storage_pool"): "the row is named by the policy",
+    ("commvault", "copies", "copy_name"): "the row is named by the policy alone",
+    ("oracle_tde", "databases", "db_unique_name"): "the row is named by the other name",
+    ("oracle_tde", "databases", "db_name"): "the row is named by the other name",
+    ("vmware", "machines", "key_provider"): "the row says the provider is not recorded",
+    ("exo_client_access", "mailboxes", "Cmdlet"): "the scope row says the command is unrecorded",
+    ("netdev", "devices", "device_class"): "the row is flagged device-class-unstated",
+    ("winrm_config", "export", "host_id"): "the row is joined by the host's name",
+}
+
+
+@pytest.mark.parametrize(("case", "name"), FILES)
+def test_a_column_read_beside_another_is_missed_only_where_it_changes_nothing(tmp_path, case, name):
+    """One of several that will do, or one the reader reports itself: renamed alone, it gives the
+    rows it gave before, or a gap."""
+    spec = case.module.READS[name]
+    reader = case.module.__name__.rpartition(".")[2]
+    file = case.files[name]
+    rows, gaps = outcome(tmp_path, case)
+    for field in dict.fromkeys([*(f for g in spec.needed if not isinstance(g, str) for f in g),
+                                *spec.also]):
+        if (reader, name, field) in CHANGES_A_LABEL or not (file.row.get(field) and field in file.heads):
+            continue
+        got, said = outcome(tmp_path, case, name, _renamed(_first(file.heads[field])))
+        new = {str(g) for g in said} - {str(g) for g in gaps}
+        assert got == rows or len(new) == 1, (field, new)
+
+
+@pytest.mark.parametrize(("case", "name"), FILES)
+def test_a_needed_column_blank_after_the_first_row_is_counted_and_said(tmp_path, case, name):
+    spec = case.module.READS[name]
+    for group in spec.needed:
+        if group in spec.may_be_blank or group in spec.keys or group in spec.counts:
+            continue
+        heads = _heads(case, name, group)
+
+        def damage(path: Path, rows: list[list[str]], heads: list[str] = heads) -> None:
+            blank = {rows[0].index(h) for h in heads}
+            _write(path, [*rows[:2], *(["" if i in blank else c for i, c in enumerate(r)]
+                                       for r in rows[2:])])
+
+        left = case.files[name].rows - 1
+        new = [g for g in _new(tmp_path, case, name, damage)
+               if f"{name}.csv" in g or group in spec.says_blank]
+        assert len(new) == 1, (group, new)
+        if group not in spec.says_blank:
+            assert f"{left} row{'s have' if left > 1 else ' has'} nothing under {heads[0]}" in new[0]
+
+
 @pytest.mark.parametrize(("case", "name"), FILES)
 def test_a_file_with_no_heading_known_is_one_gap_that_repeats_none_of_it(tmp_path, case, name):
     new = _new(tmp_path, case, name, _renamed())
     assert len(new) == 1, new
     assert "none of its headings" in new[0] and "renamed" not in new[0]
+
+
+def _workbook(path: Path, rows: list[list[str]]) -> None:
+    book = openpyxl.Workbook()
+    book.active.title = "vInfo"
+    for row in rows:
+        book.active.append(row)
+    book.save(path)
+
+
+#: ``openshift_export`` is not here: it gives the first line it could not read, to find it by.
+@pytest.mark.parametrize(("module", "key", "write"), [
+    (falcon_zta, "", _write), (prtg_sensors, "", _write), (prtg_sensors, "readings", _write),
+    (prtg_sensors, "devices", _write), (rvtools, "", _workbook)])
+def test_a_reader_that_checks_its_own_table_repeats_none_of_a_first_row_of_data(
+        tmp_path, module, key, write):
+    path = tmp_path / ("given.xlsx" if write is _workbook else "given.csv")
+    write(path, [["77", "private note", "ok"], ["78", "private note", "ok"]])
+    main = path
+    if key:
+        main = tmp_path / "sensors.csv"
+        _write(main, [["ID", "Type", "Status", "Parent ID"], ["1", "Ping", "3", "2"]])
+    out = module.PLUGIN.step(dataclasses.replace(
+        CONTEXT, plugin=module.PLUGIN, input=main, settings={key: str(path)} if key else {}))
+    said = [g for g in out.gaps if path.name in g]
+    assert said and not any("private" in g or "77" in g for g in out.gaps), said
 
 
 def _absent(path: Path, rows: list[list[str]]) -> None:
@@ -646,6 +769,16 @@ def _last_row_cut(path: Path, rows: list[list[str]]) -> None:
     _write(path, [*rows[:-1], rows[-1][:1]])
 
 
+def _last_cell_cut(path: Path, rows: list[list[str]]) -> None:
+    _write(path, [*rows[:-1], rows[-1][:-1]])
+
+
+def _cut_past_every_column(path: Path, rows: list[list[str]]) -> None:
+    """In a column no reader reads, after all those it does."""
+    _write(path, [[*rows[0], "Comment", "Updated"], *([*r, "y", "z"] for r in rows[1:-1]),
+                  [*rows[-1], "y"]])
+
+
 def _row_cut(path: Path, rows: list[list[str]]) -> None:
     _write(path, [rows[0], [*rows[1], "", "extra"], *rows[2:]])
 
@@ -657,7 +790,7 @@ def _open_quote(path: Path, rows: list[list[str]]) -> None:
 
 
 @pytest.mark.parametrize("damage", [_absent, _empty, _utf16, _not_text, _headings_only, _last_row_cut,
-                                    _row_cut, _open_quote])
+                                    _last_cell_cut, _cut_past_every_column, _row_cut, _open_quote])
 @pytest.mark.parametrize(("case", "name"), FILES)
 def test_a_damaged_file_is_one_gap_that_names_it(tmp_path, case, name, damage):
     if damage is _headings_only and case.module.READS[name].empty_is_an_answer:
@@ -668,6 +801,8 @@ def test_a_damaged_file_is_one_gap_that_names_it(tmp_path, case, name, damage):
     new = _new(tmp_path, case, name, damage)
     assert len(new) == 1, new
     assert ((damage is _absent and case.files[name].absent) or f"{name}.csv") in new[0]
+    if damage in (_last_row_cut, _last_cell_cut, _cut_past_every_column, _open_quote):
+        assert "stops short" in new[0]
 
 
 @pytest.mark.parametrize(("case", "name"), FILES)

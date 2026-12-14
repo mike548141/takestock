@@ -16,14 +16,31 @@ large to hold. Both return a :class:`Reading`:
   UTF-8, it has no rows, or a needed column is missing or holds nothing that
   can be read in any row. There are then no rows, and the reader files a gap.
 * ``gaps()`` gives what was not read of a file that was: one gap when it may
-  stop short, one for the rows and cells left out, and one for the optional
-  columns it lacks. A whole file gives none.
+  stop short, one for the rows and cells left out or blank, and one for the
+  optional columns it lacks.
 
 A row is left out when it lacks a cell of a needed column, has more values
 than there are headings, or has a blank cell in a ``keys`` column. Rows with
 no value at all are ignored and not counted: they hold nothing to lose. A
 count that cannot be read adds nothing to a total (:func:`count`), and the gap
-says how many were left out.
+says how many were left out. A row with nothing under another needed column is
+kept, and the gap says how many there were.
+
+The last row with a value in it is taken as cut, and left out, when it has
+fewer cells than the heading row and than every row before it, or lacks a cell
+of a needed column. Where no row reaches the last heading, the longest stands
+for the heading row. Some writers drop the blanks that end a row. So where an
+earlier row is as short as the last, the last is kept, and where one is longer
+the gap says that the file may stop there. A whole file from such a writer
+whose last row is the shortest is taken as cut and loses that row: the two
+cannot be told apart, and the gap says why the row was left out.
+
+**No gap means that nothing was found wrong, not that the file is whole.** A
+file that ends at the end of a row, on a count that is no limit its
+declaration knows, looks like a whole one. So does one cut inside the last
+cell of a row, unless the cell is quoted, and one where no row reaches the
+last heading, cut where its last row has as many cells as the longest. Only a
+total from the source can show that rows are missing.
 """
 
 from __future__ import annotations
@@ -46,6 +63,8 @@ _NUMBER = re.compile(r"\d+|\d{1,3}(?:,\d{3})+")
 BLANK = frozenset({"", "--"})
 #: How many of a file's own headings a gap lists.
 HEADINGS_SHOWN = 12
+#: How much of each, since a first row taken for headings may hold data.
+HEADING_LENGTH = 40
 #: Handed to the csv module after the file's last line. It comes back as a row of its own
 #: unless the file ended inside a quoted cell. It starts with a private-use character, so that no
 #: cell of a real export ends with it.
@@ -55,6 +74,12 @@ END = "\ue000end of file"
 def heading(name: str) -> str:
     """A column heading in the form lookups use: lower case, words joined by ``_``."""
     return _JOIN.sub("_", (name or "").strip().lower())
+
+
+def brief(name: str) -> str:
+    """A file's own heading as a gap repeats it: its first :data:`HEADING_LENGTH` characters."""
+    name = " ".join(name.split())
+    return name if len(name) <= HEADING_LENGTH else name[:HEADING_LENGTH].rstrip() + "..."
 
 
 def value(row: Mapping[str, str], *names: str) -> str:
@@ -125,9 +150,11 @@ class ReadSpec:
     * ``limits``: the row counts it may stop on, or :data:`NO_LIMIT_KNOWN`.
     * ``needed``: the fields without which the answer would be wrong, not
       merely thinner. Each needs a column, and a value that can be read in at
-      least one row.
+      least one row. Rows of a table where it is blank are counted and said.
     * ``may_be_blank``: the needed fields whose column must be there though
-      every cell in it may be blank.
+      every cell in it may be blank, because a blank is an answer.
+    * ``says_blank``: the needed fields whose blank cells the reader counts in a
+      gap or a row of its own.
     * ``keys``: the fields a row is about nothing without. A row with a blank
       one is left out and counted.
     * ``counts``: columns holding a number in every row.
@@ -156,6 +183,7 @@ class ReadSpec:
     limits: tuple[Limit, ...]
     needed: tuple[Fields, ...]
     may_be_blank: tuple[Fields, ...] = ()
+    says_blank: tuple[Fields, ...] = ()
     keys: tuple[Fields, ...] = ()
     counts: tuple[str, ...] = ()
     numbers: tuple[str, ...] = ()
@@ -223,9 +251,15 @@ class Reading:
         #: Rows kept although an optional column's cell is missing.
         self.padded = 0
         self.keyless: dict[str, int] = {}
+        #: Rows kept although nothing is under a needed column, by its headings.
+        self.blank: dict[str, int] = {}
         self.unreadable: dict[str, int] = {}
-        #: Why the file is known to stop part-way through a row, or "".
+        #: Why the file is taken to stop part-way through a row, or "".
         self.cut = ""
+        #: Why it may, where a whole file can look the same, or "".
+        self.may_be_cut = ""
+        #: The cells in a last line that holds only blank ones, or 0.
+        self._blank_end = 0
         #: What the file calls a field: a JSON export has properties, not columns.
         self.part = "column"
         if spec.dates and date is None:
@@ -284,7 +318,7 @@ class Reading:
         # With no heading recognised, the first row may be data, which a gap must not repeat.
         if not any(self._columns.values()):
             return ", and none of its headings is one the reader knows"
-        own = [h.strip() for h in self.header if h.strip()]
+        own = [brief(h) for h in self.header if h.strip()]
         more = len(own) - HEADINGS_SHOWN
         return (f" (it has {', '.join(own[:HEADINGS_SHOWN])}"
                 + (f" and {more:,} more" if more > 0 else "") + ")")
@@ -331,6 +365,28 @@ class Reading:
         finally:
             csv.field_size_limit(old)
 
+    def _held(self, reader: Any) -> Iterator[tuple[list[str], bool]]:
+        """Each row with a value in it, and whether the file ends with that row."""
+        waiting: list[str] | None = None
+        line, opened = reader.line_num, False
+        for raw in reader:
+            first, line = line + 1, reader.line_num
+            if raw and raw[-1].endswith(END):
+                if raw != [END]:
+                    opened = True
+                    self.cut = (f"a quoted cell that opens in the row at line {first:,} is never "
+                                "closed, so nothing from there on was read")
+                break
+            if any(c.strip() for c in raw):
+                if waiting is not None:
+                    yield waiting, False
+                waiting, self._blank_end = raw, 0
+            elif raw:
+                self._blank_end = len(raw)
+        if waiting is not None:
+            yield waiting, not opened
+        self.held += opened
+
     def _read(self, reader: Any) -> Iterator[dict[str, str]]:
         next(reader, None)
         spec, width = self.spec, len(self.header)
@@ -346,21 +402,26 @@ class Reading:
         checked = [f for f in (*spec.counts, *spec.numbers, *spec.dates, *spec.forms)
                    if self.has(f)]
         unseen = [g for g in spec.needed if g not in spec.may_be_blank]
-        short_last = False
-        line = reader.line_num
-        for raw in reader:
-            first, line = line + 1, reader.line_num
-            if raw and raw[-1].endswith(END):
-                if raw != [END]:
-                    self.held += 1
-                    self.cut = (f"a quoted cell that opens in the row at line {first:,} is never "
-                                "closed, so nothing from there on was read")
-                break
-            if not any(c.strip() for c in raw):
-                continue
+        # A blank key leaves the row out and a blank count is one that cannot be read, so both are
+        # said already.
+        filled = [g for g in unseen if g not in (*spec.keys, *spec.says_blank)
+                  and not all(f in spec.counts for f in _group(g))]
+        full = max((i for i, h in enumerate(self.header) if h.strip()), default=-1) + 1
+        longest, shortest = 0, full
+        for raw, last in self._held(reader):
             self.held += 1
-            short_last = len(raw) <= reach
-            if short_last or any(c.strip() for c in raw[width:]):
+            cells = len(raw)
+            if last and (cells <= reach or cells < min(shortest, longest or full)):
+                self.cut = ("its last row " + (
+                    "ends before a column the reader needs" if cells <= reach else
+                    f"has fewer cells than the {'longest row' if 0 < longest < full else 'headings'}")
+                    + ", so it was taken as cut part-way and left out")
+                break
+            if last and cells < min(full, longest):
+                self.may_be_cut = ("its last row has fewer cells than others, which is how a cut "
+                                   "file ends, and also a whole one whose last cells are blank")
+            longest, shortest = max(longest, cells), min(shortest, cells)
+            if cells <= reach or any(c.strip() for c in raw[width:]):
                 self.misshapen += 1
                 continue
             blank = next((g for g in spec.keys
@@ -369,19 +430,23 @@ class Reading:
                 shown = self._heads(blank)
                 self.keyless[shown] = self.keyless.get(shown, 0) + 1
                 continue
-            if len(raw) <= named:
+            if cells <= named:
                 self.padded += 1
             for f in checked:
                 if not self._readable(f, self._cell(raw, f)):
                     self.unreadable[f] = self.unreadable.get(f, 0) + 1
+            for g in filled:
+                if not any(self._cell(raw, f) for f in _group(g)):
+                    shown = self._heads(g)
+                    self.blank[shown] = self.blank.get(shown, 0) + 1
             if unseen:
                 unseen = [g for g in unseen if not any(
                     (text := self._cell(raw, f)) and self._readable(f, text) for f in _group(g))]
             self.given += 1
-            yield {k: raw[i].strip() if i < len(raw) else "" for k, i in keep.items()}
-        if short_last and not self.cut:
-            self.misshapen -= 1
-            self.cut = "its last row stops part-way and was left out"
+            yield {k: raw[i].strip() if i < cells else "" for k, i in keep.items()}
+        if 1 < self._blank_end < min(full, longest or full):
+            self.may_be_cut = ("its last line holds only blank cells, and fewer than a row has, so "
+                               "it may be the start of a row")
         self._finish(unseen)
 
     def _finish(self, unseen: list[Fields]) -> None:
@@ -390,11 +455,13 @@ class Reading:
             if not self.spec.empty_is_an_answer:
                 self.problem = (f"{name} holds no rows under its headings, so either nothing "
                                 "matched or the export failed, and the file does not say which")
-        elif unseen:
+        elif self.cut and self.held == 1:
+            self.problem = f"nothing was read of {name}: {self.cut}"
+        elif unseen or not self.given:
             self.problem = (f"no row of {name} has a value that can be read under "
-                            f"{_listed([self._heads(f) for f in unseen])}")
-        elif not self.given:
-            self.problem = f"none of the {_rows(self.held)} of {name} could be read"
+                            f"{_listed([self._heads(f) for f in unseen])}" if unseen else
+                            f"none of the {_rows(self.held)} of {name} could be read"
+                            ) + (f", and {self.cut}" if self.cut else "")
 
     # ── what to say ──
 
@@ -409,7 +476,9 @@ class Reading:
         return next((x for x in self.spec.limits if x.rows == self.held), None)
 
     def gaps(self, *, says_limit: bool = False) -> list[coverage.Gap]:
-        """What was not read of this file: nothing when it is whole, or when none was named.
+        """What was not read of this file: nothing when nothing was found wrong, or none was named.
+
+        No gap does not show the file to be whole (see the module's description).
 
         A second file that was not read at all is one gap; a main file's is the
         reader's own to file, with ``problem`` as the reason. ``says_limit`` is
@@ -440,6 +509,8 @@ class Reading:
             said = f"{self._label} stops short: {self.cut}"
         elif limit:
             said = f"{self._label} may be short: it holds exactly {_rows(limit.rows)}, {limit.what}"
+        elif self.may_be_cut:
+            said = f"{self._label} may stop short: {self.may_be_cut}"
         else:
             return None
         return coverage.gap(
@@ -466,6 +537,8 @@ class Reading:
             said.append(f"{n:,} cell{'' if n == 1 else 's'} under {self._heads(f)} "
                         f"{'does' if n == 1 else 'do'} not hold a {kind} that can be read, and "
                         f"{'was' if n == 1 else 'were'} {read_as}")
+        said += [f"{_rows(n)} {'has' if n == 1 else 'have'} nothing under {shown}"
+                 for shown, n in self.blank.items()]
         if self.padded:
             said.append(f"{_rows(self.padded)} stopped before the last column the reader uses, "
                         "and the missing cells were read as blank")
@@ -475,7 +548,9 @@ class Reading:
             coverage.NOT_MEASURED,
             f"{self._label} was not read in full: of its {_rows(self.held, noun)}, {'; '.join(said)}",
             impact_kind=coverage.NARROWS_CONFIDENCE,
-            impact="The figures from this file do not include what was left out.",
+            impact=("The figures from this file do not include what was left out."
+                    + (" A row with a blank there may be counted as one it is not."
+                       if self.blank else "")),
             harvest=(f"Look at those {noun}s in the file, and export it again if they were damaged "
                      "on the way."),
             nature=coverage.LOW_FIDELITY)
@@ -502,7 +577,9 @@ def objects_checked(path: Path, spec: ReadSpec, objects: Sequence[Mapping[str, A
     included. A property may be in some objects and not in others, so only
     one that no object has is missing. ``part`` is what the file calls one.
     ``objects`` in the reading are those with a value for each of the ``keys``.
-    Other values are not checked: they are the reader's to judge.
+    A sheet's rows (``part`` is ``column``) with nothing under another needed
+    column are counted as a CSV's are. Other values are not checked: they are
+    the reader's to judge.
     """
     reading = Reading(None, spec)
     reading.path, reading.part = path, part
@@ -516,6 +593,12 @@ def objects_checked(path: Path, spec: ReadSpec, objects: Sequence[Mapping[str, A
             shown = " or ".join(_group(lacks))
             reading.keyless[shown] = reading.keyless.get(shown, 0) + 1
     reading.given = len(reading.objects)
+    for g in spec.needed if part == "column" else ():
+        if g not in (*spec.keys, *spec.may_be_blank, *spec.says_blank):
+            n = sum(all(str(v).strip() == "" for f in _group(g) if (v := o.get(f)) is not None)
+                    for o in reading.objects)
+            if n:
+                reading.blank[" or ".join(_group(g))] = n
     blank = {f for g in spec.may_be_blank for f in _group(g)}
     present = {k for o in objects for k, v in o.items() if k in blank or v not in (None, "", {}, [])}
     reading._columns = {f: [0] for f in spec.fields() if f in present}

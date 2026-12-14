@@ -63,7 +63,8 @@ def test_verdicts_and_flags(result):
         assert (row.verdict, row.flags, row.symmetric) == (verdict, flags, symmetric), name
         assert row.source == "vmware" and row.data_state == "at-rest"
         assert plugin_kinds.check_asset("general", row) == []
-    assert result.gaps == []
+    gap, = result.gaps  # example-web-01, which has none of them
+    assert "of its 9 rows, 1 row has nothing under encrypted or" in gap
 
 
 def test_a_row_keeps_what_the_export_said(result):

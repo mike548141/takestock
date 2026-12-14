@@ -475,11 +475,12 @@ def test_rows_left_out_are_counted(tmp_path):
     path = _csv(tmp_path / "s.csv", [
         _sensor("21", "11", "ping"), _sensor("21", "11", "ping"), _sensor("", "11", "ping"),
         {**_sensor("22", "11", "ping"), "status_raw": "77"}])
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write('"23","23","Ping"\n')
+    heads, *rows = path.read_text(encoding="utf-8").splitlines()
+    path.write_text("\n".join([heads, '"23","23","Ping"', *rows, ""]), encoding="utf-8")
     out = _run(path)
     text = _texts(out)
-    assert "1 cut short" in text and "1 with no ID" in text and "1 repeating an ID" in text
+    assert "stops" not in text and "1 cut short" in text
+    assert "1 with no ID" in text and "1 repeating an ID" in text
     assert "77" in text
     assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
 
@@ -493,6 +494,65 @@ def test_a_csv_that_stops_inside_a_quoted_cell_is_short_by_an_unknown_number(tmp
     assert "line 3 and is never closed" in gap
     assert coverage.kind_of(gap) == coverage.EXTENT_UNKNOWN
     assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
+
+
+@pytest.mark.parametrize("last", ['"23","23","Ping"', '"23","23","Ping"\n'])
+def test_a_csv_whose_last_row_is_cut_between_cells_is_short_by_an_unknown_number(tmp_path, last):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(last)
+    out = _run(path)
+    [gap] = out.gaps
+    assert "stops part-way through its last row" in gap
+    assert coverage.kind_of(gap) == coverage.EXTENT_UNKNOWN
+    assert by_name(out.records)["PRTG sensor coverage"].extra["sensors"] == "1"
+
+
+def test_a_csv_whose_last_line_is_the_blank_start_of_a_row_stops_there(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('"","",')
+    [gap] = _run(path).gaps
+    assert "stops part-way through its last row" in gap
+
+
+def test_a_sensor_with_no_device_and_a_device_with_no_address_are_counted_and_said(tmp_path):
+    path = _csv(tmp_path / "s.csv", [
+        _sensor("21", "11", "ping"),
+        {**_sensor("22", "11", "ping"), "parentid": "", "parentid_raw": "", "device": ""}])
+    [gap] = _run(path).gaps
+    assert gap == "the PRTG table s.csv has 1 row with nothing under parentid or device"
+    whole = _csv(tmp_path / "w.csv", [_sensor("21", "11", "ping")])
+    devices = _csv(tmp_path / "d.csv", [{**r, "host": ""} if r["objid"] != "11" else r
+                                        for r in _device_rows("11", "12", "13")], DEVICE_COLUMNS)
+    assert "the PRTG table d.csv has 2 rows with nothing under host" in _texts(
+        _run(whole, devices=str(devices)))
+
+
+def test_where_the_only_row_is_cut_that_is_the_reason_given(tmp_path):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "ping")])
+    path.write_text(path.read_text(encoding="utf-8").splitlines()[0] + '\n"21","21","Ping"',
+                    encoding="utf-8")
+    out = _run(path)
+    [gap] = out.gaps
+    assert out.records == [] and "no row of it has" not in gap
+    assert "its last row has fewer cells than the headings, so it was taken as cut part-way" in gap
+
+
+def test_headings_that_are_only_raw_ones_are_said_to_be(tmp_path):
+    (tmp_path / "s.csv").write_text("ID(RAW),Type(RAW)\n21,ping\n", encoding="utf-8")
+    [gap] = _run(tmp_path / "s.csv").gaps
+    assert "(it has only (RAW) ones)" in gap
+
+
+def test_headings_are_repeated_only_where_one_is_known_and_each_is_cut(tmp_path):
+    row = ["21", "21", "a pause note " * 9, "Ping"]
+    (tmp_path / "s.csv").write_text(f"{','.join(row)}\n{','.join(row)}\n", encoding="utf-8")
+    [gap] = _run(tmp_path / "s.csv").gaps
+    assert "none of its columns is one the reader needs" in gap and "pause" not in gap
+    (tmp_path / "s.csv").write_text(f"id,{','.join(row)}\n1,{','.join(row)}\n", encoding="utf-8")
+    [gap] = _run(tmp_path / "s.csv").gaps
+    assert "(it has objid, 21, 21, apausenote" in gap and len(str(gap)) < 500
 
 
 def _renamed(path: Path, *headings: str) -> Path:
@@ -545,6 +605,21 @@ def test_running_checks_with_no_readable_value_are_a_gap_not_a_pass(tmp_path):
     out = _run(path, readings=str(readings))
     assert "3 running certificate and TLS checks" in _texts(out)
     assert _checks(out) == []
+
+
+@pytest.mark.parametrize(("status", "message", "gaps"), [
+    ("4", "Stammzertifikat nicht vertrauenswürdig", 1), ("5", "", 1),
+    ("4", "9 (Days to Expiration) is below the warning limit of 30", 0),
+    ("5", "Error by lookup value 'No' in channel 'Root Authority Trusted'", 0),
+    ("3", "Alles in Ordnung", 0), ("7", "Pausiert", 0)])
+def test_a_certificate_check_in_trouble_for_no_reason_the_reader_knows_is_a_gap(
+        tmp_path, status, message, gaps):
+    path = _csv(tmp_path / "s.csv", [_sensor("21", "11", "sslcertificate", status)])
+    readings = _xml(tmp_path / "r.xml", [_reading("21", "9 #", message)])
+    out = _run(path, readings=str(readings))
+    said = [g for g in out.gaps if "does not say why" in g]
+    assert len(said) == gaps
+    assert all("1 running certificate check in PRTG is" in g for g in said)
 
 
 @pytest.mark.parametrize("text", ["", "<html><body>Please log in</body></html>",

@@ -101,11 +101,13 @@ READS: dict[str, _table.ReadSpec] = {
         "Exchange Online per-message transport report", _table.NO_LIMIT_KNOWN,
         needed=("date_utc", "direction", "tls_version", "connector_name"),
         may_be_blank=("connector_name",), keys=("direction", "tls_version"), dates=("date_utc",),
-        optional=dict.fromkeys(
-            ("sender_address", "recipient_address"),
-            "Who the mail was exchanged with is not known, so government organisations are not "
-            "counted."),
-        also=("connector_type",), utf16=True),
+        optional={
+            **dict.fromkeys(
+                ("sender_address", "recipient_address"),
+                "Who the mail was exchanged with is not known, so government organisations are not "
+                "counted."),
+            "connector_type": "What type each connector is is not known, and its row says none."},
+        utf16=True),
 }
 
 

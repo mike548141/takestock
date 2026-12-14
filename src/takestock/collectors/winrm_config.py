@@ -121,8 +121,10 @@ READS = {"export": _table.ReadSpec(
     what="WinRM configuration export",
     limits=_table.NO_LIMIT_KNOWN,  # the output of a script the operator writes
     needed=(("hostname", "host_id"),),
+    says_blank=(("hostname", "host_id"),),
     forms={name: lambda cell: setting(cell) != UNREADABLE for name in _CONTEXT},
     optional={
+        "hostname": "Which computer each row is about is known by its host ID alone.",
         ALLOW_UNENCRYPTED_CLIENT: ("Whether a host will send unencrypted messages to others is "
                                    "not known."),
         BASIC_CLIENT: "Whether a host will offer others a Basic password is not known.",

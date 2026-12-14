@@ -195,12 +195,13 @@ def _register_parties(target: Mapping) -> list[str]:
     Read straight from the register rather than from ``flows``' join, because
     the question does not need the join: a party is named or it is not,
     whether or not any channel could be measured. The register is found where
-    the channel map declares it, as ``flows`` finds it.
+    the channel map declares it, as ``flows`` finds it, and what could not be
+    read of it is for ``flows`` to say.
     """
     declared = flows.register_path_for_target(target)
-    rows, _reason = flows.read_register(config.inbox_path(declared))
+    register = flows.open_register(config.inbox_path(declared), needed=flows.FIELD_PARTY)
     seen: dict[str, str] = {}
-    for row in rows:
+    for row in register.flows:
         name = (row.party or "").strip()
         key = name.strip("()[] ").casefold()
         if key in NOT_A_PARTY or key in seen:

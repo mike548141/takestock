@@ -1052,14 +1052,33 @@ below add only what is particular to a reader.
 | What is wrong with the file | What the reader does |
 |---|---|
 | It is absent, empty or not text, has headings and no rows (unless none is a plain answer), or lacks a column the answer would be wrong without, or that column holds nothing readable in any row | The file is not read: one gap, naming the missing columns and the headings it does have |
-| Its last row stops part-way, or a quoted cell is never closed | It is read up to there, and one gap says it stops short |
+| Its last row has fewer cells than the headings and than every row before it, or ends before a column the answer would be wrong without, or a quoted cell is never closed | It is read up to there, and one gap says it stops short. Where no row has as many cells as there are headings, the last is compared with the longest |
+| Its last row is shorter than the longest row, and an earlier row is as short; or its last line is two or more blank cells, and fewer than a row has | It is read, the last row included, and one gap says it may stop short |
 | Its row count is exactly a limit in the table below | It is read, and one gap says it may be short. A whole answer can have that many rows, so it is never said to be short |
 | Some rows lack a needed cell, have more values than there are headings, or do not say what they are about | Those rows are left out and counted in one gap |
+| Some rows have nothing under a column the answer would be wrong without | The rows are kept, and the same gap says how many there were |
 | Some counts, numbers or dates cannot be read | The row is kept and the value is in no total; the same gap says how many there were. A count is never taken as 0 or 1 |
 | It lacks a column that only makes the answer thinner | It is read, and one gap says what is then not known |
 
 Where a column is there under another heading, and the reader takes `settings:
 columns:`, name the heading there.
+
+Some programs leave out the blank cells that end a row. A whole file from one
+of them whose last row is the shortest is taken as cut and loses that row,
+because a cut file looks the same. The gap says why the row was left
+out; write the last row's blank cells in, and it is read.
+
+**No gap means that nothing was found wrong, not that the file is whole.** A
+file that ends at the end of a row, on a row count that is not in the table
+below, cannot be told from a whole one. Neither can one cut inside the last
+cell of a row whose cells are not quoted, nor, where no row has as many cells
+as there are headings, one whose last row was cut to as many as the longest.
+Only a total from the source shows that rows are missing.
+
+A reader of something other than a plain CSV file has a check of its own, and
+its section says what it reports: JSON, XML, the pages `oc` prints, and the
+Zero Trust export, whose CSV form is not checked for a cut last row or for
+blank cells. A workbook's rows are counted as a CSV file's are.
 
 | Export | Rows it may stop on | Published by |
 |---|---|---|
@@ -1804,8 +1823,9 @@ Nothing contacts PRTG. The one table that holds everything is:
 | `lastcheck` | no | each reading's date; the file's date without it |
 | `sensor` or `name` | no | the sensor's name |
 
-`/api/table.csv` is read too, with English headings. XML is the better
-choice: it carries the table's total, so a short file shows. The columns,
+`/api/table.csv` is read too, with English headings. Messages are read in
+English in either form. XML is the better choice: it carries the table's
+total, so a short file shows. The columns,
 status numbers and limits are from Paessler's manual,
 [*Live Multiple Object Property or Status*](https://www.paessler.com/manuals/prtg/live_multiple_object_property_status).
 
@@ -1873,11 +1893,15 @@ in alert.
 
 **Coverage gaps.** No table read, or one without a needed column; an XML
 table holding fewer objects than its own total; a CSV holding exactly 500 or
-50,000 rows, the API's default and documented most; rows cut short, with no
-ID or repeating one; a status number PRTG does not document; a table named in
+50,000 rows, the API's default and documented most, or stopping part-way
+through a row; rows cut short, with no
+ID or repeating one, or with nothing to say which device a sensor is on or what
+address a device has; a status number PRTG does not document; a table named in
 `settings:` that could not be used; two tables that do not hold the same
 sensors or devices; a running certificate or protocol check with no value the
-reader knows; an old version accepted and not named; addresses whose checks
+reader knows; a running certificate check in a warning or down state whose
+message does not say why in words the reader knows; an old version accepted
+and not named; addresses whose checks
 are all paused; and the SNMP version, which the table does not carry.
 
 **Not read, on purpose.** PRTG's alarm list is the sensor table filtered to
@@ -4429,6 +4453,9 @@ written down, not measurement, and nothing here upgrades it to evidence.
 * a page or script that assigns the array to a constant named `RAW`
   (`const RAW = [...];`).
 
+A CSV file is checked [as the readers' exports are](#when-an-export-is-not-whole):
+it needs a `channel` column, and what is not read of it is a coverage gap.
+
 Rows are mappings of these columns, read by name. Any further column is kept
 untouched in the payload's `extra`.
 
@@ -4531,7 +4558,7 @@ map there is neither gap nor annotation. The plug-in's record in
 never summed across channels, sensitive and uncertain flows, directions,
 classifications outside the scale) and `compliance_by_class`.
 
-`takestock.flows` holds the same in code (`parse_register`, `read_register`,
+`takestock.flows` holds the same in code (`parse_register`, `open_register`,
 `build_channel_map`, `build_requests`, `join`, `build`, `annotate`).
 
 **Cannot see.** That an unjoined channel is insecure (it is unmeasured), that

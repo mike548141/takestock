@@ -65,7 +65,8 @@ def test_both_exports_give_six_rows(tmp_path):
                [_bad("erin", "Batch", 2), _bad("alice", "Interactive", 5, "Yes"),
                 _bad("frank", "", 1)])
     rows = by_name(out.records)
-    assert out.gaps == []
+    gap, = out.gaps
+    assert "of its 3 rows, 1 row has nothing under logon_type" in gap
     assert list(rows) == ["Cleartext network logons", "Authentication concentration",
                           "Local versus domain authentication", "Authentication paths in use",
                           "Failed authentication", "Login activity scope"]

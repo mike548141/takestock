@@ -111,7 +111,9 @@ READS: dict[str, _table.ReadSpec] = {
     "handshakes": _table.ReadSpec(
         "CrowdStrike Falcon outbound TLS handshake export", _ft.LOGSCALE_LIMITS,
         needed=(_MACHINE, "version", "count"), counts=("count",),
-        optional={"program": "Which program asked for each version is not known.",
+        optional={"machine": ("Machines are told apart by sensor ID alone, so they are not matched to "
+                              "the platform export's operating systems."),
+                  "program": "Which program asked for each version is not known.",
                   "server_name": "What the programs reached is not known."}),
     "distribution": _table.ReadSpec(
         "distribution export of TLS handshakes", _ft.LOGSCALE_LIMITS,

@@ -80,7 +80,9 @@ _MACHINE = ("machine", "agent_id")
 READS: dict[str, _table.ReadSpec] = {
     "events": _table.ReadSpec(
         "CrowdStrike Falcon module-signature export", _ft.LOGSCALE_LIMITS,
-        needed=(_MACHINE, "count"), keys=(_MACHINE,), counts=("count",)),
+        needed=(_MACHINE, "count"), keys=(_MACHINE,), counts=("count",),
+        optional={"machine": ("Machines are known by sensor ID alone, so they are not matched to the "
+                              "platform export, which lists them by name.")}),
     "platforms": _fp.platforms_spec(
         "How many of the machines run Windows, and what share of the Windows machines this "
         "reading reaches, are not known."),

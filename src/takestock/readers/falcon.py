@@ -253,9 +253,12 @@ READS: dict[str, _table.ReadSpec] = {
         "CrowdStrike Falcon listener export", LOGSCALE_LIMITS,
         needed=(_MACHINE, "port"), keys=(_MACHINE, "port"),
         counts=("events",), forms={"port": lambda text: split_port(text)[0]},
-        optional={"events": "How often each listener was opened is not known."},
-        # The program is also in the accept export, and a missing address has a gap of its own.
-        also=("transport", "program", "bind_scope", "address_family", "bind_address", "bound_v4",
+        optional={"events": "How often each listener was opened is not known.",
+                  "host": "The machine each listener is on is not named.",
+                  "program": ("A listener has a program only where the accept export names one, so "
+                              "one on a port this reader does not know may not be listed.")},
+        # A missing address has a gap of its own.
+        also=("transport", "bind_scope", "address_family", "bind_address", "bound_v4",
               "bound_v6")),
     "accepts": _table.ReadSpec(
         "CrowdStrike Falcon accept export", LOGSCALE_LIMITS,

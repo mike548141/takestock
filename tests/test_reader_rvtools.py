@@ -217,6 +217,17 @@ def test_hosts_that_could_not_be_read_are_said_and_not_counted_as_none(exports, 
     assert rvtools.read(_ctx(exports, {"vsphere_lists": str(tmp_path / "lists")})).gaps == []
 
 
+def test_a_machine_with_no_power_state_and_a_host_with_no_version_are_counted_and_said(tmp_path):
+    book = _workbook(tmp_path / "SiteC_RVTools.xlsx", [
+        ["example-app-01", "poweredOn", False, False, "efi", True, GUEST_2022, ""],
+        ["example-app-02", None, False, False, "efi", True, GUEST_2022, ""]],
+        [["esx-c1.example.test", "DC-C", "Cluster-C", "VMware ESXi 8.0.9 build-0000001"],
+         ["esx-c2.example.test", "DC-C", "Cluster-C", None]])
+    machines, hosts = rvtools.read(_ctx(book)).gaps
+    assert "of its 2 rows, 1 row has nothing under Powerstate" in machines
+    assert "of its 2 rows, 1 row has nothing under ESX Version" in hosts
+
+
 def test_a_missing_guest_column_and_a_row_with_no_machine_are_said(exports):
     site_b = next(exports.glob("SiteB*"))
     _renamed(site_b, "vInfo", "OS according to the configuration file")

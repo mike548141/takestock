@@ -94,6 +94,7 @@ READS: dict[str, _table.ReadSpec] = {
         needed=("VM", "Powerstate", "Template", "SRM Placeholder", "Firmware", "EFI Secure boot"),
         keys=("VM",),
         may_be_blank=("EFI Secure boot",),
+        says_blank=("Firmware",),  # machines powered on with none recorded have a row
         optional={GUEST_OS_COLUMN: ("Which operating systems the virtual machines are configured as "
                                     "is not known for this workbook.")}),
     "vHost": _table.ReadSpec(

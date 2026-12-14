@@ -58,7 +58,8 @@ def test_populations_buckets_and_scope(tmp_path):
     ])
     out = reader.step(ctx(reader.PLUGIN, path))
     rows = by_name(out.records)
-    assert out.gaps == []
+    gap, = out.gaps
+    assert "of its 6 rows, 3 rows have nothing under password_last_set" in gap
     priv = rows["Privileged accounts"]
     assert priv.verdict == "acceptable"
     assert priv.flags == ["privileged-accounts:3", "admin-remote-interactive:1"]

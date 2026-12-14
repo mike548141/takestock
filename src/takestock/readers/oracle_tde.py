@@ -108,6 +108,7 @@ READS: dict[str, _table.ReadSpec] = {
         may_be_blank=("wallet_status", ("encrypted", "algorithm")),
         numbers=("encrypted", "tablespaces"),
         optional={
+            "host": "The server each database runs on is not known.",
             "algorithm": "Which algorithm encrypts the tablespaces is not known, so none is graded.",
             "encrypted": "How many tablespaces are encrypted is not known.",
             "tablespaces": "A database with only some tablespaces encrypted is not shown as such.",

@@ -75,7 +75,7 @@ HEADINGS: dict[str, tuple[str, ...]] = {
 READS = {"devices": _table.ReadSpec(
     what="network device export",
     limits=_table.NO_LIMIT_KNOWN,  # written by hand, or by a script of the operator's own
-    needed=("device", "control"),
+    needed=("device", "control"), says_blank=("device", "control"),
     optional={
         "state": "Whether a control that names no algorithm is on or off is not known.",
         "algorithms": "What any control uses is not known, so none that is on is graded.",

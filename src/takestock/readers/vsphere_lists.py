@@ -307,7 +307,7 @@ READS: dict[str, _table.ReadSpec] = {
                   "Access": "How many datastores one host alone can reach is not known."},
         every_column=True),
     "makers": _table.ReadSpec("maker table", _table.NO_LIMIT_KNOWN, needed=("prefix", "maker"),
-                              also=("array",)),
+                              says_blank=("prefix", "maker"), also=("array",)),
 }
 
 

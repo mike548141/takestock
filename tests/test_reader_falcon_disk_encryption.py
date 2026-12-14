@@ -74,8 +74,11 @@ def test_each_state_is_graded_and_unencrypted_is_never_read_as_encrypted(tmp_pat
     assert scope.extra["encrypted"] == "1" and scope.extra["unencrypted"] == "3"
     assert scope.extra["ungraded"] == "1"
     assert scope.extra["platform_mac"] == "3" and scope.extra["platform_windows"] == "2"
-    # No key-custody export named: one gap says the recovery-key half is unanswered.
-    assert len(out.gaps) == 1 and coverage.nature_of(out.gaps[0]) == coverage.LOW_FIDELITY
+    # lt-05 is graded by its drive counts. No key-custody export is named, so a second gap says the
+    # recovery-key half is unanswered.
+    blank, custody = out.gaps
+    assert "of its 5 rows, 1 row has nothing under encryption_status" in blank
+    assert coverage.nature_of(custody) == coverage.LOW_FIDELITY
     assert all("key-custody-unknown" not in a.flags for a in out.records)
 
 

@@ -170,21 +170,52 @@ def test_a_json_array_and_a_flows_object_are_read():
         flows.parse_register(json.dumps({"rows": []}))
 
 
-def test_a_csv_register_is_read_and_carries_its_other_columns():
+def test_a_csv_register_is_read_and_carries_its_other_columns(tmp_path):
     text = ("flow_id,direction,external_party,channel,classification,compliance_flag,purpose\n"
             "F01,Outbound,Acme Freight,Partner file drop,IN-CONFIDENCE,compliant,orders\n"
             ",,,,,,\n"
             "F02,Inbound,Globex Parts,Courier; Warehouse sync,SENSITIVE???,,drawings\n")
-    fl = flows.parse_register_csv(text)
+    (tmp_path / "r.csv").write_text(text, encoding="utf-8-sig")
+    read = flows.open_register(tmp_path / "r.csv")
+    fl = read.flows
+    assert read.problem == "" and read.gaps == []
     assert [f.flow_id for f in fl] == ["F01", "F02"]
     assert fl[1].channels == ("Courier", "Warehouse sync")
     assert fl[1].classification == "SENSITIVE" and not fl[1].classification_certain
     assert fl[0].extra == {"purpose": "orders"}
 
 
-def test_a_csv_with_no_header_raises():
-    with pytest.raises(flows.RegisterError):
-        flows.parse_register_csv("")
+HEADER = "flow_id,direction,external_party,channel,classification,compliance_flag\n"
+ROWS = "".join(f"F{n},Outbound,Acme Freight,Courier,SENSITIVE,compliant\n" for n in range(1, 8))
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    ("", "is empty"), (HEADER, "holds no rows"),
+    (HEADER.replace("channel", "route") + ROWS, "has no channel column"),
+    (HEADER + ROWS.replace("Courier", ""), "no row of r.csv has a value"),
+    ((HEADER + ROWS).encode() + b"F8,Outbound,\xff\xff,Courier,,\n", "is not UTF-8 text")])
+def test_a_csv_register_that_cannot_be_used_says_why(tmp_path, text, why):
+    (tmp_path / "r.csv").write_bytes(text if isinstance(text, bytes) else text.encode())
+    got, reason = flows.read_register(tmp_path / "r.csv")
+    assert got == [] and why in reason
+
+
+@pytest.mark.parametrize(("text", "kept", "said"), [
+    (HEADER + ROWS[:ROWS.index("F4") + 12], 3,
+     "stops short: its last row ends before a column the reader needs"),
+    (HEADER + ROWS.replace("F3,", '"F3,'), 2, "stops short: a quoted cell"),
+    (HEADER + ROWS.replace("F3,Outbound,Acme Freight,Courier", "F3,Outbound,Acme Freight,"), 7,
+     "1 row has nothing under channel"),
+    ((HEADER + ROWS).replace("external_party", "partner"), 7, "has no external_party column")])
+def test_what_is_not_read_of_a_csv_register_is_a_gap_of_the_join(tmp_path, text, kept, said):
+    (tmp_path / "r.csv").write_text(text, encoding="utf-8")
+    gap, = flows.open_register(tmp_path / "r.csv").gaps
+    assert said in gap and len(flows.read_register(tmp_path / "r.csv")[0]) == kept
+    channels = tmp_path / "m.flows.yaml"
+    channels.write_text(f"register: {{path: {tmp_path / 'r.csv'}}}\n"
+                        "channels: {Courier: {kind: not-cryptographic}}\n", encoding="utf-8")
+    payload, gaps = flows.build({}, tmp_path, [], map_path=channels)
+    assert gap in gaps and payload["totals"]["flows"] == kept
 
 
 def test_read_register_picks_the_parser_by_suffix_and_never_raises(tmp_path):

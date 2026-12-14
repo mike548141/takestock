@@ -21,7 +21,7 @@ field               default heading        what it holds
 A ``password_set`` value is read as an ISO 8601 date or time, or by
 ``settings: date_format:`` (a ``strptime`` format). A blank cell, or one the
 format cannot read, is an **unknown** age, never an old one; a gap counts the
-cells that could not be read. An export without one of the four columns, or
+blank cells and those that could not be read. An export without one of the four columns, or
 with nothing that can be read in one, is not used, and a gap names the column.
 
 **One row per population, never per account**: the finding is a

@@ -114,7 +114,116 @@ def test_a_file_on_a_limit_may_be_short_and_one_past_it_is_not(tmp_path):
 def test_a_file_that_stops_in_a_row_is_short(tmp_path):
     got = _read(tmp_path, "a,1,i1,,,", "b")
     gap, = got.gaps()
-    assert len(got.rows) == 1 and "stops short: its last row stops part-way" in gap
+    assert len(got.rows) == 1
+    assert "stops short: its last row ends before a column the reader needs, so it was taken" in gap
+
+
+@pytest.mark.parametrize("last", ["d,4,i4", "d,4,i4,", "d,4,i4,,2030-01-04", "d,4,i4,,2030-01-04,9,ok"])
+def test_a_last_row_cut_after_the_last_needed_column_is_left_out_and_said(tmp_path, last):
+    """Wherever the cut falls: in a needed column, an optional one, or one no reader declares."""
+    got = _read(tmp_path, "a,1,i1,,,,x,y", "b,2,i2,,,,x,y", last, header=f"{HEADER},Note,Updated")
+    gap, = got.gaps()
+    assert [r["name"] for r in got.rows] == ["a", "b"] and got.held == 3
+    assert ("stops short: its last row has fewer cells than the headings, so it was taken as cut "
+            "part-way and left out") in gap
+    assert gap.kind == coverage.EXTENT_UNKNOWN
+
+
+def test_a_cut_count_is_in_no_total(tmp_path):
+    got = _read(tmp_path, "a,1,i1,,,", "b,12", spec=dataclasses.replace(
+        SPEC, needed=("name", "seen"), optional={}))
+    assert [r["times_seen"] for r in got.rows] == ["1"] and "stops short" in got.gaps()[0]
+
+
+def test_where_no_row_reaches_the_last_heading_the_longest_stands_for_it(tmp_path):
+    spec = dataclasses.replace(SPEC, optional={})
+    header = f"{HEADER},Note"
+    whole = _read(tmp_path, "a,1,i1,,,4", "b,2,i2,,,5", header=header, spec=spec)
+    assert len(whole.rows) == 2 and whole.gaps() == []
+    cut = _read(tmp_path, "a,1,i1,,,4", "b,2,i2,", header=header, spec=spec)
+    assert len(cut.rows) == 1
+    assert "stops short: its last row has fewer cells than the longest row" in cut.gaps()[0]
+
+
+@pytest.mark.parametrize(("lines", "said"), [
+    (("a,1,i1,,,4", "b,2,i2", "c,3,i3"), True),
+    (("a,1,i1", "b,2,i2,,,4", "c,3,i3,"), True),
+    (("a,1,i1", "b,2,i2,,", "c,3,i3"), True),
+    (("a,1,i1", "b,2,i2,,", "c,3,i3,,"), False),
+    (("a,1,i1", "b,2,i2", "c,3,i3"), False),
+])
+def test_a_last_row_no_shorter_than_one_before_it_is_kept_and_may_be_cut(tmp_path, lines, said):
+    """A writer that drops the blanks ending a row gives short rows anywhere, the last included."""
+    got = _read(tmp_path, *lines, spec=dataclasses.replace(SPEC, limits=(), optional={}))
+    assert [r["name"] for r in got.rows] == ["a", "b", "c"]
+    short = [g for g in got.gaps() if g.kind == coverage.EXTENT_UNKNOWN]
+    assert len(short) == said
+    if said:
+        assert "may stop short: its last row has fewer cells than others" in short[0]
+
+
+def test_a_whole_file_whose_last_row_alone_lost_its_blanks_is_taken_as_cut(tmp_path):
+    """The cost the module states: such a file and a cut one are the same bytes."""
+    got = _read(tmp_path, "a,1,i1,,,4", "b,2,i2,,,5", "c,3,i3")
+    assert [r["name"] for r in got.rows] == ["a", "b"] and "stops short" in got.gaps()[0]
+
+
+def test_where_the_only_row_is_taken_as_cut_that_is_the_reason_given(tmp_path):
+    got = _read(tmp_path, "a,1,i1")
+    assert got.rows == [] and got.problem == (
+        "nothing was read of x.csv: its last row has fewer cells than the headings, so it was "
+        "taken as cut part-way and left out")
+
+
+@pytest.mark.parametrize(("row", "why"), [
+    (",1,i1,,,4", "no row of x.csv has a value that can be read under Name"),
+    ("a,1,i1,,,4,more", "no row of x.csv has a value that can be read under Name, "),
+])
+def test_a_cut_row_does_not_hide_why_the_others_were_not_read(tmp_path, row, why):
+    got = _read(tmp_path, row, row, "b,2,i2")
+    assert got.rows == [] and got.problem.startswith(why)
+    assert "fewer cells than the headings" in got.problem
+
+
+def test_a_cut_row_is_named_beside_a_column_with_nothing_in_the_others(tmp_path):
+    got = _read(tmp_path, "a,,i1,,,", "b,2,i2")
+    assert got.problem.startswith("no row of x.csv has a value that can be read under Times Seen or")
+    assert got.problem.endswith(", and its last row has fewer cells than the headings, so it was "
+                                "taken as cut part-way and left out")
+
+
+@pytest.mark.parametrize(("end", "said"), [(",,", True), (",,\n", True), (",,,,,", False), (" ", False)])
+def test_a_last_line_of_blank_cells_may_be_the_start_of_a_row(tmp_path, end, said):
+    got = _read(tmp_path, "a,1,i1,,,4", "b,2,i2,,,5", end)
+    assert len(got.rows) == 2 and len(got.gaps()) == said
+    if said:
+        assert "may stop short: its last line holds only blank cells" in got.gaps()[0]
+
+
+def test_headings_that_are_blank_at_the_end_do_not_make_a_row_short(tmp_path):
+    got = _read(tmp_path, "a,1,i1,,,", "b,2,i2,,,", header=f"{HEADER},,")
+    assert len(got.rows) == 2 and got.gaps() == []
+
+
+def test_a_file_cut_at_the_end_of_a_row_is_not_seen_to_be(tmp_path):
+    """The limit the module states: nothing in such a file differs from a whole one."""
+    assert _read(tmp_path, "a,1,i1,,,", "b,2,i2,,,").gaps() == []
+
+
+def test_rows_with_nothing_under_a_needed_column_are_kept_and_counted(tmp_path):
+    rows = ("a,1,i1,,,", "b,2,,,,", "c,3,,s3,,", "d,4,,--,,")
+    got = _read(tmp_path, *rows)
+    gap, = got.gaps()
+    assert len(got.rows) == 4 and gap.kind == coverage.NOT_MEASURED
+    assert gap.endswith("of its 4 rows, 2 rows have nothing under ID or Serial")
+    assert "may be counted as one it is not" in gap.impact
+    blank = dataclasses.replace(SPEC, may_be_blank=(("id", "serial"),))
+    assert _read(tmp_path, *rows, spec=blank).gaps() == []
+
+
+def test_a_long_heading_is_cut_where_a_gap_repeats_it(tmp_path):
+    got = _read(tmp_path, "a", header="Name,paused by " + "someone " * 20)
+    assert got.problem.endswith("(it has Name, paused by someone someone someone someon...)")
 
 
 def test_a_quote_never_closed_is_not_one_long_cell(tmp_path):

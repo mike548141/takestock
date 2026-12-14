@@ -92,16 +92,15 @@ organisation reached two ways is one organisation).
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import config, coverage
 from .model import CryptoAsset, worst
+from .readers import _table
 
 #: The ``source`` the flows plug-in's summary and gaps go under.
 SOURCE = "flows"
@@ -202,6 +201,15 @@ FIELD_CLASSIFICATION = "classification"
 FIELD_COMPLIANCE = "compliance_flag"
 KNOWN_FIELDS = (FIELD_ID, FIELD_DIRECTION, FIELD_PARTY, FIELD_CHANNEL,
                 FIELD_CLASSIFICATION, FIELD_COMPLIANCE)
+#: What a CSV register must hold (:mod:`takestock.readers._table`). Its other columns are carried.
+REGISTER = _table.ReadSpec(
+    "information-sharing register", _table.NO_LIMIT_KNOWN, needed=(FIELD_CHANNEL,),
+    optional={FIELD_ID: "Each flow is known only by its position in the file.",
+              FIELD_DIRECTION: "Whether each flow goes out or comes in is not known.",
+              FIELD_PARTY: "Which organisation is at the other end of each flow is not known.",
+              FIELD_CLASSIFICATION: "How sensitive each flow is is not known.",
+              FIELD_COMPLIANCE: "The register's own view of each flow's compliance is not known."},
+    every_column=True)
 
 #: What kind of thing a named blind spot is. They are three different
 #: unanswered questions and a reader acts on each differently: ``leg`` is
@@ -465,41 +473,41 @@ def parse_register(text: str) -> list[Flow]:
         "(expected a CSV file, a JSON array of rows, or a `const RAW = [...]` assignment)")
 
 
-def parse_register_csv(text: str) -> list[Flow]:
-    """The flows in a CSV register: one row per flow, the columns named as the
-    ``FIELD_*`` constants say, any further column carried through."""
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise RegisterError("the CSV has no header row, so this does not look like a "
-                            "register export")
-    rows = []
-    for raw in reader:
-        row = {k: (v or "") for k, v in raw.items() if k is not None and isinstance(v, str)}
-        if any(v.strip() for v in row.values()):
-            rows.append(row)
-    return _flows_from(rows)
+@dataclass(frozen=True)
+class Register:
+    """A register that was read: its flows, why there are none, and what was not read of it."""
+
+    flows: list[Flow]
+    problem: str = ""
+    gaps: list[coverage.Gap] = field(default_factory=list)
+
+
+def open_register(path: Path, *, needed: str = FIELD_CHANNEL) -> Register:
+    """The register in ``path``: never an exception, never a silent empty.
+
+    A ``.csv`` file is checked against :data:`REGISTER` as it is read, and
+    what it lacks is in ``gaps``; anything else is read as
+    :func:`parse_register` does. The caller turns ``problem`` into a coverage
+    gap. ``needed`` is the column a CSV register is no use to the caller
+    without.
+    """
+    if not path.exists():
+        return Register([], "file not present")
+    if path.suffix.lower() == ".csv":
+        reading = _table.read_checked(path, replace(REGISTER, needed=(needed,)),
+                                      key=lambda name: name.strip())
+        return Register(_flows_from(reading.rows), reading.problem, reading.gaps())
+    try:
+        flows = parse_register(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, RegisterError) as exc:
+        return Register([], str(exc))
+    return Register(flows, "" if flows else "the export decoded but declared no flows")
 
 
 def read_register(path: Path) -> tuple[list[Flow], str]:
-    """``(flows, "")``, or ``([], reason)``: never an exception, never a silent empty.
-
-    A ``.csv`` file is read as CSV; anything else as :func:`parse_register`
-    reads it. The caller turns a reason into a coverage gap.
-    """
-    if not path.exists():
-        return [], "file not present"
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return [], str(exc)
-    try:
-        flows = parse_register_csv(text) if path.suffix.lower() == ".csv" \
-            else parse_register(text)
-    except RegisterError as exc:
-        return [], str(exc)
-    if not flows:
-        return [], "the export decoded but declared no flows"
-    return flows, ""
+    """``(flows, "")``, or ``([], reason)``, from :func:`open_register`."""
+    register = open_register(path)
+    return register.flows, register.problem
 
 
 # ── the declared channel map ──────────────────────────────────────────────
@@ -1070,7 +1078,9 @@ def build(target: Mapping, repo: Path | None, assets: Iterable[CryptoAsset], *,
         register["source"] = register["source"].replace("_", " ")
 
     declared = str(register.get("path") or DEFAULT_REGISTER_PATH)
-    flows, unreadable = read_register(config.inbox_path(declared, repo))
+    read = open_register(config.inbox_path(declared, repo))
+    flows, unreadable = read.flows, read.problem
+    gaps += read.gaps
     if not flows:
         gaps.append(coverage.gap(
             coverage.NOT_COLLECTED,

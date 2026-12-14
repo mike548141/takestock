@@ -38,12 +38,13 @@ command line or a file format, and its entry says how.
   sensor by state,
   the checks that are paused, the devices nothing is watching, and the
   devices reached over SNMP, SSH, WMI, VMware and SQL. A table that is short
-  of its own total, stops at one of the API's item limits, lacks a needed
-  column or has rows cut short is a coverage gap. A device at an IP address is
-  named by the name PRTG holds when that name means one device. Several
-  sensors on one endpoint are one row that keeps each reading and is flagged
-  `prtg-readings-differ` when they do not agree. See `docs/COLLECTORS.md`
-  § *prtg_sensors*.
+  of its own total, stops at one of the API's item limits or part-way through
+  a row, lacks a needed column or has rows cut short is a coverage gap, and so
+  is a certificate check in a warning or down state whose message does not say
+  why in words the reader knows. A device at an IP address is named by the name
+  PRTG holds when that name means one device. Several sensors on one endpoint
+  are one row that keeps each reading and is flagged `prtg-readings-differ` when
+  they do not agree. See `docs/COLLECTORS.md` § *prtg_sensors*.
 
 - **`takestock.estate_boxes.compose` turns an inventory into estate-map
   boxes.** From the vSphere Client's virtual machine and host lists, an
@@ -1124,15 +1125,24 @@ command line or a file format, and its entry says how.
     none.
   - A TLS row whose certificate nmap did not give says why in
     `extra.cert_detail`.
-- **Every library reader checks that its exports are whole.** Each reader
+- **Every library reader checks its exports against what it declares.** Each reader
   declares what its files must hold (`READS` in its module) and reads them
   against that (`takestock.readers._table`). A file without a column the answer
   rests on, or with headings and no rows, is now not read, and a coverage gap
   names the missing columns, where a renamed column used to read as blank. Rows
-  and cells that cannot be read are left out and counted in a gap. A file whose
-  row count is exactly a limit its publisher documents is read, with a gap saying
-  it may be short. See `docs/COLLECTORS.md` § *When an export is not whole*. A
-  whole file gives the rows it gave before. What else changes:
+  and cells that cannot be read are left out and counted in a gap. In a CSV file
+  or a workbook, rows with nothing under a column the answer rests on are counted
+  there too. A CSV file whose last row has fewer cells than its headings and than
+  the rows before it is read without that row, with a gap saying it stops short;
+  where an earlier row is as short and another longer, the row is kept and the
+  gap says the file may stop short.
+  A file whose row count is exactly a limit its publisher documents is read, with
+  a gap saying it may be short. No gap does not show a file to be whole: one that
+  ends at the end of a row, on no known limit, looks like a whole one. See
+  `docs/COLLECTORS.md` § *When an export is not whole*, which also says which
+  readers check their files in their own way. A whole file gives the rows it gave
+  before, unless its writer drops the blanks that end a row and its last row is
+  the shortest, which is then taken as cut. What else changes:
   - A count that is blank or cannot be read adds nothing to a total. Some
     CrowdStrike Falcon readers took it as 1 and others as 0, without saying so.
   - The Microsoft Entra readers know the two download limits Microsoft publishes
@@ -1149,6 +1159,13 @@ command line or a file format, and its entry says how.
   - `falcon_tls_clienthello`'s `platforms: os_column` defaults to `os_version`.
   - `falcon_software` leaves out a register row with more values than headings
     and says so.
+  - `falcon` says when the listener export names no machine or no program,
+    `falcon_tls_clienthello` and `falcon_sha1_signed_modules` when theirs names
+    no machine, `oracle_tde` when no server is named, `exo_connector_messages`
+    when no connector type is, and `winrm_config` when no host name is.
+  - `flows` checks a register in CSV the same way. It needs the `channel`
+    column, and one that is not UTF-8 text is refused.
+    `flows.open_register` returns the flows with what was not read.
   - Several functions inside the reader modules take or return a `Reading`, which
     carries its own gaps, instead of rows and a message.
 

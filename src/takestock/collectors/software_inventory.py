@@ -136,7 +136,7 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
 READS = {"export": _table.ReadSpec(
     what="software inventory",
     limits=_table.NO_LIMIT_KNOWN,  # any inventory tool may have written it
-    needed=("host", "product"),
+    needed=("host", "product"), says_blank=("host", "product"),
     # A provider with no version has a gap of its own; the other two are context.
     also=("version", "vendor", "path"))}
 

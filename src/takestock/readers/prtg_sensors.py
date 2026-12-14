@@ -32,7 +32,7 @@ column          needed      what it holds
 
 The API writes most columns twice, the second as a raw value (``status_raw``
 in XML, ``Status(RAW)`` in CSV); the raw one is read where there is one. CSV
-headings are read in English.
+headings and messages are read in English.
 
 **Two more tables, each optional, named in** ``settings:``:
 
@@ -86,8 +86,9 @@ is counted nowhere and is a gap.
 
 **A table that may be short.** An XML table gives its own total, and one
 holding fewer is a gap. A CSV table gives none, so one holding exactly 500
-rows (the API's default) or 50,000 (its documented most) is a gap. Rows left
-out are counted in a gap.
+rows (the API's default) or 50,000 (its documented most) is a gap, and so is
+one whose last row stops part-way. Rows left out are counted in a gap. No such
+gap does not show a CSV table to be whole.
 
 **Cannot see.** The port a check connects to; the ciphers (*"It does not
 consider the used ciphers"*, :data:`SSL_CHECK`); a certificate's key,
@@ -152,6 +153,8 @@ STATUSES: dict[str, str] = {
     "13": "Down Acknowledged", "14": "Down Partial"}
 RUNNING = frozenset({"3", "4", "5", "10", "13", "14"})
 PAUSED = frozenset({"7", "8", "9", "11", "12"})
+#: The running states in which a sensor's message says what is wrong.
+TROUBLED = frozenset({"4", "5", "13", "14"})
 
 _COUNT = "Save the table again with count= above the number of objects."
 #: Row counts a table stops at: the API's default number of items and its documented most.
@@ -164,10 +167,11 @@ READS: dict[str, _table.ReadSpec] = {
     "sensors": _table.ReadSpec(
         "PRTG sensor table", ITEM_LIMITS,
         needed=("objid", "type", "status", ("parentid", "device")), keys=("objid",),
-        also=("name", "sensor", "lastcheck", "lastvalue", "message")),
+        says_blank=("type", "status"), also=("name", "sensor", "lastcheck", "lastvalue", "message")),
     "readings": _table.ReadSpec(
         "PRTG sensor table named in settings: readings:", ITEM_LIMITS,
         needed=("objid", "lastvalue", "message"), may_be_blank=("message",), keys=("objid",),
+        says_blank=("lastvalue",),  # said of a running check, which is all that reads it
         lost="Without it the reader lacks the values its certificate and TLS checks read."),
     "devices": _table.ReadSpec(
         "PRTG device table", ITEM_LIMITS, needed=("objid", "host"), keys=("objid",),
@@ -215,6 +219,8 @@ register_informational_prefixes(SENSORS_FLAG, PAUSED_FLAG, CHECKS_FLAG, CHECKS_P
 #: A CSV heading, in lower case without spaces, whose API column has another name.
 CSV_COLUMNS = {"id": "objid", "object": "name"}
 
+#: A message that says a channel passed a limit set on it, such as the days left on a certificate.
+_LIMIT = re.compile(r"\bis (?:below|above) the (?:error|warning) limit\b", re.IGNORECASE)
 _ALERT = re.compile(r"by lookup value '([^']*)' in (?:the )?channel '([^']*)'", re.IGNORECASE)
 _CERTIFICATE = re.compile(
     r"Certificate Common Name:\s*(.*?)\s+-\s+Certificate Thumbprint:\s*([0-9A-Fa-f]+)")
@@ -245,6 +251,8 @@ class Table:
     repeated: int = 0
     #: The line a quoted cell opens on and is never closed, or 0.
     unclosed: int = 0
+    #: Whether a CSV's last row has fewer cells than there are columns.
+    stops: bool = False
 
     def has(self, *names: str) -> bool:
         return any(n in self.columns or f"{n}_raw" in self.columns for n in names)
@@ -255,6 +263,9 @@ class Table:
         if self.unclosed:
             return (f"has a quoted cell that opens in the row at line {self.unclosed:,} and is never "
                     "closed, so nothing from there on was read")
+        if self.stops:
+            return ("stops part-way through its last row (it has fewer cells than the headings), "
+                    "which was left out, so how many rows are missing after it is not known")
         if self.total is not None and self.held < self.total:
             return f"holds {self.held:,} of the {self.total:,} objects it says there are"
         if self.more:
@@ -325,19 +336,29 @@ def _read_csv(table: Table) -> None:
     with table.path.open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(chain(fh, [_table.END]))
         table.columns = [csv_column(h) for h in next(reader, [])]
-        line = reader.line_num
+        line, blank_end = reader.line_num, 0
         for raw in reader:
             first, line = line + 1, reader.line_num
             if raw and raw[-1].endswith(_table.END):
                 table.unclosed = 0 if raw == [_table.END] else first
                 break
             if not any(c.strip() for c in raw):
+                blank_end = len(raw)
                 continue
+            blank_end = 0
             table.held += 1
-            if len(raw) != len(table.columns):
+            # Counted as left out when another row follows it, and as the end of the file if none does.
+            table.cut += table.stops
+            table.stops = len(raw) < len(table.columns)
+            if len(raw) > len(table.columns):
                 table.cut += 1
-                continue
-            _add(table, dict(zip(table.columns, raw, strict=True)))
+            elif not table.stops:
+                _add(table, dict(zip(table.columns, raw, strict=True)))
+        # A last line of blank cells, fewer than a row has, is the start of a row.
+        table.stops = table.stops or 1 < blank_end < len(table.columns)
+        if table.unclosed:
+            table.cut += table.stops
+            table.stops = False
 
 
 def read_table(path: Path, content: str) -> Table:
@@ -367,11 +388,20 @@ def missing_columns(table: Table, spec: _table.ReadSpec) -> str:
     needed = [(g, (g,) if isinstance(g, str) else g) for g in spec.needed]
     lacking = [" or ".join(names) for _, names in needed if not table.has(*names)]
     if not lacking:
+        if table.stops and not table.rows:
+            return ("its last row has fewer cells than the headings, so it was taken as cut "
+                    "part-way, and no other row could be read")
         blank = [" or ".join(names) for g, names in needed if g not in spec.may_be_blank
                  and not any(value(r, *names) for r in table.rows.values())]
         return f"no row of it has a value under {' or '.join(blank)}" if blank else ""
-    return (f"it has no {', '.join(lacking)} column (it has "
-            f"{', '.join(c for c in table.columns if not c.endswith('_raw')) or 'none'})")
+    why = f"it has no {', '.join(lacking)} column"
+    # With no needed column known, a CSV's first row may be data, which a gap must not repeat.
+    if len(lacking) == len(needed):
+        return f"{why}, and none of its columns is one the reader needs"
+    own = [_table.brief(c) for c in table.columns if c.strip() and not c.endswith("_raw")]
+    more = len(own) - _table.HEADINGS_SHOWN
+    return (f"{why} (it has {', '.join(own[:_table.HEADINGS_SHOWN]) or 'only (RAW) ones'}"
+            + (f" and {more:,} more" if more > 0 else "") + ")")
 
 
 def raw_date(text: str) -> str:
@@ -406,7 +436,7 @@ def _second_not_read(table: Table, key: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _table_gaps(table: Table) -> list[coverage.Gap]:
+def _table_gaps(table: Table, spec: _table.ReadSpec) -> list[coverage.Gap]:
     """The gaps for a table that was read and may be short, or had rows left out."""
     out = []
     if table.shortfall:
@@ -427,6 +457,20 @@ def _table_gaps(table: Table) -> list[coverage.Gap]:
             impact_kind=coverage.NARROWS_CONFIDENCE,
             impact="The counts from this table are short by those rows.",
             harvest="Save the table again in one piece.", nature=coverage.LOW_FIDELITY))
+    blank = []
+    for g in spec.needed:
+        names = (g,) if isinstance(g, str) else g
+        n = sum(not value(r, *names) for r in table.rows.values())
+        if n and g not in (*spec.keys, *spec.may_be_blank, *spec.says_blank):
+            blank.append(f"{n:,} row{'' if n == 1 else 's'} with nothing under {' or '.join(names)}")
+    if blank:
+        out.append(coverage.gap(
+            coverage.NOT_MEASURED,
+            f"the PRTG table {table.path.name} has {' and '.join(blank)}",
+            impact_kind=coverage.NARROWS_CONFIDENCE,
+            impact="A device such a row is about cannot be told from another, or has no address.",
+            harvest="Look at those rows in PRTG, and save the table again if they are filled there.",
+            nature=coverage.LOW_FIDELITY))
     return out
 
 
@@ -559,6 +603,11 @@ class Sensor:
 def alerts(message: str) -> list[tuple[str, str]]:
     """Each ``(channel, value)`` a sensor message says put the sensor in alert."""
     return [(channel.strip(), val.strip()) for val, channel in _ALERT.findall(message)]
+
+
+def says_why(sensor: Sensor) -> bool:
+    """Whether a sensor's message gives a reason for its state that this reader knows."""
+    return bool(alerts(sensor.message) or _LIMIT.search(sensor.message))
 
 
 def days_left(sensor: Sensor) -> int | None:
@@ -931,7 +980,7 @@ def _second(ctx: Context, key: str, content: str, gaps: list[coverage.Gap]) -> T
     if table.problem:
         gaps.append(_second_not_read(table, key))
         return None
-    gaps += _table_gaps(table)
+    gaps += _table_gaps(table, READS[key])
     return table
 
 
@@ -975,7 +1024,7 @@ def step(ctx: Context) -> StepResult:
     why = table.problem or missing_columns(table, READS["sensors"])
     if why:
         return StepResult(gaps=[_not_read(f"{ctx.input.name} was not used, because {why}")])
-    gaps = _table_gaps(table)
+    gaps = _table_gaps(table, READS["sensors"])
     readings = _second(ctx, "readings", "sensors", gaps)
     devices = _second(ctx, "devices", "devices", gaps)
     if readings and not (table.shortfall or readings.shortfall):
@@ -1025,13 +1074,15 @@ def step(ctx: Context) -> StepResult:
 
     rows: list[CryptoAsset] = []
     checks = [s for s in sensors if s.kind]
-    unreadable = versionless = 0
+    unreadable = versionless = unexplained = 0
     endpoints: dict[tuple[str, str, str], list[Reading]] = {}
     for s in checks:
         if s.running:
             reading = read_certificate(s) if s.kind == CERTIFICATE else read_protocol(s, ctx.policy)
             unreadable += not reading.text
             versionless += OLD_PROTOCOL_FLAG in reading.flags
+            unexplained += (s.kind == CERTIFICATE and s.status in TROUBLED and bool(reading.text)
+                            and not says_why(s))
             endpoints.setdefault((s.kind, s.place.key, s.port), []).append(reading)
     for (kind, _key, _port), found_there in endpoints.items():
         row = (certificate_row if kind == CERTIFICATE else protocol_row)(found_there)
@@ -1045,6 +1096,18 @@ def step(ctx: Context) -> StepResult:
             impact_kind=coverage.NARROWS_CONFIDENCE,
             impact="Which version to turn off on those services is not known from here.",
             harvest="Save the sensor table with the message column, or open the sensors.",
+            nature=coverage.LOW_FIDELITY))
+    if unexplained:
+        gaps.append(coverage.gap(
+            coverage.NOT_MEASURED,
+            f"{plural(unexplained, 'running certificate check')} in PRTG "
+            f"{'is' if unexplained == 1 else 'are'} in a warning or down state, and the message in "
+            "the table does not say why in words this reader knows",
+            impact_kind=coverage.NARROWS_CONFIDENCE,
+            impact=("A certificate there that is not trusted, is revoked or names another host is "
+                    "not flagged as such, and its name and thumbprint may be missing."),
+            harvest=("Save the sensor table with the message column, from PRTG in English, or open "
+                     "the sensors."),
             nature=coverage.LOW_FIDELITY))
     if checks:
         row, found = checks_row(checks, unreadable)

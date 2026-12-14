@@ -55,7 +55,8 @@ def test_one_row_per_copy(result):
         "Commvault backup encryption Example-Cloud (Primary)",
         "Commvault backup encryption Example-Pool",
         "Commvault backup encryption Example-Test"]
-    assert result.gaps == []
+    gap, = result.gaps  # Example-Test, which has neither
+    assert "of its 9 rows, 1 row has nothing under encryption_enabled or" in gap
     for a in result.records:
         assert (a.data_state, a.protocol, a.software, a.source, a.host) == (
             "at-rest", "commvault-backup", "Commvault", "commvault", "")
