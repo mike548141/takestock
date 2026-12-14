@@ -659,8 +659,12 @@ private one per network. It is held as an attribute instead.
 
 When one row names identifiers that already belong to two items (a host
 name on one, an agent id on another), the items are **merged**: the key found
-through the most stable identifier is kept, the other redirects to it, and the merge is recorded with its
-date and reason. Two items an earlier ledger holds for one name in different
+through the most stable identifier is kept, the other redirects to it, and the
+merge is recorded with a date and reason. The date (`at`) is the recording date
+of the row at which they were merged, not the day the build ran. Both stay on the
+ledger's redirect line, so `merges` in `cmdb.json` lists every merge the ledger
+holds, an earlier build's included; a redirect from a ledger written before
+they were kept has neither, and is not listed there. Two items an earlier ledger holds for one name in different
 capitals are merged the same way, into the older key, when the name is next
 seen.
 
@@ -675,7 +679,7 @@ To keep keys stable across builds, pass the previous `keys.jsonl` with
 | `csv/<class>.csv` | One file per declared class, header only when the class is empty. Columns: `key`, `name`, `lifecycle_state`, `lifecycle_since`, `lifecycle_stated_by`, `lifecycle_note`, `identifiers`, `contested`, then every attribute the class carries. The three stated-state columns read `[not collected]` for an item whose state the build set. |
 | `csv/relationships.csv` | Every drawn edge: from, type, to, both names, count, unit, strength, date, qualifier. |
 | `cmdb.xlsx` | The same register as a workbook (sheets below). |
-| `keys.jsonl` | The key ledger: every key with its aliases, and every redirect. Feed it to the next build. |
+| `keys.jsonl` | The key ledger: every key with its aliases, and every redirect with its merge's date and reason. Feed it to the next build. |
 | `jira-assets/schema-and-mapping.json` | Only when asked for: the object schema and import mapping for Jira Assets |
 | `jira-assets/data.json` | Only when asked for: the register's items as one data chunk for that import |
 

@@ -1077,10 +1077,10 @@ attributes:
     refresh_interval_days: null
     expected_strength: inferred
     note: >-
-      For a certificate, the earliest date its fingerprint appears in any
-      earlier observation kept beside this one, else this observation's own
-      date. It is per certificate, so a renewal resets it, and it can be no
-      earlier than the oldest observation kept.
+      For a certificate, the earliest date any source read its fingerprint, in
+      this observation or an earlier one kept beside it. It is per certificate,
+      so a renewal resets it, and it can be no earlier than the oldest
+      observation kept.
   environment:
     refresh_interval_days: 365
     expected_strength: inferred

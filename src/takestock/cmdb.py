@@ -713,6 +713,11 @@ class KeyLedger:
     Feed it a previous build's :meth:`records` (``keys.jsonl``) and the same
     thing keeps the same key across builds. Host, DNS and certificate names
     match whatever their capitals; every spelling is kept as an alias.
+
+    ``merges`` is every merge the ledger holds, an earlier build's included:
+    the key ``kept``, the one ``retired``, the ``reason``, and ``at``, the
+    recording date of the row at which they were merged. That is not the day
+    the build ran, which can be any later day.
     """
 
     prefix = "CI-"
@@ -758,10 +763,16 @@ class KeyLedger:
         return sorted(self._aliases)
 
     def records(self) -> list[dict[str, Any]]:
-        """The ledger as plain rows, for ``keys.jsonl``."""
+        """The ledger as plain rows, for ``keys.jsonl``.
+
+        A redirect carries its merge's ``at`` and ``reason``; one read from a
+        ledger written before they were kept has neither.
+        """
+        why = {m["retired"]: {"at": m["at"], "reason": m["reason"]} for m in self.merges}
         return [{"key": key, "aliases": [vars(a) for a in aliases]}
                 for key, aliases in sorted(self._aliases.items())] + [
-            {"redirect": old, "to": new} for old, new in sorted(self._redirects.items())]
+            {"redirect": old, "to": new, **why.get(old, {})}
+            for old, new in sorted(self._redirects.items())]
 
     @classmethod
     def from_records(cls, records: Iterable[Mapping[str, Any]],
@@ -770,7 +781,11 @@ class KeyLedger:
         ledger = cls(schema)
         for record in records:
             if "redirect" in record:
-                ledger._redirects[str(record["redirect"])] = str(record["to"])
+                old, new = str(record["redirect"]), str(record["to"])
+                ledger._redirects[old] = new
+                if record.get("at") and record.get("reason"):
+                    ledger.merges.append({"at": str(record["at"]), "reason": str(record["reason"]),
+                                          "kept": new, "retired": old})
                 continue
             key = str(record["key"])
             ledger._aliases[key] = [Alias(**a) for a in record.get("aliases", [])]
@@ -798,8 +813,9 @@ class KeyLedger:
         """The key for an item seen under ``candidates`` (kind, identifier) pairs.
 
         Mints a key when none matches. When the identifiers match two or more
-        existing keys they are merged, which needs ``merged_at`` and
-        ``reason``: the merge is recorded and the retired key redirects. Two
+        existing keys they are merged, which needs ``merged_at`` (the recording
+        date of the row in hand) and ``reason``: both are recorded with
+        the merge (:attr:`merges`) and the retired key redirects. Two
         keys an earlier ledger gave one name in different capitals are merged
         the same way, into the older, with that as the reason.
         """
@@ -1285,6 +1301,18 @@ def _address_or_absence(value: str) -> str | Absence:
     return Absence("not-measured", note="this reading carries no address")
 
 
+def _note_cert_dates(index: dict[str, str], rows: object) -> None:
+    """Put in ``index`` the earliest date ``rows`` read each certificate, where it is earlier."""
+    for row in rows if isinstance(rows, list) else []:
+        extra = row.get("extra") if isinstance(row, dict) else None
+        if not isinstance(extra, dict):
+            continue
+        sha = str(extra.get("cert_sha256") or "")
+        seen = str(row.get("collected_at") or "")
+        if sha and _ISO_DATE.match(seen) and (sha not in index or seen < index[sha]):
+            index[sha] = seen
+
+
 def _cert_first_seen(observations_root: Path, before: str) -> dict[str, str]:
     """Certificate fingerprint to the earliest date any earlier observation saw it."""
     index: dict[str, str] = {}
@@ -1295,14 +1323,7 @@ def _cert_first_seen(observations_root: Path, before: str) -> dict[str, str]:
             rows = json.loads((entry / "assets.json").read_text())
         except (OSError, ValueError):
             continue
-        for row in rows if isinstance(rows, list) else []:
-            extra = row.get("extra") if isinstance(row, dict) else None
-            if not isinstance(extra, dict):
-                continue
-            sha = str(extra.get("cert_sha256") or "")
-            seen = str(row.get("collected_at") or "")
-            if sha and _ISO_DATE.match(seen) and (sha not in index or seen < index[sha]):
-                index[sha] = seen
+        _note_cert_dates(index, rows)
     return index
 
 
@@ -1593,7 +1614,7 @@ class _Builder:
         self._edge_dates: dict[Any, tuple[str, str]] = {}
         self._release_of: dict[str, str] = {}
         self._environment_said: set[tuple[str, str]] = set()
-        self._cert_history: dict[str, str] | None = None
+        self._cert_seen: dict[str, str] | None = None
         self._plan: list[dict[str, Any]] = []
         self._plan_actor: Actor | None = None
         if ip_plan is not None:
@@ -1897,6 +1918,7 @@ class _Builder:
                                count=count, qualifier=qualifier, unit=unit))
 
     def assert_facts(self) -> None:
+        shown = self._certs_shown()
         for asset in self.assets:
             self._recording = self._recorded_on(asset)
             key = self._key_of(asset)
@@ -1915,6 +1937,9 @@ class _Builder:
                     self._software_facts(None, asset, strength, seen, actor)
                 continue
             for attribute, value in self._attributes(asset, extra).items():
+                if (attribute == "first_discovered"
+                        and shown.get(key, extra.get("cert_sha256")) != extra.get("cert_sha256")):
+                    continue  # the date of another certificate this host has had
                 own = next((f for f in _OWN_DATED_FACTS if f[0] == attribute), None)
                 if own is not None:
                     self._say_own_dated(key, attribute, value, strength, asset, extra,
@@ -2102,13 +2127,34 @@ class _Builder:
                         source=str(env.get("source") or "")))
 
     def _first_discovered(self, extra: Mapping[str, Any], own: str) -> str:
+        """The earliest day the row's certificate was read, here or in an earlier observation."""
         sha = str(extra.get("cert_sha256") or "")
-        if not sha or not obsarchive.is_stamp(self.dir.name):
-            return own
-        if self._cert_history is None:
+        if self._cert_seen is None:
             here = self.dir.resolve()
-            self._cert_history = _cert_first_seen(here.parent, here.name)
-        return min(self._cert_history.get(sha, own), own)
+            self._cert_seen = (_cert_first_seen(here.parent, here.name)
+                               if obsarchive.is_stamp(self.dir.name) else {})
+            _note_cert_dates(self._cert_seen, self.assets)
+        return min(self._cert_seen.get(sha, own), own) if sha else own
+
+    def _certs_shown(self) -> dict[str, str]:
+        """The fingerprint the register publishes for each certificate item.
+
+        An item is a host's certificate, so rows read before and after a
+        renewal hold two. The date it was first seen is stated for this one.
+        """
+        best: dict[str, tuple[int, str, str]] = {}
+        for asset in self.assets:
+            sha = str((asset.get("extra") or {}).get("cert_sha256") or "")
+            if asset.get("data_state") != "certificate" or not sha:
+                continue
+            key = self._key_of(asset)
+            if key is None:
+                continue
+            strength = capped_strength(self.schema, "certificate_sha256", _strength_for(asset))
+            rank = (_STRENGTH_RANK[strength], _invert_date(self._seen_at(asset)), sha)
+            if key not in best or rank[:2] < best[key][:2]:
+                best[key] = rank
+        return {key: sha for key, (_, _, sha) in best.items()}
 
     def _attributes(self, asset: Mapping[str, Any], extra: Mapping[str, Any]) -> dict[str, Any]:
         """Attribute values a row states about its own item."""
@@ -2813,7 +2859,7 @@ def register_payload(register: Cmdb, *, title: str = "", organisation: str = "",
         "populations": [p.payload() for p in register.populations],
         "absence": {"recorded_by_reason": dict(sorted(absence.items())),
                     "attributes_declared_and_unasserted": unasserted},
-        "merges": register.ledger.merges,
+        "merges": sorted(register.ledger.merges, key=lambda m: (m["at"], m["retired"])),
         "facts": facts,
         "key_ledger": register.ledger.records(),
     }

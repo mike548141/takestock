@@ -1390,6 +1390,19 @@ command line or a file format, and its entry says how.
 
 ### Fixed
 
+- **A merge in the configuration register keeps its date and reason.** The key
+  ledger's redirect line carries both (`at` and `reason`), so a build that
+  reads an earlier `keys.jsonl` still lists that ledger's merges in
+  `cmdb.json`, where the list went empty before. `at` is the recording date of
+  the row at which two items were merged, not the day the build ran. A redirect
+  written before this has neither and is not listed.
+
+- **The configuration register gives a certificate the earliest date any source
+  read it.** Where two sources in one observation read it on different days,
+  `first_discovered` was the later one and marked contested. The date is of the
+  certificate whose fingerprint is published: where a host's rows hold two, as
+  around a renewal, the other's date is not stated.
+
 - **The configuration register matches a host, DNS or certificate name in any
   capitals.** Two sources that spelled one name `WEB-01` and `web-01` made two
   items. They are now one, shown in the spelling the key ledger recorded first,

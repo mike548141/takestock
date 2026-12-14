@@ -327,6 +327,25 @@ def test_a_merge_needs_a_date_and_a_reason_and_the_old_key_redirects():
                               "kept": a, "retired": b}]
 
 
+def test_a_merge_keeps_its_date_and_reason_in_the_ledger_the_next_build_reads():
+    ledger = cmdb.KeyLedger()
+    names = [("hostname", "web-01.example.test"), ("agent-id", cmdbfake.AGENT), ("serial", "SN-7")]
+    keys = [ledger.key_for([n]) for n in names]
+    ledger.key_for(names[:2], merged_at="2030-01-15", reason="one row named both")
+    again = cmdb.KeyLedger.from_records(json.loads(json.dumps(ledger.records())))
+    assert again.merges == ledger.merges and again.records() == ledger.records()
+    again.key_for(names[1:], merged_at="2030-02-15", reason="a later row named both")
+    third = cmdb.KeyLedger.from_records(again.records())
+    assert [(m["at"], m["reason"], m["kept"], m["retired"]) for m in third.merges] == [
+        ("2030-01-15", "one row named both", keys[0], keys[1]),
+        ("2030-02-15", "a later row named both", keys[0], keys[2])]
+    # A ledger written before the two were kept still redirects, and claims neither.
+    bare = cmdb.KeyLedger.from_records([{k: v for k, v in r.items() if k not in ("at", "reason")}
+                                        for r in third.records()])
+    assert bare.merges == [] and bare.redirect(keys[1]) == keys[0]
+    assert {"redirect": keys[1], "to": keys[0]} in bare.records()
+
+
 def test_a_mac_address_is_never_an_identifier():
     with pytest.raises(ValueError, match="never be an identifier"):
         cmdb.KeyLedger().key_for([("mac-address", "00:00:5e:00:53:01")])
@@ -934,6 +953,72 @@ def test_first_discovered_reads_the_earlier_observation(built):
              if i.item_class == "Certificate"}
     assert certs["www.example.test"]["first_discovered"].value == "2030-01-01"
     assert certs["api.example.test"]["first_discovered"].value == cmdbfake.DAY
+
+
+def _first_seen(tmp_path, *rows, stamp=cmdbfake.STAMP):
+    """The published fingerprint and the date it was first seen, from (source, day, fingerprint,
+    evidence) rows for one host."""
+    assets = [cmdbfake._row(name=f"certificate {source}", host="www.example.test", source=source,
+                            data_state="certificate", protocol="tls", collected_at=day,
+                            extra={"cert_sha256": sha, "evidence_strength": how})
+              for source, day, sha, how in rows]
+    register = cmdb.build(cmdbfake.write_observation(tmp_path, stamp, assets))
+    [found] = [r for r in register.resolved().values() if "first_discovered" in r]
+    return found["certificate_sha256"].value, found["first_discovered"]
+
+
+OLD, NEW = "ab" * 32, "cd" * 32
+
+
+def test_a_certificate_two_sources_read_was_first_seen_on_the_earlier_day(tmp_path):
+    for stamp in (cmdbfake.STAMP, "a-folder-with-no-date"):
+        sha, first = _first_seen(tmp_path, ("example_log", "2030-01-04", OLD, "inferred"),
+                                 ("example_scan", "2030-01-05", OLD, "measured"), stamp=stamp)
+        assert (sha, first.value, first.contested) == (OLD, "2030-01-04", False)
+
+
+def test_a_renewed_certificate_does_not_take_the_old_ones_date(tmp_path):
+    for i, order in enumerate((1, -1)):
+        rows = (("example_log", "2029-03-04", OLD, "measured"),
+                ("example_scan", "2030-01-05", NEW, "measured"))
+        sha, first = _first_seen(tmp_path / str(i), *rows[::order])
+        assert (sha, first.value, first.contested) == (NEW, "2030-01-05", False)
+
+
+def test_the_date_and_the_fingerprint_published_are_one_certificates(tmp_path):
+    """The stronger reading gives the fingerprint, so it gives the date, though another is newer."""
+    sha, first = _first_seen(tmp_path, ("example_scan", "2030-01-04", OLD, "measured"),
+                             ("example_log", "2030-01-05", NEW, "inferred"))
+    assert (sha, first.value) == (OLD, "2030-01-04")
+
+
+def test_a_register_still_lists_an_earlier_builds_merges(tmp_path):
+    def agent(name, **fields):
+        extra = {"agent_id": cmdbfake.AGENT, "host_type": "Server"}
+        return cmdbfake._row(name=name, data_state="at-rest", source="example_agent", extra=extra,
+                             **fields)
+    rows = [cmdbfake._row(name="tls", host="web-01.example.test", port="443", protocol="tls"),
+            agent("agent"), agent("both", host="web-01.example.test")]
+    obs = cmdbfake.write_observation(tmp_path, assets=rows)
+    first = cmdb.build_register(obs)
+    assert len(first["merges"]) == 1
+    keys = tmp_path / "keys.jsonl"
+    keys.write_text("".join(json.dumps(r) + "\n" for r in first["key_ledger"]))
+    assert cmdb.build_register(obs, keys=keys)["merges"] == first["merges"]
+
+
+def test_merges_are_listed_by_date_whatever_order_the_ledger_holds_them_in(tmp_path):
+    obs = cmdbfake.write_observation(tmp_path, assets=[
+        cmdbfake._row(name="tls", host="web-01.example.test", port="443", protocol="tls")])
+    ledger = cmdb.KeyLedger()
+    keys = [ledger.key_for([("serial", f"SN-{n}")]) for n in range(3)]
+    ledger.merges += [{"at": at, "reason": "one row named both", "kept": keys[0], "retired": old}
+                      for at, old in (("2030-01-09", keys[1]), ("2030-01-02", keys[2]))]
+    ledger._redirects.update({k: keys[0] for k in keys[1:]})
+    path = tmp_path / "keys.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in ledger.records() if r.get("key") not in keys[1:]))
+    assert [m["at"] for m in cmdb.build_register(obs, keys=path)["merges"]] == [
+        "2030-01-02", "2030-01-09"]
 
 
 def test_a_name_carries_its_addresses_and_exposure(built):
