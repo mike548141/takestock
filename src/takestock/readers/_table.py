@@ -530,6 +530,9 @@ class Reading:
         out += [f"{_rows(n, noun)} with nothing under {shown}" for shown, n in self.keyless.items()]
         said = [f"{_listed(out)} {'was' if sum((self.misshapen, *self.keyless.values())) == 1 else 'were'} "
                 "left out"] if out else []
+        # Blanks alone lose no row and no value, so the gap must not say one was left out;
+        # a file cut short has lost its last row, and the gap beside this one says so.
+        lost = bool(out or self.unreadable or self.cut)
         for f, n in self.unreadable.items():
             kind, read_as = (("date", "read as no date") if f in self.spec.dates else
                              ("value", "left out") if f in self.spec.forms else
@@ -546,9 +549,11 @@ class Reading:
             return None
         return coverage.gap(
             coverage.NOT_MEASURED,
-            f"{self._label} was not read in full: of its {_rows(self.held, noun)}, {'; '.join(said)}",
+            f"{self._label} {'was not read in full' if lost else 'has blank cells'}: "
+            f"of its {_rows(self.held, noun)}, {'; '.join(said)}",
             impact_kind=coverage.NARROWS_CONFIDENCE,
-            impact=("The figures from this file do not include what was left out."
+            impact=(("The figures from this file do not include what was left out." if lost else
+                     "Every row was read.")
                     + (" A row with a blank there may be counted as one it is not."
                        if self.blank else "")),
             harvest=(f"Look at those {noun}s in the file, and export it again if they were damaged "

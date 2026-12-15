@@ -1134,7 +1134,8 @@ command line or a file format, and its entry says how.
   names the missing columns, where a renamed column used to read as blank. Rows
   and cells that cannot be read are left out and counted in a gap. In a CSV file
   or a workbook, rows with nothing under a column the answer rests on are counted
-  there too. A CSV file whose last row has fewer cells than its headings and than
+  there too, and where that is all that is wrong the gap says every row was
+  read. A CSV file whose last row has fewer cells than its headings and than
   the rows before it is read without that row, with a gap saying it stops short;
   where an earlier row is as short and another longer, the row is kept and the
   gap says the file may stop short.

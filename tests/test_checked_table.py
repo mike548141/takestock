@@ -215,8 +215,14 @@ def test_rows_with_nothing_under_a_needed_column_are_kept_and_counted(tmp_path):
     got = _read(tmp_path, *rows)
     gap, = got.gaps()
     assert len(got.rows) == 4 and gap.kind == coverage.NOT_MEASURED
-    assert gap.endswith("of its 4 rows, 2 rows have nothing under ID or Serial")
-    assert "may be counted as one it is not" in gap.impact
+    assert gap == ("the example export x.csv has blank cells: of its 4 rows, 2 rows have nothing "
+                   "under ID or Serial")
+    assert gap.impact == ("Every row was read. A row with a blank there may be counted as one it "
+                          "is not.")
+    lost, = _read(tmp_path, *rows, "e,some,i5,,,").gaps()
+    assert " was not read in full: " in lost and "do not include what was left out" in lost.impact
+    short, blanks = _read(tmp_path, *rows, "e,5").gaps()
+    assert " stops short: " in short and "Every row was read" not in blanks.impact
     blank = dataclasses.replace(SPEC, may_be_blank=(("id", "serial"),))
     assert _read(tmp_path, *rows, spec=blank).gaps() == []
 
