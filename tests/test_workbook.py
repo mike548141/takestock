@@ -111,7 +111,7 @@ def test_one_row_per_asset_in_the_declared_columns(tmp_path):
     assert first["must_reading"] == "Settled"
     assert first["dispensation"] == dispensation.STATE_LABEL[dispensation.NO_DISPENSATION]
     assert ws.freeze_panes == "A2"
-    assert ws.auto_filter.ref == f"A1:AN{ws.max_row}"
+    assert ws.auto_filter.ref == f"A1:AP{ws.max_row}"
     assert ws.column_dimensions["A"].width == workbook.WIDTHS["data_state"]
     assert ws.column_dimensions["D"].width == workbook.DEFAULT_WIDTH
 
@@ -204,7 +204,7 @@ def test_the_facts_are_measured_off_the_rows():
     facts = workbook.readme_facts([MARKED, PROPOSED, PLAIN], rows, workbook.COLUMNS,
                                   title="Estate", audience="Technical")
     assert set(facts) == workbook.FACTS
-    assert facts["assets"] == 3 and facts["hosts"] == 3 and facts["columns"] == 40
+    assert facts["assets"] == 3 and facts["hosts"] == 3 and facts["columns"] == len(workbook.COLUMNS) == 42
     assert (facts["first"], facts["last"]) == ("2030-01-02", "2030-03-05")
     assert facts["span_part"] and not facts["span_whole"]
     assert (facts["fresh"], facts["counted"]) == (2, 3)
@@ -285,7 +285,7 @@ def test_gap_headings_can_be_reworded(tmp_path):
 def test_the_dictionary_names_every_column_and_value(tmp_path):
     rows = values(write(tmp_path)["Data dictionary"])
     assert rows[0] == ("Column", "What it holds")
-    assert [r[0] for r in rows[1:41]] == [workbook.Wording().header(c)
+    assert [r[0] for r in rows[1:43]] == [workbook.Wording().header(c)
                                           for c in workbook.COLUMNS]
     headings = [r[0] for r in rows if r[1] == "What the value in that column means"]
     assert headings == [workbook.VOCABULARY_HEADINGS[k] for k in workbook.VOCABULARIES]
@@ -360,3 +360,18 @@ def test_column_widths_follow_the_layout(tmp_path):
     assert [wb["Control readings"].column_dimensions[c].width for c in "ABCD"] == [1, 2, 3, 4]
     assert [wb["Summary"].column_dimensions[c].width for c in "ABCDEF"] == [5, 6, 7, 8, 9, 10]
     assert [wb["Data dictionary"].column_dimensions[c].width for c in "AB"] == [11, 12]
+
+
+# ── why a verdict is below acceptable ───────────────────────────────────────
+
+
+def test_a_weak_row_says_why_and_what_would_change_it(tmp_path):
+    weak = asset("web-04", verdict="weak", flags=["drive-unencrypted"], data_state="at-rest")
+    ws = write(tmp_path, assets=(weak, PROPOSED, PLAIN))["Inventory"]
+    at = {c: i for i, c in enumerate(workbook.COLUMNS)}
+    assert at["verdict_reason"] == at["verdict"] + 1 and at["verdict_change"] == at["verdict"] + 2
+    first, *others = values(ws)[1:]
+    assert first[at["verdict_reason"]].startswith("The drive is not encrypted.")
+    assert first[at["verdict_change"]].startswith("Turn on drive encryption")
+    for row in others:
+        assert not row[at["verdict_reason"]] and not row[at["verdict_change"]]

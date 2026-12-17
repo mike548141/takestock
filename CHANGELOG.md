@@ -9,6 +9,16 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **The workbook says why a verdict is weak.** Two columns follow the verdict
+  in the Inventory sheet: why it is below acceptable (each cause, what was
+  read that shows it, and why it matters) and what would have to change. A TLS
+  service's cipher suites are grouped by what is wrong with them, and where
+  every cause is an algorithm or version the baseline grades weak, the change
+  also says what the rest of the row would then grade. A service an outside
+  provider operates names who can make the change. Both are blank when the
+  verdict is acceptable or better, and when nothing could be graded. From
+  Python, `verdict_reasons.reasons` returns the same causes one by one.
+
 - **The `openshift_export` reader reads plain `oc get` exports.** A folder of
   `<cluster>-<kind>.txt` files (cluster version, nodes, node sizes, pods,
   workloads, routes, services, operator subscriptions) is read without

@@ -214,6 +214,16 @@ def vendor_endpoint(entry: dict) -> str:
             f"procurement requirement, not a setting the organisation can change")
 
 
+
+_OPERATOR = re.compile(r", operated by (.+?)(?= — carries |\. Vendor-operated: )")
+
+
+def operator_of(role: str) -> str:
+    """The provider named in a role :func:`vendor_endpoint` wrote, or an empty string."""
+    found = _OPERATOR.search(role)
+    return found.group(1) if found else ""
+
+
 def ssh_service(host: str) -> str:
     """An SSH listener."""
     if not host:

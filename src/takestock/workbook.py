@@ -13,8 +13,9 @@ order:
     the sheet beside it, and a paragraph may be written only when one of those
     facts holds.
 ``Inventory``
-    One row per asset, in the columns of :data:`COLUMNS`: identity, the grade
-    and the standards reading beside it, how far the evidence goes, where it
+    One row per asset, in the columns of :data:`COLUMNS`: identity, the grade,
+    why it is below acceptable and what would change that (written by
+    :mod:`~takestock.verdict_reasons`), the standards reading beside it, how far the evidence goes, where it
     came from, the decision recorded against it, post-quantum readiness, any
     MUST-level control of the New Zealand Information Security Manual that the
     asset does not meet and whether a dispensation stands behind the wait, and
@@ -62,8 +63,9 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import config, coverage, depth, dispensation, disposition, lifecycle
+from . import config, coverage, depth, dispensation, disposition, lifecycle, verdict_reasons
 from .model import NA_VERDICT, PQ_BASES, PQ_MEANING, PQ_VALUES, CryptoAsset
+from .policy import Policy
 
 SHEET_READ_ME = "Read me"
 SHEET_INVENTORY = "Inventory"
@@ -73,14 +75,16 @@ SHEET_DICTIONARY = "Data dictionary"
 #: The Inventory sheet's columns, left to right. Most are
 #: :class:`~takestock.model.CryptoAsset` fields of the same name; three are
 #: computed per row from the dispensation assessment (``must_breach``,
-#: ``must_reading``, ``dispensation``), and two list fields are joined
+#: ``must_reading``, ``dispensation``), two from the verdict's causes
+#: (``verdict_reason``, ``verdict_change``), and two list fields are joined
 #: (``flags`` with commas, ``protocol_versions`` with spaces).
 COLUMNS: tuple[str, ...] = (
     # what and where
     "data_state", "protocol", "software", "version", "host", "port", "serial", "role",
-    # the grade, and the standards reading beside it
-    "verdict", "standards_verdict", "standards_requirement", "standards_observed",
-    "standards_citation",
+    # the grade, why it is below acceptable and what would change it, and the
+    # standards reading beside it
+    "verdict", "verdict_reason", "verdict_change", "standards_verdict",
+    "standards_requirement", "standards_observed", "standards_citation",
     # how far the evidence goes and where it came from
     "evidence_depth", "source_class", "source_name", "collected_at",
     # the decision, its size and its deadline
@@ -103,7 +107,7 @@ COLUMNS: tuple[str, ...] = (
 #: paragraph-long cell is capped at 60 so one row does not grow very tall.
 WIDTHS: Mapping[str, int] = {
     "data_state": 18, "protocol": 14, "software": 26, "host": 30, "serial": 20,
-    "role": 52,
+    "role": 52, "verdict_reason": 60, "verdict_change": 60,
     "standards_requirement": 40, "standards_observed": 46, "standards_citation": 40,
     "evidence_depth": 22, "source_name": 46,
     "disposition": 20, "effort_group": 34,
@@ -203,6 +207,12 @@ COLUMN_MEANINGS: Mapping[str, str] = {
     "serial": "The hardware serial number, where a source supplied one.",
     "role": "What the asset is, in plain words.",
     "verdict": "The grade of the cryptography against the baseline.",
+    "verdict_reason": "Why the verdict is below acceptable: each cause, what was read that "
+                      "shows it, and why it matters. Blank when the verdict is acceptable or "
+                      "better, and when nothing could be graded.",
+    "verdict_change": "What would have to change for the verdict to improve, and who can make "
+                      "the change where a provider operates the service. Blank when the reason "
+                      "is.",
     "standards_verdict": "Whether the asset conforms to a named external standard; a "
                          "separate reading from the verdict.",
     "standards_requirement": "The requirement of that standard that is not met.",
@@ -504,12 +514,13 @@ def build(assets: Iterable[CryptoAsset], summary: Mapping[str, Any], *,
     palette = palette or Palette()
     layout = layout or Layout()
     assets = list(assets)
-    rows = dispensation.payload(
-        assets, config.load_baseline() if baseline is None else baseline, records)["rows"]
+    baseline = config.load_baseline() if baseline is None else baseline
+    rows = dispensation.payload(assets, baseline, records)["rows"]
     wb = Workbook()
     inventory = wb.active
     inventory.title = SHEET_INVENTORY
-    _inventory(inventory, assets, rows, wording, palette, layout, row_hook)
+    _inventory(inventory, assets, rows, wording, palette, layout, row_hook,
+               Policy(dict(baseline)))
     _summary(wb.create_sheet(SHEET_SUMMARY), summary, wording, layout)
     _read_me(wb.create_sheet(SHEET_READ_ME, 0),
              readme_facts(assets, rows, COLUMNS, title=title, note=note, audience=audience),
@@ -546,7 +557,7 @@ def write(path: Path, assets: Iterable[CryptoAsset], summary: Mapping[str, Any],
 
 def _inventory(ws: Any, assets: list[CryptoAsset], rows: list[dict[str, Any]],
                wording: Wording, palette: Palette, layout: Layout,
-               row_hook: RowHook | None) -> None:
+               row_hook: RowHook | None, policy: Policy) -> None:
     from openpyxl.styles import Alignment, Font, PatternFill  # type: ignore[import-untyped]
     from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
 
@@ -558,6 +569,8 @@ def _inventory(ws: Any, assets: list[CryptoAsset], rows: list[dict[str, Any]],
         values = asdict(asset)
         values["flags"] = ", ".join(asset.flags)
         values["protocol_versions"] = " ".join(asset.protocol_versions)
+        values["verdict_reason"] = verdict_reasons.reason_text(asset, policy)
+        values["verdict_change"] = verdict_reasons.change_text(asset, policy)
         values["must_breach"] = ", ".join(sorted({b["control"] for b in row["breaches"]}))
         values["must_reading"] = reading_cell(row["breaches"])
         state = row["state"]
