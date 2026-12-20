@@ -5,4 +5,4 @@ against a published baseline, and renders the result as a CycloneDX
 cryptographic bill of materials and related registers.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

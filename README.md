@@ -17,7 +17,7 @@ and writes:
 | **Requirements** | Requirements derived from the findings, written from public standards, ready to put to a supplier | `takestock requirements` |
 | **Mail path map** | The routes mail takes for an organisation's domains, the transport and signing on each hand-over, who sends as each domain, volumes, and what each domain publishes | `takestock mailpath` |
 
-> **Status:** version 0.1.0, alpha. The commands work end to end on the
+> **Status:** version 0.1.1, alpha. The commands work end to end on the
 > sample organisation below; the command line and file formats may still
 > change before 1.0, and [`CHANGELOG.md`](CHANGELOG.md) records each change.
 
@@ -28,7 +28,7 @@ takestock needs Python 3.11 or later. From a clone of this repository:
 ```bash
 make venv                 # .venv with takestock installed in editable mode, plus the dev tools
 . .venv/bin/activate
-takestock --version       # takestock 0.1.0
+takestock --version       # takestock 0.1.1
 ```
 
 Or into an environment of your own: `pip install -e .` (add `'.[dev]'` for
