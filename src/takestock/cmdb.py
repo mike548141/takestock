@@ -2475,7 +2475,7 @@ def _as_states(states: Sequence[Any] | Path | str | None) -> tuple[StatedState, 
         return ()
     if isinstance(states, (str, Path)):
         return read_states(states)
-    given = tuple(states)
+    given: tuple[Any, ...] = tuple(states)
     if all(isinstance(s, StatedState) for s in given):
         return given
     return read_states(given)

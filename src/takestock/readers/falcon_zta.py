@@ -359,8 +359,8 @@ def _unassessed_gap(unassessed: list[dict[str, Any]], assessed: list[dict[str, A
 def _checked(path: Path, rows: list[Any], machines: Mapping[str, dict[str, Any]],
              lens: Mapping[str, str]) -> _table.Reading:
     """The machines' events against :data:`READS`, with the graded items no machine carries."""
-    items = [e["assessments"] if isinstance(e.get("assessments"), dict) else {}
-             for e in machines.values()]
+    items: list[dict[str, Any]] = [
+        e["assessments"] if isinstance(e.get("assessments"), dict) else {} for e in machines.values()]
     spec = READS["assessments"]
     if any(i in held for held in items for i in lens):  # else no machine is graded, which has its own gap
         spec = dataclasses.replace(spec, optional={**spec.optional, **{

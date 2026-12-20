@@ -897,7 +897,7 @@ def build(assets: Sequence[CryptoAsset], summary: Mapping, target: Mapping, *,
         if entry and rec["observed"]:
             seen_for.setdefault(entry, []).append(vendor)
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     for e in declared:
         name = str(e.get("name", "")).strip()
         vendors = sorted(seen_for.get(name, []))
