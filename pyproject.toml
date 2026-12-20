@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "takestock"
-version = "0.1.0"
+version = "0.1.1"
 description = "Take stock of an IT estate: a cryptographic bill of materials, a configuration register and an IP plan."
 readme = "README.md"
 requires-python = ">=3.11"

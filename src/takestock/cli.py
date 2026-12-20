@@ -18,6 +18,7 @@ from pathlib import Path
 from . import __version__, carry, comply, config
 from .exits import EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, guarded
 from .observe import ObserveRefused, Options, observe
+from .util import in_observation
 
 EXIT_CODES = f"""\
 exit codes:
@@ -175,7 +176,7 @@ def _observe(args: argparse.Namespace) -> int:
 def _cmdb(args: argparse.Namespace) -> int:
     from . import cmdb
     register = cmdb.build_register(args.observation, keys=args.keys)
-    for path in cmdb.write_outputs(register, args.out or args.observation / "cmdb"):
+    for path in cmdb.write_outputs(register, args.out or in_observation(args.observation, "cmdb")):
         print(path)
     return EXIT_CLEAN
 
@@ -212,7 +213,7 @@ def _requirements(args: argparse.Namespace) -> int:
     from . import requirements
     assets, gaps = requirements.load_observation(args.observation)
     reqs = requirements.derive(assets, requirements.load_catalogue(args.catalogue), gaps)
-    paths = requirements.write_outputs(reqs, args.out or args.observation / "requirements",
+    paths = requirements.write_outputs(reqs, args.out or in_observation(args.observation, "requirements"),
                                        source=args.observation.resolve().name)
     for p in paths.values():
         print(p)

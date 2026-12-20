@@ -68,6 +68,7 @@ from typing import Any
 from . import depth, obsarchive
 from .config import data_file, load_yaml_strict
 from .exits import EXIT_CLEAN, guarded
+from .util import in_observation
 
 MEASURED = "measured"
 REPORTED = "reported"
@@ -1503,7 +1504,7 @@ def _main(argv: Sequence[str] | None) -> int:
     parser.add_argument("--keys", type=Path,
                         help="an earlier build's keys.jsonl, so items keep their keys")
     args = parser.parse_args(argv)
-    out = args.out or args.observation / "cmdb"
+    out = args.out or in_observation(args.observation, "cmdb")
     register = build_register(args.observation, keys=args.keys)
     for path in write_outputs(register, out):
         print(path)

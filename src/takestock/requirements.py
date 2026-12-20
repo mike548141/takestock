@@ -28,6 +28,7 @@ from . import config, coverage
 from .exits import guarded
 from .model import CryptoAsset, load_assets
 from .policy import Policy
+from .util import fresh_file, real_folder
 
 CATALOGUE_FILE = "requirements-catalogue.yaml"
 
@@ -407,12 +408,14 @@ def write_outputs(reqs: Sequence[Requirement], out_dir: str | Path,
                   source: str = "", stem: str = "requirements") -> dict[str, Path]:
     """Write ``<stem>.md``, ``<stem>.xlsx`` and ``<stem>.json`` into ``out_dir``.
 
-    Returns the three paths keyed by format.
+    Returns the three paths keyed by format. Raises ``ValueError`` when
+    ``out_dir`` is a link: by default it sits in the observation folder, which
+    may have come from someone else. A file or link already standing at a name
+    written is replaced, never written through.
     """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    paths = {"md": out / f"{stem}.md", "xlsx": out / f"{stem}.xlsx",
-             "json": out / f"{stem}.json"}
+    out = real_folder(Path(out_dir))
+    paths = {"md": fresh_file(out / f"{stem}.md"), "xlsx": fresh_file(out / f"{stem}.xlsx"),
+             "json": fresh_file(out / f"{stem}.json")}
     paths["md"].write_text(to_markdown(reqs, source=source))
     write_xlsx(reqs, paths["xlsx"])
     paths["json"].write_text(json.dumps(to_json(reqs, source), indent=2) + "\n")

@@ -9,7 +9,12 @@ then removes the folder.
 
 Readers never need to know which observations are archived:
 :func:`observations` lists folders and archives together, unpacking an
-archive on demand into ``observations/.unpacked/``.
+archive on demand into ``observations/.unpacked/``. A manifest and its
+archives may come from someone else, so neither is trusted to say where files
+go: an entry that names a place outside its own folder, or an archive member
+the manifest does not list as it stands, is refused, and so is an unpacking
+holding a link that leads outside it. An earlier unpacking is reused only while
+it holds no such link.
 
 Members are stored in three tiers, lightest first, so a reader wanting only
 the bill of materials stops early: the top-level results and the raw
@@ -26,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -37,7 +43,7 @@ SCHEMA = "takestock.observation-archive/1"
 SUFFIX = ".tgz"
 UNPACKED = ".unpacked"
 _DONE = ".complete"
-_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{4}Z$")
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{4}Z")
 
 _LIGHT = ("bom.cdx.json", "assets.json", "summary.json")
 _LIGHT_RAW = "raw/ct-"
@@ -80,7 +86,7 @@ def _tier(rel: str) -> int:
 
 def is_stamp(name: str) -> bool:
     """True when ``name`` is an observation time stamp."""
-    return bool(_STAMP.match(name))
+    return bool(_STAMP.fullmatch(name))
 
 
 def _hash_stream(f: IO[bytes]) -> str:
@@ -113,10 +119,52 @@ _MEMBER_KEYS = {"path", "type", "bytes", "sha256", "mtime", "target"}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def check_shape(manifest: dict) -> list[str]:
-    """Problems with a manifest's shape: a non-digest hash, or an unexpected key."""
+def _plain_path(rel: object) -> bool:
+    """True for a relative path that stays inside the folder it is joined to.
+
+    Judged on its text alone: no leading ``/``, and no empty, ``.`` or ``..``
+    segment. A folder on disk may still be a link, which :func:`_place`
+    checks.
+    """
+    return (isinstance(rel, str) and "\0" not in rel
+            and not any(part in ("", ".", "..") for part in rel.split("/")))
+
+
+def _placement_problems(entry: dict) -> list[str]:
+    """What an entry says about where files go that a reader may not follow."""
+    stamp = entry.get("observation")
     problems = []
+    seen: set[str] = set()
+    if not is_stamp(str(stamp)):
+        problems.append(f"{stamp}: observation is not a time stamp")
+    if entry.get("archive") != f"{stamp}{SUFFIX}":
+        problems.append(f"{stamp}: archive is not named {stamp}{SUFFIX}")
+    for m in entry["members"]:
+        where = f"{stamp}/{m.get('path')}"
+        if not _plain_path(m.get("path")):
+            problems.append(f"{where}: path is not a plain relative path")
+            continue
+        if m["path"] in seen:
+            problems.append(f"{where}: path is listed twice")
+        seen.add(m["path"])
+    return problems
+
+
+def check_shape(manifest: dict) -> list[str]:
+    """Problems with a manifest's shape.
+
+    A non-digest hash, an unexpected key, an observation that is not a time
+    stamp, an archive not named after its observation, a member path that is
+    not a plain relative one, or an observation or a member's path listed
+    twice, since a check of one entry says nothing about the other.
+    """
+    problems = []
+    stamps: set[str] = set()
     for a in manifest["archives"]:
+        problems += _placement_problems(a)
+        if str(a.get("observation")) in stamps:
+            problems.append(f"{a.get('observation')}: observation is listed twice")
+        stamps.add(str(a.get("observation")))
         if not _HEX64.match(str(a.get("sha256", ""))):
             problems.append(f"{a.get('observation')}: archive sha256 is not a digest")
         for m in a["members"]:
@@ -136,7 +184,10 @@ def write_manifest(root: Path, manifest: dict) -> None:
     manifest["archives"].sort(key=lambda a: a["observation"])
     text = json.dumps(manifest, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
     tmp = root / f"{MANIFEST}.part"
-    tmp.write_text(text)
+    # Made anew: a link left at this name would carry the write somewhere else.
+    tmp.unlink(missing_ok=True)
+    with tmp.open("x") as f:
+        f.write(text)
     os.replace(tmp, root / MANIFEST)
 
 
@@ -193,8 +244,9 @@ def archive(obs: Path) -> dict:
     """Pack ``obs`` into ``<stamp>.tgz`` beside it and return its manifest entry."""
     dest = obs.parent / f"{obs.name}{SUFFIX}"
     tmp = obs.parent / f"{obs.name}{SUFFIX}.part"
+    tmp.unlink(missing_ok=True)
     described = []
-    with tarfile.open(tmp, "w:gz") as tar:
+    with tarfile.open(tmp, "x:gz") as tar:
         for rel, p in _members(obs):
             info = tar.gettarinfo(p, arcname=f"{obs.name}/{rel}")
             if info.islnk():
@@ -220,6 +272,13 @@ def archive(obs: Path) -> dict:
     }
 
 
+def _same_kind(info: tarfile.TarInfo, m: dict) -> bool:
+    """True when an archive member is of the type, and has the link target, its entry lists."""
+    if m.get("type") == "symlink":
+        return info.issym() and info.linkname == m.get("target")
+    return m.get("type") == "file" and info.isfile()
+
+
 def archive_matches(root: Path, entry: dict) -> list[str]:
     """Differences between an archive file and its manifest entry; [] when equal."""
     path = archive_file(root, entry)
@@ -234,13 +293,14 @@ def archive_matches(root: Path, entry: dict) -> list[str]:
     with tarfile.open(path, "r:gz") as tar:
         for info in tar:
             rel = info.name.removeprefix(prefix)
+            if rel in seen:
+                problems.append(f"in the archive twice: {rel}")
             seen.add(rel)
             m = want.get(rel)
             if m is None:
                 problems.append(f"not in the manifest: {rel}")
-            elif info.issym():
-                if m.get("target") != info.linkname:
-                    problems.append(f"differs: {rel}")
+            elif not _same_kind(info, m):
+                problems.append(f"differs: {rel}")
             elif info.isfile():
                 f = tar.extractfile(info)
                 if f is None or _hash_stream(f) != m.get("sha256"):
@@ -250,21 +310,29 @@ def archive_matches(root: Path, entry: dict) -> list[str]:
 
 
 def extract(root: Path, stamp: str, dest: Path, *, upto: int = 2) -> Path:
-    """Unpack members up to tier ``upto`` into ``dest``, checking every file's hash."""
+    """Unpack members up to tier ``upto`` into ``dest``, checking every file's hash.
+
+    Raises ``ValueError`` when the entry names a place outside its own
+    folder, when the archive has a member the manifest does not list there
+    as it stands, and when a member would be written through a link.
+    """
     entry = entry_for(read_manifest(root), stamp)
     if entry is None:
         raise FileNotFoundError(f"{stamp} is not in {MANIFEST}")
-    hashes = {m["path"]: m.get("sha256") for m in entry["members"]}
+    problems = _placement_problems(entry)
+    if problems:
+        raise ValueError(f"{MANIFEST} cannot be followed: {problems[0]}")
     prefix = f"{stamp}/"
-    dest.mkdir(parents=True, exist_ok=True)
     path = archive_file(root, entry)
     if path is None:
         raise FileNotFoundError(f"{entry['archive']} is not on this machine")
+    out = dest / stamp
+    dest.mkdir(parents=True, exist_ok=True)
     # Members are stored lightest tier first, so the read ends at the first
     # heavier one. A file registered as light after its archive was written
     # sits further in, so the read goes on, unpacking nothing more, until
     # every member the tier asks for has been found.
-    wanted = {m["path"] for m in entry["members"] if _tier(m["path"]) <= upto}
+    wanted = {m["path"]: m for m in entry["members"] if _tier(m["path"]) <= upto}
     with tarfile.open(path, "r:gz") as tar:
         for info in tar:
             rel = info.name.removeprefix(prefix)
@@ -272,26 +340,125 @@ def extract(root: Path, stamp: str, dest: Path, *, upto: int = 2) -> Path:
                 if not wanted:
                     break
                 continue
-            wanted.discard(rel)
+            m = wanted.pop(rel, None) if info.name.startswith(prefix) else None
+            if m is None:
+                raise ValueError(f"{info.name} is in {entry['archive']} twice, or is not "
+                                 f"listed there in {MANIFEST}")
+            if not _same_kind(info, m):
+                raise ValueError(f"{info.name} is not the kind of member {MANIFEST} lists")
+            got = _place(out, rel)
             tar.extract(info, dest, filter="tar")
-            got = dest / stamp / rel
-            if info.isfile() and _sha256(got) != hashes.get(rel):
+            if info.isfile() and _sha256(got) != m.get("sha256"):
                 raise ValueError(f"{stamp}/{rel} does not match {MANIFEST}")
-    return dest / stamp
+    # Checked once every member is out, since a later link can change where an
+    # earlier one leads. What reaches outside is removed before the refusal.
+    reaching = _reach_problems(out)
+    for where, _why in reaching:
+        if where is not None:
+            where.unlink()
+    if reaching:
+        raise ValueError(f"{stamp}/{reaching[0][1]}")
+    return out
+
+
+def _reach_problems(out: Path) -> list[tuple[Path | None, str]]:
+    """What in folder ``out`` reaches outside it, each with why; [] when nothing does.
+
+    A link that, followed, leads outside ``out``; a file with a second name (a
+    hard link), which may be a file elsewhere; anything that is not a file, a
+    folder or a link; and a folder that cannot be listed, since what it holds
+    cannot be checked. The path is None for a folder that cannot be listed.
+    """
+    if not out.is_dir():
+        return []
+    top = out.resolve()
+    found: list[tuple[Path | None, str]] = []
+
+    def unlisted(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else out
+        rel = where.relative_to(out).as_posix() if where.is_relative_to(out) else str(where)
+        found.append((None, f"{rel} cannot be listed, so what it holds cannot be checked"))
+
+    for folder, dirs, files in os.walk(out, onerror=unlisted):
+        for name in dirs + files:
+            p = Path(folder, name)
+            rel = p.relative_to(out).as_posix()
+            mode = p.lstat()
+            if stat.S_ISLNK(mode.st_mode):
+                try:
+                    inside = Path(os.path.realpath(p)).is_relative_to(top)
+                except (OSError, RuntimeError):
+                    inside = False
+                if not inside:
+                    found.append((p, f"{rel} is a link that leads outside {out.name}"))
+            elif stat.S_ISREG(mode.st_mode):
+                if mode.st_nlink > 1:
+                    found.append((p, f"{rel} has a second name, which may be a file elsewhere"))
+            elif not stat.S_ISDIR(mode.st_mode):
+                found.append((p, f"{rel} is not a file, a folder or a link"))
+    return found
+
+def _place(out: Path, rel: str) -> Path:
+    """Where to write member ``rel`` under ``out``, with its folders made.
+
+    Each folder on the way, ``out`` included, must be a real one: a link
+    there would carry the write somewhere else. A link standing at the path
+    itself, or a file that may have a second name elsewhere, is removed, never
+    written through.
+    """
+    *folders, name = rel.split("/")
+    here = out
+    for part in (None, *folders):
+        here = here / part if part else here
+        if here.is_symlink():
+            raise ValueError(f"{here} is a link, so {rel} would be written through it")
+        here.mkdir(exist_ok=True)
+    got = here / name
+    if got.is_symlink() or got.is_file():
+        got.unlink()
+    return got
 
 
 def unpacked(root: Path, stamp: str, upto: int = 0) -> Path:
-    """An archived observation unpacked to at least tier ``upto``, reusing earlier unpacking."""
-    home = root / UNPACKED
+    """An archived observation unpacked to at least tier ``upto``, reusing earlier unpacking.
+
+    An earlier unpacking is reused only while it holds no link leading outside
+    it (:func:`_reach_problems`): ``.unpacked`` may have come with the folder.
+    Otherwise it is removed and unpacked again.
+    """
+    if not is_stamp(stamp):
+        raise ValueError(f"{stamp!r} is not an observation's time stamp")
+    home = _unpack_home(root)
     got = home / stamp
+    if got.is_symlink():
+        got.unlink()
     marker = got / _DONE
-    if (marker.is_file() and int(marker.read_text() or 0) >= upto
-            and not _light_missing(root, stamp, got)):
+    if (marker.is_file() and not marker.is_symlink() and int(marker.read_text() or 0) >= upto
+            and not _light_missing(root, stamp, got) and not _reach_problems(got)):
         return got
     shutil.rmtree(got, ignore_errors=True)
-    extract(root, stamp, home, upto=upto)
+    if os.path.lexists(got):
+        raise ValueError(f"{got} could not be removed, so it cannot be unpacked again "
+                         "safely; remove it by hand")
+    try:
+        extract(root, stamp, home, upto=upto)
+    except BaseException:
+        # The archive may hold a file named like the marker, which must not
+        # make a half-finished unpacking look whole.
+        shutil.rmtree(got, ignore_errors=True)
+        raise
+    marker.unlink(missing_ok=True)
     marker.write_text(str(upto))
     return got
+
+
+def _unpack_home(root: Path) -> Path:
+    """The folder archives are unpacked into, refusing one that is a link to elsewhere."""
+    home = root / UNPACKED
+    if home.is_symlink():
+        raise ValueError(f"{home} is a link, so unpacking would write and delete outside "
+                         f"{root}; remove it to read archived observations")
+    return home
 
 
 def _light_missing(root: Path, stamp: str, got: Path) -> bool:
@@ -304,7 +471,10 @@ def _light_missing(root: Path, stamp: str, got: Path) -> bool:
 
 
 def observations(root: Path) -> list[Path]:
-    """Every observation under ``root``, folders and archives alike, oldest first."""
+    """Every observation under ``root``, folders and archives alike, oldest first.
+
+    Raises ``ValueError`` when the folder archives are unpacked into is a link.
+    """
     if not root.is_dir():
         return []
     found: dict[str, Path] = {}
@@ -315,6 +485,7 @@ def observations(root: Path) -> list[Path]:
         stamp = entry["observation"]
         if stamp in found or archive_file(root, entry) is None:
             continue
+        _unpack_home(root)
         try:
             found[stamp] = unpacked(root, stamp)
         except (OSError, ValueError, tarfile.TarError):
@@ -340,8 +511,14 @@ def past(root: Path) -> list[Path]:
 
 def archive_past(root: Path, *, dry_run: bool = False,
                  say: Callable[[str], object] = print) -> tuple[list[str], list[str]]:
-    """Archive every past observation; returns (archived, kept with the reason)."""
+    """Archive every past observation; returns (archived, kept with the reason).
+
+    Nothing is archived or removed while the manifest fails :func:`check_shape`.
+    """
     manifest = read_manifest(root)
+    problems = check_shape(manifest)
+    if problems:
+        return [], [f"{MANIFEST}: {problems[0]}; nothing was archived"]
     done: list[str] = []
     kept: list[str] = []
     for obs in past(root):

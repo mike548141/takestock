@@ -16,7 +16,7 @@ and writes:
 | **Secure Government Email note** | Every requirement of New Zealand's Secure Government Email framework, read as met, not met or not measured | `takestock comply sge` (HTML), `takestock comply sge --format text` (plain text) |
 | **Requirements** | Requirements derived from the findings, written from public standards, ready to put to a supplier | `takestock requirements` |
 
-> **Status:** version 0.1.0, alpha. The commands work end to end on the
+> **Status:** version 0.1.1, alpha. The commands work end to end on the
 > sample organisation below; the command line and file formats may still
 > change before 1.0, and [`CHANGELOG.md`](CHANGELOG.md) records each change.
 
@@ -27,12 +27,12 @@ takestock needs Python 3.11 or later. From a clone of this repository:
 ```bash
 make venv                 # .venv with takestock installed in editable mode, plus the dev tools
 . .venv/bin/activate
-takestock --version       # takestock 0.1.0
+takestock --version       # takestock 0.1.1
 ```
 
 Or into an environment of your own: `pip install -e .` (add `'.[dev]'` for
-the test tools). Once a release is on PyPI, `pip install takestock` installs
-it without a clone; the quick start below still needs the sample in
+the test tools). `pip install takestock` installs the released package from
+PyPI without a clone; the quick start below still needs the sample in
 `examples/`, which is in the repository, not the package. The only Python
 dependencies are PyYAML and openpyxl.
 

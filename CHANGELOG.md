@@ -7,6 +7,77 @@ command line or a file format, and its entry says how.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-20
+
+A security release. If you run takestock over observations that someone else
+gave you, please update.
+
+### Security
+
+- **A crafted observations folder could make takestock 0.1.0 delete, overwrite
+  or read files outside it.** takestock 0.1.0 trusted what an `observations/`
+  folder's `ARCHIVE-MANIFEST.json` and archives said about where files go, and
+  followed links left in the folders it writes reports into. With the rights
+  of the person running it, a crafted folder could:
+  - **delete a folder elsewhere**, through a manifest entry whose observation
+    was a path, whenever past observations were listed. `takestock observe`
+    lists them when it looks for an earlier certificate-log answer to reuse,
+    and `takestock cmdb` when it dates a certificate by the earliest
+    observation that saw it;
+  - **overwrite a file elsewhere with bytes the supplier chose**, through a
+    link at `observations/.unpacked`, when an archived observation was
+    unpacked, whether for a plain listing or for `--carry-scan`; and with a
+    single digit, through a link packed under the name of takestock's own
+    marker file;
+  - **overwrite a file elsewhere with a report**, through a link, or a second
+    name for that file, left where `takestock cmdb`, `takestock requirements`
+    or `takestock comply` writes into the observation folder, through a link
+    standing in for the register's or the requirements' folder or the
+    register's `csv` folder, or through an observation folder that is itself
+    a link leading elsewhere, such as a crafted `latest`;
+  - **have a file from elsewhere read** as if it were part of an archived
+    observation, through a link packed where the manifest lists a file,
+    through a link the manifest lists, or through links in an
+    `observations/.unpacked/<stamp>/` folder supplied with a finished marker.
+
+  Now, when an archive is unpacked, a manifest entry is refused when its
+  observation is not a time stamp, its archive is not named after it, or a
+  member's path is not a plain relative one or is listed twice. Among the
+  members being unpacked, one is refused when the manifest does not list it,
+  or lists it as another type or with another link target. No member is
+  written through a link, and a listed link that, followed, leads outside the
+  observation's folder is removed and refused, and a file standing where a
+  member goes is removed before the member is written. An earlier unpacking
+  is reused only while it holds no link leading outside it, no file with a
+  second name, nothing that is not a file, folder or link, and no folder that
+  cannot be listed; otherwise it is removed and unpacked again, and unpacking
+  stops if it cannot be removed. The report writers remove a file or link
+  standing at a name they write before writing it, the register and
+  requirements writers refuse a folder that is a link, and a report is not
+  written into an observation folder that a link carries outside the folder
+  it is named in.
+  `obsarchive.archive_past`, which packs past observations (no command calls
+  it), does nothing while the manifest fails `check_shape`.
+
+- **Not fixed in this release:** a plain (unarchived) observation folder is
+  read as it stands, so a link inside one is followed and the file it points
+  at is read. Run takestock only over unarchived observations you trust, or
+  check them for links first.
+
+### Changed
+
+- `obsarchive.unpacked()`, and `obsarchive.observations()` when there is an
+  archive to unpack, raise `ValueError` when `.unpacked` itself is a link. Anyone
+  who has pointed it at another disk needs to replace it with a real folder.
+- The register and requirements writers raise `ValueError` when the folder
+  they write into is a link, including one named on the command line. Name
+  the real folder instead.
+- `takestock cmdb`, `takestock requirements` and `takestock comply` stop with
+  an error rather than write a report into an observation folder that,
+  followed through a link, leads outside the folder it is named in. A
+  `latest` link to an observation beside it is fine; otherwise name where to
+  write the report.
+
 ## [0.1.0] — 2026-10-17
 
 The first release.
