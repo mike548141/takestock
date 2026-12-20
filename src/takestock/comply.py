@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config
+from .util import fresh_file, in_observation
 
 
 class NothingToRead(ValueError):
@@ -165,7 +166,7 @@ def run(standard_id: str, observation_dir: Path, target_ref: str, *, fmt: str = 
     result = standard.evaluate(obs, target)
     if fmt == "html":
         rendered = standard.html(result, obs, target)
-        out = out or obs / standard.html_name
+        out = out or in_observation(obs, standard.html_name)
     elif fmt == "text":
         rendered = standard.text(result, obs, target)
     else:
@@ -174,5 +175,8 @@ def run(standard_id: str, observation_dir: Path, target_ref: str, *, fmt: str = 
         out = Path(out)
         out.parent.mkdir(parents=True, exist_ok=True)
         # Text gets the newline ``print`` would add, so the file matches what stdout shows.
-        out.write_text(rendered if fmt == "html" else rendered + "\n", encoding="utf-8")
+        # A link left at the name, in an observation folder someone else
+        # supplied, would carry the write elsewhere: it is replaced instead.
+        fresh_file(out).write_text(rendered if fmt == "html" else rendered + "\n",
+                                   encoding="utf-8")
     return rendered, out, standard.unmet(result)

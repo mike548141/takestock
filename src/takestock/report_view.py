@@ -62,6 +62,7 @@ from . import stages as stages_mod
 from .model import VERDICT_ORDER, CryptoAsset, load_assets
 from .plaintext import PortTable
 from .rejudge import Rejudged, Voice, as_written, rejudge
+from .util import fresh_file
 
 #: The ``format`` value every report view carries.
 FORMAT = "takestock-report-view"
@@ -494,11 +495,17 @@ def build(observation: Path, target: Mapping[str, Any] | None,
 
 
 def write(view: Mapping[str, Any], path: Path) -> Path:
-    """Write ``view`` as JSON to ``path`` (a directory gets :data:`FILE_NAME`); the path written."""
+    """Write ``view`` as JSON to ``path`` (a directory gets :data:`FILE_NAME`); the path written.
+
+    A file or link already standing at the name written is replaced, never
+    written through. (The command clears a link standing at the default name
+    in the observation folder before calling this, so it is not taken for a
+    folder.)
+    """
     out = Path(path)
     if out.is_dir():
         out = out / FILE_NAME
-    out.write_text(json.dumps(view, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    fresh_file(out).write_text(json.dumps(view, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return out
 
 

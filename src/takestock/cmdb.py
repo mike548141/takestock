@@ -104,6 +104,7 @@ from .lifecycle import (
     OS_NAME_SOURCE_NAME_KEY,
     OS_SOURCE_NAME_KEY,
 )
+from .util import in_observation
 
 MEASURED = "measured"
 REPORTED = "reported"
@@ -3056,7 +3057,7 @@ def _main(argv: Sequence[str] | None) -> int:
                         help="a target profile whose cmdb:, organisation and branding: "
                              "blocks set the register's options")
     args = parser.parse_args(argv)
-    out = args.out or args.observation / "cmdb"
+    out = args.out or in_observation(args.observation, "cmdb")
     register, paths = build_and_write(args.observation, out, keys=args.keys,
                                       ip_plan=args.ip_plan, target=args.target)
     for path in paths:

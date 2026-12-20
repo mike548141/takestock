@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .util import fresh_file, real_folder
+
 JSON_NAME = "cmdb.json"
 XLSX_NAME = "cmdb.xlsx"
 CSV_DIR = "csv"
@@ -91,13 +93,14 @@ def _compact(node: Any) -> Any:
 def write_json(register: Mapping[str, Any], path: Path) -> Path:
     """The whole register as one JSON document, the schema beside the data."""
     body = {k: v for k, v in register.items() if k != "key_ledger"}
-    path.write_text(json.dumps(_compact(body), indent=1, default=str, ensure_ascii=False) + "\n")
+    fresh_file(path).write_text(
+        json.dumps(_compact(body), indent=1, default=str, ensure_ascii=False) + "\n")
     return path
 
 
 def write_keys(register: Mapping[str, Any], path: Path) -> Path:
     """The key ledger, one JSON record per line."""
-    path.write_text("".join(json.dumps(r, sort_keys=True) + "\n"
+    fresh_file(path).write_text("".join(json.dumps(r, sort_keys=True) + "\n"
                             for r in register.get("key_ledger") or []))
     return path
 
@@ -134,11 +137,11 @@ _RELATIONSHIP_COLUMNS = ["from", "from_name", "type", "to", "to_name", "count", 
 
 def write_csv(register: Mapping[str, Any], directory: Path) -> list[Path]:
     """One CSV per declared class, and one for the relationships."""
-    directory.mkdir(parents=True, exist_ok=True)
+    real_folder(directory)
     written: list[Path] = []
     for spec in register["schema"]["classes"]:
         columns = _class_columns(register, spec["name"])
-        path = directory / f"{slug(spec['name'])}.csv"
+        path = fresh_file(directory / f"{slug(spec['name'])}.csv")
         with path.open("w", newline="") as fh:
             out = csv.writer(fh)
             out.writerow(_ITEM_FIXED + columns)
@@ -146,7 +149,7 @@ def write_csv(register: Mapping[str, Any], directory: Path) -> list[Path]:
                 if item["class"] == spec["name"]:
                     out.writerow(_item_row(item, columns))
         written.append(path)
-    path = directory / "relationships.csv"
+    path = fresh_file(directory / "relationships.csv")
     with path.open("w", newline="") as fh:
         out = csv.writer(fh)
         out.writerow(_RELATIONSHIP_COLUMNS)
@@ -381,7 +384,7 @@ def write_xlsx(register: Mapping[str, Any], path: Path, *, theme: Any = None) ->
             ", ".join(a["carried_by"]), a["note"]] for a in register["schema"]["attributes"]],
           widths={"attribute": 26, "carried_by": 50, "note": 90})
 
-    wb.save(path)
+    wb.save(fresh_file(path))
     return path
 
 
@@ -543,11 +546,11 @@ def jira_assets(register: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
 
 def write_jira_assets(register: Mapping[str, Any], directory: Path) -> list[Path]:
     """Write :func:`jira_assets`'s two documents into ``directory``; return their paths."""
-    directory.mkdir(parents=True, exist_ok=True)
+    real_folder(directory)
     mapping, chunk = jira_assets(register)
     out = []
     for name, body in ((JIRA_MAPPING_NAME, mapping), (JIRA_DATA_NAME, chunk)):
-        path = directory / name
+        path = fresh_file(directory / name)
         path.write_text(json.dumps(body, indent=1, ensure_ascii=False) + "\n")
         out.append(path)
     return out
@@ -559,8 +562,13 @@ def write_all(register: Mapping[str, Any], out_dir: Path, *, theme: Any = None,
 
     ``theme`` styles the workbook (:func:`workbook_style`); ``jira_assets``
     also writes the Jira Assets import into ``jira-assets/``.
+
+    Raises ``ValueError`` when ``out_dir``, or a folder written in it, is a
+    link: by default it sits in the observation folder, which may have come
+    from someone else. A file or link already standing at a name written is
+    replaced, never written through.
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
+    real_folder(out_dir)
     paths = ([write_json(register, out_dir / JSON_NAME)]
              + write_csv(register, out_dir / CSV_DIR)
              + [write_xlsx(register, out_dir / XLSX_NAME, theme=theme),

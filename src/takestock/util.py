@@ -4,6 +4,10 @@ Everything here wraps an external program (``dig``, ``curl``, the macOS
 ``security`` keychain tool) or does a little parsing. Failures are reported in
 band rather than raised, so one unreachable host never stops a whole run: a
 command that cannot run returns text starting with ``__ERROR__``.
+
+Three helpers serve the writers: :func:`in_observation`, :func:`fresh_file`
+and :func:`real_folder` keep a write inside the folder it is aimed at when
+that folder came from someone else.
 """
 
 from __future__ import annotations
@@ -19,6 +23,45 @@ from . import __version__
 
 #: Prefix on the text :func:`run` returns when the command could not run at all.
 ERROR_PREFIX = "__ERROR__"
+
+
+def fresh_file(path: Path) -> Path:
+    """``path``, with whatever file or link stood there removed, ready to be written anew.
+
+    A link, or a second name for a file elsewhere, left at ``path`` in a folder
+    someone else supplied would carry the write to that other file. Removing it
+    first keeps the write in ``path``'s own folder.
+    """
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    return path
+
+
+def in_observation(observation: Path, name: str) -> Path:
+    """Where a report named ``name`` goes by default: inside ``observation``.
+
+    Raises ``ValueError`` when ``observation``, followed through any link (such
+    as ``latest``), leads outside the folder it is named in: a folder someone
+    else supplied could point it anywhere, and the report would land there.
+    """
+    named = Path(observation).absolute()
+    if not named.resolve().is_relative_to(named.parent.resolve()):
+        raise ValueError(f"{observation} leads outside {named.parent} through a link, so a "
+                         "report written into it would land there; name where to write it")
+    return Path(observation) / name
+
+
+def real_folder(folder: Path) -> Path:
+    """``folder``, made if missing. Raises ``ValueError`` when it is a link.
+
+    Writing into a folder that is a link writes wherever the link points,
+    which, in a folder someone else supplied, can be anywhere.
+    """
+    if folder.is_symlink():
+        raise ValueError(f"{folder} is a link, so writing there would write outside it; "
+                         "remove the link, or name a real folder")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def run(cmd: list[str], timeout: int = 60, stdin_text: str | None = None) -> str:

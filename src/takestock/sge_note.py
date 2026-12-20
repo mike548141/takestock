@@ -34,6 +34,7 @@ from typing import Any
 from . import config, htmlpage, sge
 from .exits import EXIT_CLEAN, EXIT_FINDINGS, guarded
 from .htmlpage import esc
+from .util import fresh_file
 
 STATUS_LABEL = {sge.PASS: "Met", sge.FAIL: "Not met", sge.NOT_MEASURED: "Not measured"}
 STATUS_ORDER = (sge.PASS, sge.FAIL, sge.NOT_MEASURED)
@@ -582,8 +583,9 @@ def render_note(results: sge.Report, target: dict, out_path: str | Path, *,
     """Write the note for ``results`` to ``out_path`` and return the path."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(build_note(results, target, standard=standard, evidence=evidence,
-                              observation=observation, theme=theme), encoding="utf-8")
+    fresh_file(out).write_text(build_note(results, target, standard=standard,
+                                          evidence=evidence, observation=observation,
+                                          theme=theme), encoding="utf-8")
     return out
 
 

@@ -55,6 +55,7 @@ from .model import (
     VERDICT_ORDER,
     is_informational_flag,
 )
+from .util import fresh_file
 
 #: The CycloneDX inventory an observation is compared by; written last, so its
 #: presence marks a finished run.
@@ -755,7 +756,7 @@ def render_what_changed(summary: Mapping[str, Any], *, organisation: str = "",
 def write_what_changed(path: Path, summary: Mapping[str, Any], *, organisation: str = "",
                        observed: str = "", wording: Wording = DEFAULT_WORDING) -> Path:
     """Write :func:`render_what_changed` to ``path`` and return it."""
-    path = Path(path)
+    path = fresh_file(Path(path))
     path.write_text(render_what_changed(summary, organisation=organisation, observed=observed,
                                         wording=wording), encoding="utf-8")
     return path

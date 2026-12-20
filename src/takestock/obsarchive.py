@@ -54,9 +54,11 @@ trusted to say where to write. A path that is not a plain relative one, an
 observation not named by a time stamp, and an archive member the manifest
 does not list, or lists as another type or with another link target, are
 refused; and nothing is written through a symbolic link below the folder a
-caller names. A link the manifest
-does list is unpacked as it stands, so a program that opens it follows it, as
-it would in a folder that was never archived.
+caller names. A link the manifest does list is unpacked as it stands only
+while, followed, it leads to a place inside the observation's folder; one that
+leads outside is removed and refused. An earlier unpacking is reused only while
+it holds no such link, no file with a second name and nothing that is not a
+file, folder or link.
 """
 
 from __future__ import annotations
@@ -66,6 +68,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import warnings
 import zlib
@@ -650,15 +653,61 @@ def extract(root: Path, stamp: str, dest: Path, *, upto: int = 2,
     held = [m for m in entry["members"] if "held_in" in m and _tier(m["path"]) <= upto]
     if held:
         _fetch_held(root, manifest, held, out)
+    # Checked once every member is out, since a later link can change where an
+    # earlier one leads. What reaches outside is removed before the refusal.
+    reaching = _reach_problems(out)
+    for where, _why in reaching:
+        if where is not None:
+            where.unlink()
+    if reaching:
+        raise ValueError(f"{stamp}/{reaching[0][1]}")
     return out
 
+
+def _reach_problems(out: Path) -> list[tuple[Path | None, str]]:
+    """What in folder ``out`` reaches outside it, each with why; [] when nothing does.
+
+    A link that, followed, leads outside ``out``; a file with a second name (a
+    hard link), which may be a file elsewhere; anything that is not a file, a
+    folder or a link; and a folder that cannot be listed, since what it holds
+    cannot be checked. The path is None for a folder that cannot be listed.
+    """
+    if not out.is_dir():
+        return []
+    top = out.resolve()
+    found: list[tuple[Path | None, str]] = []
+
+    def unlisted(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else out
+        rel = where.relative_to(out).as_posix() if where.is_relative_to(out) else str(where)
+        found.append((None, f"{rel} cannot be listed, so what it holds cannot be checked"))
+
+    for folder, dirs, files in os.walk(out, onerror=unlisted):
+        for name in dirs + files:
+            p = Path(folder, name)
+            rel = p.relative_to(out).as_posix()
+            mode = p.lstat()
+            if stat.S_ISLNK(mode.st_mode):
+                try:
+                    inside = Path(os.path.realpath(p)).is_relative_to(top)
+                except (OSError, RuntimeError):
+                    inside = False
+                if not inside:
+                    found.append((p, f"{rel} is a link that leads outside {out.name}"))
+            elif stat.S_ISREG(mode.st_mode):
+                if mode.st_nlink > 1:
+                    found.append((p, f"{rel} has a second name, which may be a file elsewhere"))
+            elif not stat.S_ISDIR(mode.st_mode):
+                found.append((p, f"{rel} is not a file, a folder or a link"))
+    return found
 
 def _place(out: Path, rel: str) -> Path:
     """Where to write member ``rel`` under ``out``, with its folders made.
 
     Each folder on the way, ``out`` included, must be a real one: a link
     there would carry the write somewhere else. A link standing at the path
-    itself is removed, never followed.
+    itself, or a file that may have a second name elsewhere, is removed, never
+    written through.
     """
     *folders, name = rel.split("/")
     here = out
@@ -668,7 +717,7 @@ def _place(out: Path, rel: str) -> Path:
             raise ValueError(f"{here} is a link, so {rel} would be written through it")
         here.mkdir(exist_ok=True)
     got = here / name
-    if got.is_symlink():
+    if got.is_symlink() or got.is_file():
         got.unlink()
     return got
 
@@ -743,7 +792,9 @@ def unpacked(root: Path, stamp: str, upto: int = 0, *,
     """An archived observation unpacked to at least tier ``upto``, reusing earlier unpacking.
 
     ``manifest`` saves a read of the one under ``root`` when the caller
-    already holds it.
+    already holds it. An earlier unpacking is reused only while it holds no
+    link leading outside it (:func:`_reach_problems`): ``.unpacked`` may have
+    come with the folder. Otherwise it is removed and unpacked again.
     """
     if not is_stamp(stamp):
         raise ValueError(f"{stamp!r} is not an observation's time stamp")
@@ -752,7 +803,8 @@ def unpacked(root: Path, stamp: str, upto: int = 0, *,
     if got.is_symlink():
         got.unlink()
     marker = got / _DONE
-    if marker.is_file() and int(marker.read_text() or 0) >= upto:
+    if (marker.is_file() and not marker.is_symlink() and int(marker.read_text() or 0) >= upto
+            and not _reach_problems(got)):
         if not (_registered_light or _registered_light_prefixes):
             return got
         if manifest is None:
@@ -760,6 +812,9 @@ def unpacked(root: Path, stamp: str, upto: int = 0, *,
         if not _light_missing(entry_for(manifest, stamp), got):
             return got
     shutil.rmtree(got, ignore_errors=True)
+    if os.path.lexists(got):
+        raise ValueError(f"{got} could not be removed, so it cannot be unpacked again "
+                         "safely; remove it by hand")
     try:
         extract(root, stamp, home, upto=upto, manifest=manifest)
     except BaseException:

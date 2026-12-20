@@ -22,6 +22,7 @@ from pathlib import Path
 from . import __version__, carry, comply, config, diff, rerun
 from .exits import EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, guarded
 from .observe import ObserveRefused, Options, observe
+from .util import fresh_file, in_observation
 
 EXIT_CODES = f"""\
 exit codes:
@@ -318,7 +319,8 @@ def _rerun(args: argparse.Namespace) -> int:
 
 def _cmdb(args: argparse.Namespace) -> int:
     from . import cmdb
-    _register, paths = cmdb.build_and_write(args.observation, args.out or args.observation / "cmdb",
+    out = args.out or in_observation(args.observation, "cmdb")
+    _register, paths = cmdb.build_and_write(args.observation, out,
                                             keys=args.keys, ip_plan=args.ip_plan,
                                             target=args.target)
     for path in paths:
@@ -358,7 +360,7 @@ def _requirements(args: argparse.Namespace) -> int:
     from . import requirements
     assets, gaps = requirements.load_observation(args.observation)
     reqs = requirements.derive(assets, requirements.load_catalogue(args.catalogue), gaps)
-    paths = requirements.write_outputs(reqs, args.out or args.observation / "requirements",
+    paths = requirements.write_outputs(reqs, args.out or in_observation(args.observation, "requirements"),
                                        source=args.observation.resolve().name)
     for p in paths.values():
         print(p)
@@ -408,7 +410,9 @@ def _diff(args: argparse.Namespace) -> int:
         print(f"takestock: {config.display_path(out)} exists with different content; not "
               "replaced (--force replaces it, --no-write skips it)", file=sys.stderr)
     else:
-        out.write_text(md, encoding="utf-8")
+        # The after-observation may have come from someone else: a link left at
+        # the name is replaced, never written through.
+        fresh_file(in_observation(args.after, diff.CHANGES_FILE)).write_text(md, encoding="utf-8")
         print(f"takestock: wrote {config.display_path(out)}", file=sys.stderr)
     if d["coverage_lost"]:
         print(f"takestock: {len(d['coverage_lost'])} collector(s) lost coverage, so their "
@@ -425,7 +429,8 @@ def _view(args: argparse.Namespace) -> int:
         config.set_inbox(args.inbox)
     target = config.load_target(args.target)
     view = report_view.build(args.observation, target, args.previous)
-    out = report_view.write(view, args.out or args.observation / report_view.FILE_NAME)
+    out = report_view.write(view, args.out or fresh_file(
+        in_observation(args.observation, report_view.FILE_NAME)))
     print(config.display_path(out))
     print(f"{len(view['rows'])} asset(s); disposition basis "
           f"{view['observation']['disposition_set']['state']}", file=sys.stderr)
