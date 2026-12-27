@@ -249,7 +249,37 @@ def test_the_dns_reader_reads_zone_files_and_private_zone_exports(tmp_path):
 @pytest.fixture()
 def clean_registry(monkeypatch):
     monkeypatch.setattr(ipam, "READERS", dict(ipam.READERS))
-    monkeypatch.setattr(ipam, "_entry_points_loaded", False)
+    monkeypatch.setattr(ipam, "_installed", [])
+    monkeypatch.setattr(ipam, "_loaded", {})
+
+
+class EntryPoint:
+    """An installed package's offer of a reader, as package metadata gives it."""
+
+    def __init__(self, name: str, value: str, note: str = "") -> None:
+        self.name, self.value, self._note = name, value, note
+
+    def load(self):
+        if not self._note:
+            raise ImportError("no such module")
+
+        def read(src, paths, h):
+            h.notes[src["id"]].append(self._note)
+        return read
+
+
+def installed(monkeypatch, *offers: EntryPoint) -> None:
+    monkeypatch.setattr(ipam, "_installed", None)
+    monkeypatch.setattr(ipam.metadata, "entry_points",
+                        lambda group: list(offers) if group == ipam.ENTRY_POINT_GROUP else [])
+
+
+def notes_of(tmp_path: Path, **source) -> list[str]:
+    """The notes a plan with one source of these keys gives it."""
+    doc = minimal(sources=[{"id": "p", "path": "p.csv", **source}])
+    files = {"p.csv": "ip,host\n192.0.2.10,bench-01\n"}
+    plan = ipam.build_plan(write_plan(tmp_path, doc, files), tmp_path / "exports")
+    return plan["sources"][0]["notes"]
 
 
 def test_an_organisation_can_plug_in_its_own_reader(tmp_path, clean_registry):
@@ -368,20 +398,53 @@ def test_the_registry_refuses_a_duplicate_a_document_kind_and_an_unknown_kind(tm
 
 
 def test_readers_are_found_through_entry_points(tmp_path, clean_registry, monkeypatch):
-    def read_none(src, paths, h):
-        h.notes[src["id"]].append("read by a plugged-in reader")
+    installed(monkeypatch, EntryPoint("from-plugin", "acme.readers:read", "read by acme"))
+    assert notes_of(tmp_path, kind="from-plugin") == ["read by acme"]
 
-    class EntryPoint:
-        name = "from-plugin"
 
-        def load(self):
-            return read_none
+def test_a_kind_takestock_and_a_package_both_read_is_not_settled_in_silence(tmp_path, clean_registry,
+                                                                           monkeypatch):
+    installed(monkeypatch, EntryPoint("csv", "acme.readers:read", "read by acme"))
+    columns = {"ip": "ip", "name": "host"}
+    with pytest.raises(IpamError, match="source p: more than one reader is offered for 'csv'.*"
+                                        "module: acme.readers, module: takestock"):
+        notes_of(tmp_path, kind="csv", columns=columns)
+    assert notes_of(tmp_path, kind="csv", module="acme.readers") == ["read by acme"]
+    assert notes_of(tmp_path, kind="csv", columns=columns, module="takestock") == ["1 row read"]
+    with pytest.raises(IpamError, match="no reader for 'csv' is offered by module 'other'"):
+        notes_of(tmp_path, kind="csv", module="other")
+    # A kind only one of them reads needs no choice.
+    installed(monkeypatch, EntryPoint("other-kind", "acme.readers:read", "read by acme"))
+    assert notes_of(tmp_path, kind="csv", columns=columns) == ["1 row read"]
 
-    monkeypatch.setattr(ipam.metadata, "entry_points",
-                        lambda group: [EntryPoint()] if group == ipam.ENTRY_POINT_GROUP else [])
-    doc = minimal(sources=[{"id": "p", "kind": "from-plugin", "path": "p.txt"}])
-    plan = ipam.build_plan(write_plan(tmp_path, doc, {"p.txt": ""}), tmp_path / "exports")
-    assert plan["sources"][0]["notes"] == ["read by a plugged-in reader"]
+
+def test_two_packages_offering_one_kind_is_not_settled_in_silence(tmp_path, clean_registry,
+                                                                  monkeypatch):
+    first = EntryPoint("badge-log", "acme.readers:read", "read by acme")
+    installed(monkeypatch, first, EntryPoint("badge-log", "globex:read", "read by globex"))
+    with pytest.raises(IpamError, match="module: acme.readers, module: globex"):
+        notes_of(tmp_path, kind="badge-log")
+    assert notes_of(tmp_path, kind="badge-log", module="globex") == ["read by globex"]
+    # The same reader offered twice is one offer.
+    installed(monkeypatch, first, first)
+    assert notes_of(tmp_path, kind="badge-log") == ["read by acme"]
+
+
+def test_a_reader_registered_in_code_is_the_one_used(tmp_path, clean_registry, monkeypatch):
+    installed(monkeypatch, EntryPoint("csv", "acme.readers:read", "read by acme"))
+    ipam.register_reader("csv", lambda src, paths, h: h.notes[src["id"]].append("in code"),
+                         replace=True)
+    assert notes_of(tmp_path, kind="csv") == ["in code"]
+    assert notes_of(tmp_path, kind="csv", module="acme.readers") == ["read by acme"]
+
+
+def test_a_package_whose_reader_does_not_load_stops_the_build(tmp_path, clean_registry, monkeypatch):
+    installed(monkeypatch, EntryPoint("badge-log", "acme.readers:read"))
+    with pytest.raises(IpamError, match="'badge-log' in module 'acme.readers' could not be loaded: "
+                                        "ImportError"):
+        notes_of(tmp_path, kind="badge-log")
+    # It is loaded only when a source needs it.
+    assert notes_of(tmp_path, kind="csv", columns={"ip": "ip"}) == ["1 row read"]
 
 
 # --- placement rules on small plans --------------------------------------------------

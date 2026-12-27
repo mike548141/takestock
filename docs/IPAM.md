@@ -11,7 +11,8 @@ No single export answers all of those, so the plan joins two kinds of input:
 - a **plan file** holding what no export states: the sites, what each subnet
   is for, and which sources to read and how;
 - **sources**: exports (CSV files, DNS zone files, saved internet-registry
-  answers, or anything a plugged-in reader understands) and dated documents.
+  answers, the exports of the [products it knows](#readers), or anything a
+  plugged-in reader understands) and dated documents.
 
 The sample organisation, Example Widgets Ltd, has a complete plan file and
 exports under `examples/example-widgets/`. Every example below comes from it.
@@ -195,17 +196,19 @@ sources:
 
 | Field | Meaning |
 |---|---|
-| `id`, `kind` | Required. `kind` names a reader (`csv`, `dns-zones`, `asn-lookups`, or one you plug in), or `document` / `record` for a dated document that has no file to read |
+| `id`, `kind` | Required. `kind` names a [reader](#readers), one of takestock's or one you plug in, or `document` / `record` for a dated document that has no file to read |
+| `module` | Which reader to use when takestock and an installed package, or two packages, both offer one for the kind (see [Two readers for one kind](#two-readers-for-one-kind)) |
 | `label` | The name shown everywhere; defaults to the id |
 | `path` or `paths` | The input, relative to the exports directory unless absolute. Not used by documents |
 | `as_of`, `as_of_basis` | The source's date, and what the date means (`exported`, `issued`; default `dated`) |
 | `evidence` | `observed` or `named`, to override the reader's default |
-| `name_is` | What the name column identifies: `machine` (default), `alias` (another name for the address), `label` (a description) or `history` (a machine that has held the address at some time, from a source listing every address a device has reported) |
+| `name_is` | For `csv` sources, what the name column identifies: `machine` (default), `alias` (another name for the address), `label` (a description) or `history` (a machine that has held the address at some time, from a source listing every address a device has reported) |
 | `roams` | `true` for a source that reports addresses a machine held anywhere: home networks, hotspots, its own container bridges |
 | `authoritative_for` | Site ids for which this source is the reference |
 | `supersedes` | Source ids this one replaces |
 | `cannot_see` | For a source that `supersedes` another: detail values of sightings or segments it would never list, as `{key: [values]}` (for example `{device_kind: [Printer]}` for a newer register that lists only computers). Compared ignoring case |
 | `columns`, `delimiter` | For `csv` sources (see [Readers](#readers)) |
+| `site`, `vcenter`, `public_site`, `subnet_in_name` | For the readers of virtual and cloud platforms (see [Readers](#readers)) |
 
 Three of these change how sightings are placed:
 
@@ -413,8 +416,22 @@ one with a name counts as named; the rest count as documented only.
 
 ## Readers
 
-A reader turns one source's files into sightings. Three ship with the
-package.
+A reader turns one source's files into sightings, segments and declared
+subnets. These ship with the package:
+
+| Kind | Reads | A name is |
+|---|---|---|
+| [`csv`](#csv-default-class-observed) | any CSV, with its columns named in the plan file | as `name_is` says |
+| [`dns-zones`](#dns-zones-default-class-named) | zone files and private-zone exports | an alias |
+| [`asn-lookups`](#asn-lookups-default-class-named) | saved internet-registry answers | not given |
+| [`falcon-host-detail`](#falcon-host-detail) | CrowdStrike Falcon's host management list | a machine |
+| [`falcon-host-inventory`](#falcon-host-inventory) | a CrowdStrike Falcon host inventory in the sensor's field names | a machine |
+| [`falcon-ip-history`](#falcon-ip-history) | CrowdStrike Falcon's asset lists, with every address an asset has had | a past holder |
+| [`rvtools`](#rvtools) | RVTools workbooks | a machine |
+| [`vsphere-export`](#vsphere-export) | the vSphere Client's list exports | a machine |
+| [`prtg-devices`](#prtg-devices) | PRTG's device table | a label |
+| [`azure-network`](#azure-network) | the Azure CLI's network lists | a machine, an alias or a label |
+| [`entra-signins`](#entra-signins) | Microsoft Entra sign-in logs | a label |
 
 ### `csv` (default class: observed)
 
@@ -449,6 +466,168 @@ Reads the internet-registry answers `--lookup-asn` saved (see below). It
 adds no sightings; it attaches who announces and who holds each public
 address and subnet. If nothing has been saved yet, the source carries a
 note rather than stopping the build.
+
+### Readers for named products
+
+The readers below are of class `observed` unless the source says otherwise.
+Each checks that its files hold what it needs, as the readers of an
+observation do:
+
+- **A file that cannot be used stops the build**, with a message naming it: it
+  is empty, not UTF-8 text, or damaged; it has no rows, or lacks a column the
+  reader needs; or that column holds nothing in any row. Where nothing is a
+  possible answer (a virtual platform with no standard networks, a
+  subscription with no route tables), an export of nothing is read as none.
+- **A file read in part leaves a note** on its source that begins
+  `coverage gap:`. It says when an optional column is missing and what is
+  lost, how many rows, cells or values were left out, that the file stops
+  part-way through a row, or that it holds exactly as many rows as the
+  product's publisher says an export stops at. No such note means nothing was
+  found wrong, not that the file is whole: one that ends between two rows looks
+  complete.
+
+A value where an address should be that is not one (a device watched by its host
+name, say) is left out and counted. Workbooks are read without evaluating
+formulas, so a cell holding one is read as the formula's text.
+
+A CSV export's headings are matched ignoring case and extra spaces, except where
+a section says otherwise. A workbook's headings and a JSON file's property names
+are matched exactly.
+
+#### `falcon-host-detail`
+
+The list on the Falcon console's host management page, exported as CSV. Needs
+`Hostname` and `Local IP`; also reads `Last Seen`, `Type`, `OS Version`,
+`MAC Address`, `Host Groups` and `External IP`. Each machine is placed at its
+local address on the day it was last seen. Each external address becomes one
+sighting labelled with how many machines leave from it, with the first 25 of
+their names in order. A machine that several files list behind one address is
+counted once.
+
+#### `falcon-host-inventory`
+
+A CSV with one row per machine in the sensor's own field names, as an event
+search query writes it: `ComputerName` and `LocalAddressIP4` are needed, and
+`LastSeen`, `ProductType`, `Version`, `MAC` and `MachineDomain` are read.
+`LastSeen` is a date written year first, or a count since 1970 in milliseconds
+(thirteen digits) or seconds (ten). `ProductType` may be
+CrowdStrike's code (1 Desktop, 2 Domain Controller, 3 Server) or a word.
+IPv6 addresses are not read.
+
+#### `falcon-ip-history`
+
+One or more of the console's asset lists, exported as CSV with the
+`IP address history` column and either `Hostname` or `Discovered asset name`;
+`OS version` and `Manufacturer` are read too. A list with no `OS version` is
+taken as whole, since a list of assets with no sensor has none. The names are of class `history`:
+past holders, which never make a conflict. The list gives no date for each
+address, so the source's `as_of` stands.
+
+#### `rvtools`
+
+One or more RVTools workbooks (`.xlsx`). Four sheets are read, and one that is
+missing is a coverage gap:
+
+| Sheet | Needs | Gives |
+|---|---|---|
+| `dvPort` | `Port` | a segment for each distributed port group, with its `Switch` and `VLAN` |
+| `vPort` | `Port Group` | a segment for each standard port group. A group is listed once for each host; if its VLAN differs between hosts, the first is used and a coverage gap says so |
+| `vNetwork` | `VM`, `IPv4 Address` | each machine's addresses, on the VLAN of the port group in `Network` |
+| `vSC_VMK` | `Host`, `IP Address` | each host's own interfaces, with `role: hypervisor host interface` |
+
+The columns of IPv6 addresses are not read.
+
+#### `vsphere-export`
+
+A folder of lists exported from the vSphere Client, under the names it gives
+them:
+
+- `dvpgForVCenter_Name.csv` (distributed port groups) needs `Name` and
+  `VLAN ID`, and reads `Distributed Switch`. `VLAN access: 20` gives an access
+  segment, and `VLAN trunk: 0-4094` a trunk with the VLANs it carries;
+- `stdnwsForVCenter_Name.csv` (standard networks) needs `Name`. It has no VLAN
+  and names no switch;
+- `vmsForDatacenter_Name.csv` (virtual machines) needs `Name` and `IP Address`,
+  and gives every IPv4 and IPv6 address each guest reports. It does not say
+  which port group an address is on.
+
+All three must be there. With several vCenters in one folder, add a label after
+each list's name (`vmsForDatacenter_Name East.csv`) and give it to the source as
+`vcenter: East`. Without `vcenter`, the folder may hold only one of each.
+
+A segment from either VMware reader carries `switch_type` (`distributed` or
+`standard`) in its detail, for a newer source's `cannot_see`. Port groups whose
+name ends in `DVUplinks`, with or without a number after it, are a distributed
+switch's own uplinks and are left out. A standard port group with the name of a
+distributed one is left out with a coverage gap. Both readers take two options:
+
+| Field | Meaning |
+|---|---|
+| `site` | The site the segments belong to |
+| `subnet_in_name` | How a segment's name states its subnet. Without it, no subnet is read from a name |
+
+Neither product exports a port group's subnet. Where names state it, a pattern
+says how:
+
+```yaml
+subnet_in_name:
+  pattern: '\((?P<network>[\d.]+)/(?P<prefix>\d+)\)'
+```
+
+The pattern is a Python regular expression, searched for in the name. With this
+one, `users (192.0.2.64/26)` is on `192.0.2.64/26`. The group `network` is
+needed; an IPv4 network may stop at the octets the name gives, and the rest are
+zero. The prefix length comes from the group `prefix`, or, for names that leave
+it out, from `prefix_length:` beside the pattern. A name the pattern does not
+match has no subnet, and one it matches that gives no network is a coverage gap.
+
+#### `prtg-devices`
+
+PRTG's device table, as XML or CSV from its HTTP API:
+
+```text
+/api/table.xml?content=devices&columns=objid,name,host,group,probe,status&count=50000
+```
+
+`objid`, `host`, and `name` or `device` are needed. The name is what a person
+called the device, so it labels the address. A device PRTG watches by its host
+name has no address in the table, so it is not placed, and a coverage gap counts
+such devices. The table's limits are described with
+[`prtg_sensors`](COLLECTORS.md#prtg_sensors), which reads the same table.
+
+#### `azure-network`
+
+A folder of JSON lists, as the Azure CLI prints them. At least one must be there,
+and each of the others that is missing is a coverage gap:
+
+| File | Printed by | Gives |
+|---|---|---|
+| `vnets.json` | `az network vnet list` | a declared subnet for each virtual network's ranges, each of its subnets, and each peered network's ranges |
+| `nics.json` | `az network nic list` | each interface's private addresses, by its machine's name, or its private endpoint's or its own as an alias |
+| `public-ips.json` | `az network public-ip list` | each address, and a declared subnet of that one address |
+| `local-gateways.json` | `az network local-gateway list` | each VPN peer's address, and any single address routed to it. A wider range routed to a peer is not added |
+| `route-tables.json` | `az network route-table list` | each route's next hop, where it is an address |
+| `dns-resolver-endpoints.json` | `az dns-resolver inbound-endpoint list` | each DNS resolver endpoint's address |
+
+Local network gateways are listed one resource group at a time, and resolver
+endpoints one resolver at a time: join the lists into one. A resource whose
+settings are nested under `properties` is read the same. The lists cover the
+subscription they were asked of, and no other. `public_site` names the site the
+public addresses belong to when no site's ranges hold them.
+
+#### `entra-signins`
+
+One or more sign-in logs downloaded as CSV from the Microsoft Entra admin
+centre. Needs the `IP address` column (headings are matched exactly, apart from
+spaces around them), and reads `Date (UTC)`. Each address becomes one sighting
+labelled with how many sign-ins came from it, dated by the newest. No account,
+application or location is kept. A sign-in that is in two of the source's files
+is counted once, and a note says how many were.
+
+Most addresses in such a log are where people were, not the organisation's own.
+Mark the source `roams: true`, so that it only places an address inside a subnet
+the plan already holds. A log in which no row carries an address, or some do not,
+is a coverage gap and does not stop the build.
 
 ### Plugging in a reader
 
@@ -495,7 +674,26 @@ switch-export = "mypackage.readers:read_switch_export"
 ```
 
 A reader loaded this way takes the defaults (required input, class
-`observed`); a source can still set `evidence:`.
+`observed`); a source can still set `evidence:`. It is loaded only when a source
+needs it.
+
+#### Two readers for one kind
+
+When an installed package offers a reader for a kind takestock reads itself, or
+two packages offer one for the same kind, using either would be a guess, so the
+build stops and lists them. The source says which it means with `module:`: the
+module the package's entry point names, or `takestock` for takestock's own.
+
+```yaml
+  - id: monitoring
+    kind: prtg-devices
+    module: mypackage.readers      # or: takestock
+    path: devices.csv
+```
+
+`module:` chooses among the readers that are offered; it does not load any other
+module. A reader registered in code with `register_reader(..., replace=True)` is
+the one used, unless the source gives a `module:`.
 
 When several sources report one segment (the same name at the same site),
 its row comes from the newest of them. Where the newest gives it no VLAN and
@@ -505,8 +703,7 @@ is. A VLAN the newest source states is never replaced, a trunk, which
 carries many VLANs, is never given an older single one, and a VLAN an older
 source gave a trunk is never kept.
 
-Segments and declared subnets only arrive through plugged-in readers. A
-subnet a source declares that the plan file lacks is added with
+A subnet a source declares that the plan file lacks is added with
 `origin: declared by a source`, and its `confidence` follows the source's
 evidence class:
 

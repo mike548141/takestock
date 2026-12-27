@@ -9,6 +9,17 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **The IP address plan reads eight more kinds of export.** `falcon-host-detail`,
+  `falcon-host-inventory` and `falcon-ip-history` (CrowdStrike Falcon's host and
+  asset lists), `rvtools` (RVTools workbooks), `vsphere-export` (the vSphere
+  Client's list exports), `prtg-devices` (PRTG's device table, XML or CSV),
+  `azure-network` (the Azure CLI's network lists) and `entra-signins` (Microsoft
+  Entra sign-in logs, reduced to a count for each address). An export that
+  cannot be used stops the build and names the file; one read in part leaves a
+  note that begins `coverage gap:` and says what was left out. A port group's
+  subnet is read from its name only when the source's new `subnet_in_name:` says
+  how names state it. See `docs/IPAM.md` § *Readers*.
+
 - **The workbook says why a verdict is weak.** Two columns follow the verdict
   in the Inventory sheet: why it is below acceptable (each cause, what was
   read that shows it, and why it matters) and what would have to change. A TLS
@@ -1090,6 +1101,15 @@ command line or a file format, and its entry says how.
   reads as before. See `docs/COLLECTORS.md` § *falcon_logon_events*.
 
 ### Changed
+
+- **Two readers for one kind of IP plan source stop the build.** When an
+  installed package offers a reader for a kind takestock reads itself, or two
+  packages offer one for the same kind, the build stops and lists them, and the
+  source's new `module:` says which to use. Until now takestock's own reader was
+  used without a word, and so was the first of two packages' readers. A package
+  that already offers a reader for one of the eight new kinds above meets this:
+  add `module:` to each source of that kind, naming the package's module or
+  `takestock`.
 
 - **The `falcon_logon_events` group change row writes lowercase snake_case
   keys.** Its `extra` keys are now `user_account_added_to_group_events` and

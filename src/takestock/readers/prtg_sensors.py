@@ -436,7 +436,7 @@ def _second_not_read(table: Table, key: str) -> coverage.Gap:
         nature=coverage.NO_DATA)
 
 
-def _table_gaps(table: Table, spec: _table.ReadSpec) -> list[coverage.Gap]:
+def table_gaps(table: Table, spec: _table.ReadSpec) -> list[coverage.Gap]:
     """The gaps for a table that was read and may be short, or had rows left out."""
     out = []
     if table.shortfall:
@@ -980,7 +980,7 @@ def _second(ctx: Context, key: str, content: str, gaps: list[coverage.Gap]) -> T
     if table.problem:
         gaps.append(_second_not_read(table, key))
         return None
-    gaps += _table_gaps(table, READS[key])
+    gaps += table_gaps(table, READS[key])
     return table
 
 
@@ -1024,7 +1024,7 @@ def step(ctx: Context) -> StepResult:
     why = table.problem or missing_columns(table, READS["sensors"])
     if why:
         return StepResult(gaps=[_not_read(f"{ctx.input.name} was not used, because {why}")])
-    gaps = _table_gaps(table, READS["sensors"])
+    gaps = table_gaps(table, READS["sensors"])
     readings = _second(ctx, "readings", "sensors", gaps)
     devices = _second(ctx, "devices", "devices", gaps)
     if readings and not (table.shortfall or readings.shortfall):

@@ -37,7 +37,7 @@ authorised hosts ┘   (collectors/*)          │
                   cmdb.py                 requirements.py         comply.py ─► sge.py + sge_note.py
               (configuration register)  (requirements register)  (standards conformance)
 
-plan file + exports ─► ipam.py + ipam_view.py ─► IP address plan   (reads no observation)
+plan file + exports ─► ipam.py + ipam_readers.py + ipam_view.py ─► IP address plan   (reads no observation)
 ```
 
 ### 1. Collect (`observe.py`, `collectors/`)
@@ -285,7 +285,7 @@ Each output reads a finished observation, never the network:
 | `cmdb.py`, `cmdb_export.py` | `assets.json`, `summary.json`, `data/cmdb-schema.yaml`; with `--target`, the profile's `cmdb:` block and the schema overlay it names | `cmdb/`: JSON, a CSV per class, a workbook and the key ledger; on request, a Jira Assets import in `cmdb/jira-assets/` |
 | `requirements.py` | `assets.json`, the gaps in `summary.json`, `data/requirements-catalogue.yaml` | `requirements/`: Markdown, a workbook and JSON |
 | `comply.py`, over `sge.py` and `sge_note.py` | `assets.json`, `raw/`, `data/secure-government-email.yaml`, the profile | `sge-note.html`, or the report as text |
-| `ipam.py`, `ipam_view.py` | an `<stem>.ipam.yaml` plan file and the exports it names | `<stem>.json`, `.csv` and `.html` |
+| `ipam.py`, `ipam_view.py`, over `ipam_readers.py` (the readers for named products) and `ipam_harvest.py` (what a reader fills in) | an `<stem>.ipam.yaml` plan file and the exports it names | `<stem>.json`, `.csv` and `.html` |
 | `remediation.py` | the graded rows (`assets.json` loaded as `CryptoAsset`), optionally `summary.json` | a plan as a dict: units of work, fix kinds and the axes it does not model (see [`DISPOSITIONS.md`](DISPOSITIONS.md#units-of-work)); nothing is written to disk |
 | `nocontrol.py` | the graded rows and the `falcon_dns` reader's rows, `summary.json`'s `flows` and `third_party` blocks, the profile's `third_party:` and `infrastructure:` | a position on each supplier as a dict: ranking, levers, windows, gaps and requirements for a procurement (see [`DISPOSITIONS.md`](DISPOSITIONS.md#cryptography-the-organisation-does-not-control)); nothing is written to disk |
 | `diff.py` | two observations' `bom.cdx.json` and the run record in their `summary.json` | the comparison as a dict, as Markdown (`changes.md`, which `takestock diff` writes) and as a short summary (`what-changed.md`, on request); every sentence from a `Wording` a caller may replace. A tool with its own observation layout builds each side with `diff.side_from_bom` |
@@ -413,7 +413,7 @@ a new collector or reader declares itself without editing a central list
 | `obsarchive.register_light_prefix(*prefixes)` | Path prefixes whose members join the first tier, such as one source's raw answers; an earlier unpacking that lacks them is unpacked again | `raw/ct-` |
 | `cmdb.register_source_strength(source, strength)` | The evidence strength a source's rows carry in the register when a row does not say (for example `reported` for a management system's own records) | None: rows default to `measured` |
 | `config.register_overlay_suffix(*suffixes)` | File suffixes beside a profile that are overlays, never profiles | `.dispositions.yaml`, `.derived-ports.yaml`, `.cmdb-schema-overlay.yaml` and `.ipam.yaml` |
-| `ipam.register_reader(kind, fn, optional=False, evidence="observed", replace=False)`, or the entry-point group `takestock.ipam_readers` | A reader for one kind of IP plan source | `csv`, `dns-zones`, `asn-lookups` |
+| `ipam.register_reader(kind, fn, optional=False, evidence="observed", replace=False)`, or the entry-point group `takestock.ipam_readers` | A reader for one kind of IP plan source. Where two are offered for one kind, the source's `module:` chooses | The kinds [`IPAM.md`](IPAM.md#readers) lists |
 | `plugins.Plugin(...)`, found in takestock's readers library (`readers/`), through the entry-point group `takestock.collectors`, or by a profile's `module:` or `path:` | A plug-in collector: its name, kind, input and step. It runs only when the profile's `plugins:` list names it (see [`PLUGINS.md`](PLUGINS.md)) | The readers library, listed in `readers/__init__.py` ([`COLLECTORS.md`](COLLECTORS.md#the-readers-library)) |
 | `comply.register(Standard(...))`; `comply.REGISTRY` | A standard `takestock comply` can read an observation against: its id, title, requirement data, and its evaluate, text, HTML and unmet functions (see [Adding a standard](#adding-a-standard)) | `sge`, registered in `comply.py` |
 | `coverage.SCOPE_AREAS` | Whole areas of an assessment, so a gap that names a whole area (undone work, not a gap) is refused | Empty: a caller fills it or passes its own |

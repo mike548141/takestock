@@ -27,12 +27,15 @@ reports is counted and set aside. A site may also name an
 only where the authoritative source holds the same address. A subnet can narrow
 who may populate it with ``only_sources``.
 
-**Readers.** Three ship with the package: ``csv`` (any CSV, with the column
-mapping declared in the plan file), ``dns-zones`` (zone files and private-zone
+**Readers.** Three are here: ``csv`` (any CSV, with the column mapping
+declared in the plan file), ``dns-zones`` (zone files and private-zone
 record-set exports, read with :mod:`takestock.zonefile`) and ``asn-lookups``
-(saved internet-registry answers, see :func:`lookup_asn`). An organisation can
+(saved internet-registry answers, see :func:`lookup_asn`). Those for named
+products' exports are in :mod:`takestock.ipam_readers`. An organisation can
 add its own reader without changing the package, with :func:`register_reader`
-or through the ``takestock.ipam_readers`` entry-point group.
+or through the ``takestock.ipam_readers`` entry-point group; where that gives
+two readers for one kind, the source says which it means
+(:func:`reader_for`).
 
 **Lifecycle.** Every site and subnet has a state from one vocabulary,
 :data:`LIFECYCLE`: ``planned``, ``live``, ``retiring`` or ``retired``. A
@@ -62,14 +65,17 @@ import socket
 import sys
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from . import config, htmlpage, util, zonefile
+from . import config, htmlpage, ipam_readers, util, zonefile
 from .exits import EXIT_CLEAN, EXIT_ERROR, guarded
+from .ipam_harvest import Harvest, IpamError, Segment, Sighting
+from .ipam_harvest import addresses as _ips
+from .ipam_harvest import day as _day
 
 SCHEMA_VERSION = 1
 
@@ -128,57 +134,6 @@ STATE_CHANGE_KINDS: dict[str, bool] = {
 }
 
 
-class IpamError(ValueError):
-    """The plan file or a source cannot be read as declared."""
-
-
-@dataclass
-class Sighting:
-    """One source saying one address was associated with one name."""
-
-    ip: str
-    name: str
-    source: str
-    seen: str = ""
-    detail: dict[str, Any] = field(default_factory=dict)
-    name_is: str = "machine"
-
-
-@dataclass
-class Segment:
-    """A layer-2 network a source reports: a VLAN, a switch port group or the like."""
-
-    source: str
-    site: str
-    name: str
-    vlan: int | None = None
-    subnet: str | None = None
-    switch: str = ""
-    #: Anything else the source says about it; a newer source's ``cannot_see``
-    #: is compared with these values as it is with a sighting's.
-    detail: dict[str, Any] = field(default_factory=dict)
-    #: How the segment is attached: ``access`` (one VLAN), ``trunk`` (carries
-    #: many VLANs, so ``vlan`` is at most its native VLAN), or "" when the
-    #: source does not say.
-    mode: str = ""
-    #: For a trunk, the VLANs it carries as the source writes them
-    #: (``"10,20,30-39"``), or "" when not stated.
-    trunk_vlans: str = ""
-
-
-@dataclass
-class Harvest:
-    """Everything the readers found, before it is placed in the plan."""
-
-    sightings: list[Sighting] = field(default_factory=list)
-    segments: list[Segment] = field(default_factory=list)
-    #: Subnets a source states exist: cidr -> {"source", "name", optional "site"}.
-    declared: dict[str, dict[str, Any]] = field(default_factory=dict)
-    notes: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
-    #: Internet-registry facts by address, from :func:`read_asn_lookups`.
-    registry: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-
 Reader = Callable[[dict, list[Path], Harvest], None]
 
 
@@ -194,7 +149,16 @@ class ReaderSpec:
 
 
 READERS: dict[str, ReaderSpec] = {}
-_entry_points_loaded = False
+
+#: What a source's ``module:`` says to choose takestock's own reader of a kind
+#: that an installed package offers a reader for as well.
+OWN_MODULE = "takestock"
+#: takestock's own readers, by kind; a kind whose entry in :data:`READERS` is
+#: another was replaced in code.
+_BUILT_IN: dict[str, ReaderSpec] = {}
+#: The readers installed packages offer, found once and loaded when used.
+_installed: list[metadata.EntryPoint] | None = None
+_loaded: dict[tuple[str, str], ReaderSpec] = {}
 
 
 def register_reader(kind: str, fn: Reader, *, optional: bool = False,
@@ -214,48 +178,58 @@ def register_reader(kind: str, fn: Reader, *, optional: bool = False,
     READERS[kind] = ReaderSpec(fn, optional, evidence)
 
 
-def _load_entry_points() -> None:
-    global _entry_points_loaded
-    if _entry_points_loaded:
-        return
-    _entry_points_loaded = True
-    for ep in metadata.entry_points(group=ENTRY_POINT_GROUP):
-        if ep.name not in READERS:
-            register_reader(ep.name, ep.load())
+def _offered(kind: str) -> list[metadata.EntryPoint]:
+    """The entry points that offer a reader of ``kind``, each target once."""
+    global _installed
+    if _installed is None:
+        _installed = list(metadata.entry_points(group=ENTRY_POINT_GROUP))
+    return list({ep.value: ep for ep in _installed if ep.name == kind}.values())
 
 
-def reader_for(kind: str) -> ReaderSpec | None:
-    """The reader registered for ``kind``, looking in installed entry points if needed."""
-    if kind not in READERS:
-        _load_entry_points()
-    return READERS.get(kind)
+def _module_of(ep: metadata.EntryPoint) -> str:
+    return ep.value.partition(":")[0].strip()
+
+
+def reader_for(kind: str, module: str = "") -> ReaderSpec | None:
+    """The reader for ``kind``, or None when nothing offers one.
+
+    A reader registered in code is used as registered. Otherwise takestock's
+    own readers and those that installed packages offer stand equal: where
+    more than one answers to ``kind``, none is picked by itself, and
+    ``module`` (a source's ``module:``) says which is meant,
+    :data:`OWN_MODULE` for takestock's own or the module the package's entry
+    point names. Raises :class:`IpamError` when it does not say, or names one
+    that is not offered.
+    """
+    held, own = READERS.get(kind), _BUILT_IN.get(kind)
+    if held is not None and held is not own and not module:
+        return held
+    offers = _offered(kind)
+    names = [OWN_MODULE] * (own is not None) + [_module_of(ep) for ep in offers]
+    if not names and held is None:
+        return None
+    listed = ", ".join(f"module: {n}" for n in sorted(names)) or "none"
+    if module:
+        if names.count(module) != 1:
+            raise IpamError(f"{'no' if module not in names else 'more than one'} reader for "
+                            f"{kind!r} is offered by module {module!r}; offered: {listed}")
+    elif len(names) > 1:
+        raise IpamError(f"more than one reader is offered for {kind!r}, so none was used. Give "
+                        f"the source one of: {listed}")
+    if own is not None and (module or names[0]) == OWN_MODULE:
+        return own
+    ep = next(e for e in offers if not module or _module_of(e) == module)
+    key = (kind, ep.value)
+    if key not in _loaded:
+        try:
+            _loaded[key] = ReaderSpec(ep.load())
+        except Exception as exc:  # noqa: BLE001 - whatever a package's import raises
+            raise IpamError(f"the reader for {kind!r} in module {_module_of(ep)!r} could not be "
+                            f"loaded: {type(exc).__name__}: {exc}") from exc
+    return _loaded[key]
 
 
 # --- small parsers -----------------------------------------------------------
-
-_IP_SPLIT = re.compile(r"[\s;,|]+")
-
-
-def _ips(raw: str) -> tuple[list[str], int]:
-    """The addresses in a cell that may hold several, and how many tokens were not addresses."""
-    out: list[str] = []
-    rejected = 0
-    for token in _IP_SPLIT.split(raw or ""):
-        token = token.strip().strip("[]")
-        if not token:
-            continue
-        try:
-            out.append(str(ipaddress.ip_address(token)))
-        except ValueError:
-            rejected += 1
-    return out, rejected
-
-
-def _day(value: Any) -> str:
-    """The ``YYYY-MM-DD`` a timestamp starts with, or ""."""
-    m = re.match(r"(\d{4}-\d{2}-\d{2})", str(value or "").strip())
-    return m.group(1) if m else ""
-
 
 def _net(cidr: Any) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
     return ipaddress.ip_network(str(cidr), strict=False)
@@ -596,6 +570,9 @@ def read_asn_lookups(src: dict, paths: list[Path], h: Harvest) -> None:
 register_reader("csv", read_csv)
 register_reader("dns-zones", read_dns_zones, evidence="named")
 register_reader("asn-lookups", read_asn_lookups, optional=True, evidence="named")
+for _kind, _fn in ipam_readers.READERS.items():
+    register_reader(_kind, _fn)
+_BUILT_IN.update(READERS)
 
 
 # --- reading the plan file ---------------------------------------------------
@@ -654,7 +631,7 @@ def _evidence_class(src: dict) -> str:
         return "documented"
     if src.get("evidence"):
         return str(src["evidence"])
-    spec = reader_for(src["kind"])
+    spec = reader_for(src["kind"], str(src.get("module") or ""))
     return spec.evidence if spec else "observed"
 
 
@@ -671,10 +648,13 @@ def harvest(cfg: dict, exports_dir: Path) -> Harvest:
         kind = src["kind"]
         if kind in DOCUMENT_KINDS:
             continue
-        spec = reader_for(kind)
+        try:
+            spec = reader_for(kind, str(src.get("module") or ""))
+        except IpamError as exc:
+            raise IpamError(f"source {sid}: {exc}") from exc
         if spec is None:
-            raise IpamError(f"source {sid}: no reader for kind {kind!r}; registered: "
-                            f"{', '.join(sorted(READERS))}")
+            raise IpamError(f"source {sid}: no reader for kind {kind!r}; known: "
+                            f"{', '.join(sorted({*READERS, *(e.name for e in _installed or [])}))}")
         paths = _source_paths(src, exports_dir)
         missing = [p for p in paths if not p.exists()]
         if missing and spec.optional:
