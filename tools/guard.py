@@ -60,6 +60,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +100,17 @@ def pieces(text: str, fold: bool = True) -> list[str]:
     return _PIECE.findall(text.casefold() if fold else text)
 
 
+@lru_cache(maxsize=4)
+def _split_once(text: str, fold: bool) -> tuple[str, str]:
+    """A text's pieces, joined with spaces and with nothing between them.
+
+    Every term is looked for in the same text, so the text is split once and
+    kept, not split again for each term.
+    """
+    found = pieces(text, fold)
+    return " " + " ".join(found) + " ", "".join(found)
+
+
 class Term:
     """One denylist entry, ready to match. The original text is kept only in memory."""
 
@@ -111,8 +123,8 @@ class Term:
         self.size = len(flat)
 
     def found_in(self, text: str) -> bool:
-        found = pieces(text, fold=not self.case)
-        return self.seq in " " + " ".join(found) + " " or bool(self.flat and self.flat in "".join(found))
+        spaced, flat = _split_once(text, not self.case)
+        return self.seq in spaced or bool(self.flat and self.flat in flat)
 
 
 def make_term(line: str) -> Term:
