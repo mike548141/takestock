@@ -420,7 +420,7 @@ def _sheet(workbook: Any, name: str, path: Path, notes: _Notes) -> list[Mapping[
                   "is not in the plan")
         return []
     spec = READS[f"rvtools:{name}"]
-    head = {str(c).strip() for c in next(workbook[name].iter_rows(values_only=True), ())
+    head = {str(c).strip() for c in next(rvtools.whole(workbook[name]).iter_rows(values_only=True), ())
             if c is not None} - {""}
     if not head:
         raise IpamError(f"the {spec.what} of {path.name} was not used: it has no heading row")

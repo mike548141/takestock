@@ -54,6 +54,9 @@ lysator.liu.se
 openshift.io
 # Publisher of the CNSA 2.0 algorithm suite, cited in the baseline policy.
 nsa.gov
+# Publisher of the Known Exploited Vulnerabilities catalogue, which the vulnerability
+# join reads a downloaded copy of.
+cisa.gov
 # Host-name endings Microsoft documents for Microsoft 365's own MX records
 # (learn.microsoft.com, "How SMTP DNS-based Authentication of Named Entities
 # (DANE) works"), which the exchange_online

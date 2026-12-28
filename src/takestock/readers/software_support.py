@@ -1,7 +1,8 @@
 """Software releases that carry a decision: vendor support dates and exploited defects.
 
 A ``general`` plug-in (``docs/PLUGINS.md``). It reads the files a software
-census produced and writes the rows takestock's configuration register
+census produced (``takestock census`` and ``takestock vulnerabilities`` write
+them, and any other tool may) and writes the rows takestock's configuration register
 (``takestock cmdb``) turns into **Software Release** items, so a release
 reaches the register with its vendor's support date and any known-exploited
 defect open against it. The register never opens a census file itself: this
@@ -112,7 +113,7 @@ NAME = "software_support"
 SOURCE = "software_support"
 SOURCE_NAME = "Software census, vendor support bands and exploited-defect join"
 #: The manifest's name beside the profile: ``<profile stem>`` plus this.
-MANIFEST_SUFFIX = ".software-census.yaml"
+MANIFEST_SUFFIX = config.SOFTWARE_CENSUS_SUFFIX
 #: ``settings:`` key naming a lifecycle table other than takestock's.
 LIFECYCLE_SETTING = "lifecycle"
 
@@ -153,7 +154,8 @@ READS: dict[str, _table.ReadSpec] = {
         may_be_blank=("version", "line", "band_at_as_of", "condition_at_as_of"), keys=("product",),
         optional={"holds_until": _RELEASE + "the date each band holds until.",
                   "vendor_sources": _RELEASE + "the vendor page each band was read from."},
-        also=("as_of", "matched_by")),
+        # A census in which no row has a lifecycle line grades nothing. The reader says so.
+        also=("as_of", "matched_by"), empty_is_an_answer=True),
     "products_output": _table.ReadSpec(
         "software census vulnerability file", _table.NO_LIMIT_KNOWN,
         needed=("product", "version", "hosts_open", "kev_listed_cves", "kev_detail"),
@@ -183,9 +185,14 @@ ATTRIBUTION_NOTE = (
     "vendor and product beside it. Where the two name different products that is evidence "
     "about the export's data, not about this product")
 
-_FROM_OBSERVATION = re.compile(r"^observation-")
+#: How the name of a census source read from an earlier observation begins.
+OBSERVATION_SOURCE = "observation-"
+_FROM_OBSERVATION = re.compile(rf"^{OBSERVATION_SOURCE}")
+#: Written for a date the catalogue does not give.
+NO_DATE = "not given"
 _CATALOGUE_DETAIL = re.compile(
-    r"(CVE-\d{4}-\d+) \(added (\d{4}-\d{2}-\d{2}), due (\d{4}-\d{2}-\d{2})\)")
+    rf"(CVE-\d{{4}}-\d+) \(added (\d{{4}}-\d{{2}}-\d{{2}}|{NO_DATE}), "
+    rf"due (\d{{4}}-\d{{2}}-\d{{2}}|{NO_DATE})\)")
 
 Table = list[dict[str, str]]
 Record = dict[str, Any]
@@ -336,6 +343,39 @@ def _support_block(row: Mapping[str, str], lines: Mapping[str, Mapping[str, Any]
     }
 
 
+def _named(row: Mapping[str, str]) -> dict[str, str]:
+    """Each identifier a vulnerability row's detail names, and its due date ("" when not given)."""
+    return {cve: "" if due == NO_DATE else due
+            for cve, _added, due in _CATALOGUE_DETAIL.findall(str(row.get("kev_detail") or ""))}
+
+
+def one_per_spelling(vulnerabilities: Iterable[Mapping[str, str]]) -> dict[tuple[str, str], Record]:
+    """The vulnerability rows by spelling, rows that differ only by case or spaces made one.
+
+    Their identifiers are put together. Their counts cannot be, since a host can be in both, so
+    the largest is kept.
+    """
+    out: dict[tuple[str, str], Record] = {}
+    for r in vulnerabilities:
+        held = out.setdefault(spelling_key(r["product"], r["version"]), dict(r))
+        if held.get("kev_detail") != r.get("kev_detail"):
+            held["kev_detail"] = "; ".join(filter(None, (held.get("kev_detail"), r.get("kev_detail"))))
+        for count in ("hosts_open", "cves_open", "kev_listed_cves"):
+            held[count] = str(max(_int(held.get(count)), _int(r.get(count))))
+        held["kev_listed_cves"] = str(max(_int(held["kev_listed_cves"]), len(_named(held))))
+    return out
+
+
+def by_identifier(catalogue: Iterable[Mapping[str, str]]) -> dict[str, Mapping[str, str]]:
+    """The catalogue rows by identifier; of two for one, the row that says ransomware uses it."""
+    out: dict[str, Mapping[str, str]] = {}
+    for r in catalogue:
+        cve = str(r.get("cve") or "").upper()
+        if cve not in out or _fold(r.get("known_ransomware_use")) == "known":
+            out[cve] = r
+    return out
+
+
 def catalogue_attribution(catalogue: Mapping[str, Mapping[str, str]],
                           ids: Iterable[str]) -> dict[str, str]:
     """The catalogue's own vendor and product for each identifier it names.
@@ -360,16 +400,14 @@ def _ransomware(catalogue: Mapping[str, Mapping[str, str]], ids: Iterable[str]) 
 
 def _exploited_block(row: Mapping[str, str], catalogue: Mapping[str, Mapping[str, str]],
                      export_date: str) -> Record:
-    due: dict[str, str] = {}
-    for cve, _added, due_date in _CATALOGUE_DETAIL.findall(str(row.get("kev_detail") or "")):
-        due[cve] = due_date
+    due = _named(row)
     ids = sorted(due)
     return {
         "open": _int(row.get("kev_listed_cves")),
         "identifiers": ids,
         "due_by_id": due,
         "catalogue_attribution": catalogue_attribution(catalogue, ids),
-        "past_due_at_export": sum(1 for c in ids if export_date and due[c] < export_date),
+        "past_due_at_export": sum(1 for c in ids if export_date and due[c] and due[c] < export_date),
         "known_ransomware_use": _ransomware(catalogue, ids),
         "export_date": export_date,
         "hosts_with_any_open_defect": _int(row.get("hosts_open")),
@@ -473,12 +511,12 @@ def fold(census: Table, support: Table, vulnerabilities: Table, catalogue: Table
     note_for = {str(n.get("line") or ""): str(n.get("note") or "") for n in declaration_notes or []}
     lines = {str(ln["id"]): ln for ln in dataset.get("lines") or []}
     sources = dataset.get("sources") or {}
-    catalogue_by_id = {str(r.get("cve") or ""): r for r in catalogue}
+    catalogue_by_id = by_identifier(catalogue)
 
     graded_by: dict[tuple[str, str], Table] = {}
     for r in support:
         graded_by.setdefault(spelling_key(r["product"], r["version"]), []).append(r)
-    export_by = {spelling_key(r["product"], r["version"]): r for r in vulnerabilities}
+    export_by = one_per_spelling(vulnerabilities)
     census_by: dict[tuple[str, str], Table] = {}
     for r in census:
         census_by.setdefault(spelling_key(r["product"], r["version"]), []).append(r)
@@ -753,6 +791,39 @@ def _not_read(manifest: Path, why: str) -> coverage.Gap:
         "Re-run the census, support and vulnerability analyses the manifest names.")
 
 
+def _said(tables: Mapping[str, Table]) -> list[coverage.Gap]:
+    """What the files' own rows leave unsure, each as a gap."""
+    products, listed = tables["products_output"], tables["kev_output"]
+    merged, ids = one_per_spelling(products), by_identifier(listed)
+    found: list[tuple[str, str, str]] = []
+    if tables["census"] and not tables["support"]:
+        found.append(("the software census support file has no rows: no census row was matched to a "
+                      "vendor lifecycle line", "No release carries a support date. Releases with an "
+                      "exploited defect open are still written.",
+                      "Check the lifecycle table and the manifest's aliases, and grade the census again."))
+    if n := len(products) - len(merged):
+        found.append((f"the software census vulnerability file has {n:,} more row(s) than product and "
+                      "version spellings, once case and spaces are set aside",
+                      "Rows for one spelling were put together: every identifier is kept, and each "
+                      "host count is the largest, so it may be too low.",
+                      "Write one row for each spelling."))
+    if n := len(listed) - len(ids):
+        found.append((f"the software census exploited-defect file has {n:,} more row(s) than "
+                      "identifiers", "One row was used for each identifier.",
+                      "Write one row for each identifier."))
+    short = [f"{_tidy(r['product'])} {_tidy(r['version'])}".strip() for r in merged.values()
+             if exploited_open(r) and _int(r["kev_listed_cves"]) != len(_named(r))]
+    if short:
+        found.append((f"for {len(short):,} product and version spelling(s) the software census "
+                      f"vulnerability file counts more catalogued defects than it names ({short[0]}"
+                      + (" and others)" if len(short) > 1 else ")"),
+                      "The release is written without the identifiers that are not named.",
+                      "Write each in kev_detail as CVE-2099-1 (added 2030-01-02, due 2030-01-23)."))
+    return [coverage.gap(coverage.NOT_MEASURED, text, impact=impact, harvest=harvest,
+                         impact_kind=coverage.NARROWS_CONFIDENCE, nature=coverage.LOW_FIDELITY)
+            for text, impact, harvest in found]
+
+
 def collect(target: Mapping[str, Any], dataset: Mapping[str, Any]) -> tuple[list[CryptoAsset], list]:
     """The census's rows and gaps: ``([], [gap])`` where an input is missing or unreadable."""
     manifest_path = manifest_path_for_target(target)
@@ -785,7 +856,8 @@ def collect(target: Mapping[str, Any], dataset: Mapping[str, Any]) -> tuple[list
         supersede=support_spec.get("superseded_by_measurement") or [],
         declaration_notes=support_spec.get("declaration_notes") or [])
     return (rows(releases, scope, collected_at=as_of),
-            [g for reading in read.values() for g in reading.gaps()])
+            [*(g for reading in read.values() for g in reading.gaps()),
+             *_said({k: reading.rows for k, reading in read.items()})])
 
 
 def _dataset(settings: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:

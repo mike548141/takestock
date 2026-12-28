@@ -24,6 +24,13 @@ from . import __version__
 #: Prefix on the text :func:`run` returns when the command could not run at all.
 ERROR_PREFIX = "__ERROR__"
 
+#: Text shaped like a credential, which a command that copies cells out of an export refuses to
+#: write: a private key, a cloud access key's ID, or a secret's name with a value beside it.
+CREDENTIAL_SHAPES = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|"
+    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*\S{6,}",
+    re.IGNORECASE)
+
 
 def fresh_file(path: Path) -> Path:
     """``path``, with whatever file or link stood there removed, ready to be written anew.

@@ -676,3 +676,46 @@ def test_no_exploited_defect_is_an_answer_and_an_empty_census_is_not(tmp_path):
     _write(tmp_path, "census.csv", ss.CENSUS_COLUMNS, [])
     built, gaps = ss.collect(target, DATASET)
     assert built == [] and "census.csv holds no rows" in gaps[0]
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_two_rows_for_one_spelling_keep_every_identifier_and_are_said(tmp_path, first):
+    target, (_, _, v, _) = _census_files(tmp_path), _inputs()
+    twin = vuln(product="gasket ", version="1.0", hosts_open=7, cves_open=1, kev_listed_cves=0)
+    rows = [twin, *v] if first else [*v, twin]
+    _write(tmp_path, "vuln-products.csv", ss.PRODUCT_COLUMNS, rows)
+    built, gaps = ss.collect(target, DATASET)
+    [gasket] = [a for a in built if a.name.casefold() == "gasket 1.0"]
+    exploited = gasket.extra[ss.RELEASE_KEY]["covered"][0]["exploited"]
+    assert exploited["identifiers"] == ["CVE-2099-15"]
+    assert exploited["hosts_with_any_open_defect"] == 7
+    assert len(gaps) == 1 and "1 more row(s) than product and version spellings" in gaps[0]
+
+
+def test_a_second_catalogue_row_for_one_identifier_is_said_and_known_use_kept(tmp_path):
+    target, (_, _, _, k) = _census_files(tmp_path), _inputs()
+    _write(tmp_path, "vuln-catalogue.csv", ss.CATALOGUE_COLUMNS,
+           [*k, catalogue(cve="CVE-2099-11", known_ransomware_use="Unknown", hosts_open=1)])
+    built, gaps = ss.collect(target, DATASET)
+    five = next(a for a in built if a.name == "Widget OS 5").extra[ss.RELEASE_KEY]
+    assert five["exploited"]["known_ransomware_use"] == 1
+    assert len(gaps) == 1 and "1 more row(s) than identifiers" in gaps[0]
+
+
+def test_defects_survive_a_support_file_with_no_rows(tmp_path):
+    target = _census_files(tmp_path)
+    _write(tmp_path, "census-support.csv", ss.SUPPORT_COLUMNS, [])
+    built, gaps = ss.collect(target, DATASET)
+    assert {a.name for a in built} >= {"Gasket 1.0", "Widget OS 5.1", "Widget OS 5 (x64)"}
+    assert len(gaps) == 1 and "support file has no rows" in gaps[0]
+
+
+def test_a_catalogued_defect_counted_and_not_named_is_said(tmp_path):
+    target, (_, _, v, _) = _census_files(tmp_path), _inputs()
+    v[2]["kev_detail"] = "CVE-2099-15 (added 2030-01-01, due not given)"
+    v[0]["kev_detail"] = "CVE-2099-11"
+    _write(tmp_path, "vuln-products.csv", ss.PRODUCT_COLUMNS, v)
+    built, gaps = ss.collect(target, DATASET)
+    gasket = next(a for a in built if a.name == "Gasket 1.0").extra[ss.RELEASE_KEY]["exploited"]
+    assert (gasket["identifiers"], gasket["past_due_at_export"]) == (["CVE-2099-15"], 0)
+    assert len(gaps) == 1 and "counts more catalogued defects than it names (Widget OS 5.1)" in gaps[0]

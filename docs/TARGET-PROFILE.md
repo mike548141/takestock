@@ -15,8 +15,9 @@ its overlays can carry. The sample organisation in
 - **Overlay**: a file beside a profile, named after it, that adds to it:
   `<stem>.dispositions.yaml`, `<stem>.derived-ports.yaml`,
   `<stem>.cmdb-schema-overlay.yaml`, `<stem>.ipam.yaml`,
-  `<stem>.daemon-dictionary.yaml`, `<stem>.pqc-positions.yaml` and
-  `<stem>.flows.yaml`. An overlay is never read as a profile.
+  `<stem>.daemon-dictionary.yaml`, `<stem>.pqc-positions.yaml`,
+  `<stem>.flows.yaml` and `<stem>.software-census.yaml`. An overlay is never
+  read as a profile.
 - **Inbox**: the directory supplied exports are read from.
 - **Observation**: one run's output directory, named by its UTC time stamp.
 
@@ -32,6 +33,7 @@ its overlays can carry. The sample organisation in
     example-widgets.daemon-dictionary.yaml  overlay: the organisation's own process names (optional)
     example-widgets.pqc-positions.yaml    overlay: suppliers' published post-quantum positions (optional)
     example-widgets.flows.yaml            overlay: the information-flow channel map (optional)
+    example-widgets.software-census.yaml  overlay: the software census manifest (optional)
   inbox/                                  exports supplied by hand
   observations/
     2030-01-31T0930Z/                     one observation
@@ -135,6 +137,7 @@ collector reads is ignored.
 | `dns` | Public DNS services, overriding `data/dns-services.yaml` key by key | the DNS and certificate-transparency collectors, and `hsts` for its DNS HTTPS-record lookup |
 | `authorisation` | Who authorised active probing, of what, and when | every active collector |
 | `scan_targets` | The hosts each active probe may contact, by group | the active collectors |
+| `scan_coverage` | Names and suppliers left out of the scan lists on purpose, each with the reason | `takestock scan-coverage` ([below](#scan_coverage)) |
 | `plaintext_ports` | Ports to check for cleartext on the published hosts | `plaintext_scan`, `implicit_tls` |
 | `ssh_inbox` | Where supplied `ssh-audit` JSON files are | `ssh_audit_inbox` |
 | `winrm_inbox` | Where the WinRM configuration export is | `winrm_config` |
@@ -293,6 +296,28 @@ batches of 60. Batches are named by the operator and run one after another.
 `internal_services` accepts only the ports listed in
 `takestock.collectors.internal_scan.INTERNAL_PORTS`; adding one is a code
 change, not a profile edit.
+
+### `scan_coverage`
+
+```yaml
+scan_coverage:
+  exempt:
+    queue.example.org: switched on for one weekend a year, and off when the scans run
+    Example Awnings: a paper contract, with no online ordering
+```
+
+`takestock scan-coverage <cmdb.json> <target>` compares the configuration
+register with the scan lists above. It lists each DNS name in the register that
+resolves, or whose resolution was not settled, and that no list holds; and each
+`third_party` entry with no `saas_443` or `smtp_25` entry of its own. An entry is
+a supplier's when its `vendor` is the same name, setting aside legal forms such as
+*Ltd* and notes in brackets, or when its `host` is under one of the supplier's
+`domains`. Sharing part of a name is not enough. `exempt` leaves out a name or a
+supplier. The reason is needed: an exemption without one is refused.
+
+It exits 1 when it lists anything and 2 when the register holds no host name to
+check. It compares lists and does not say whether a probe ran, and a name in any
+list counts, whichever port that list is for.
 
 ### `plaintext_ports`
 
@@ -708,6 +733,14 @@ Wording for the configuration register's schema, named by the profile's
 with it is never taken for a profile, and one named otherwise is still read
 when the profile names it. What it may hold is in
 [`CMDB.md`](CMDB.md#rewording-the-schema-with-an-overlay).
+
+### `<stem>.software-census.yaml`
+
+The software census manifest: the exports to read, by column, and the
+vulnerability export and catalogue extract to join. `takestock census` and
+`takestock vulnerabilities` read it and write beside it the files the
+`software_support` plug-in finds through it. It is described in full in
+[`SOFTWARE-CENSUS.md`](SOFTWARE-CENSUS.md).
 
 ### `<stem>.ipam.yaml`
 

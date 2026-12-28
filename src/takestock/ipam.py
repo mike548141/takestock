@@ -1492,10 +1492,6 @@ def csv_rows(plan: dict) -> list[dict]:
     return out
 
 
-_CREDENTIAL_SHAPES = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|"
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*\S{6,}",
-    re.IGNORECASE)
 # Keys never written out: local file locations of the inputs.
 _LOCAL_KEYS = frozenset({"path", "paths"})
 
@@ -1508,7 +1504,7 @@ def for_writing(value: Any, key: str = "") -> Any:
         return {k: for_writing(v, str(k)) for k, v in value.items() if k not in _LOCAL_KEYS}
     if isinstance(value, list):
         return [for_writing(v, key) for v in value]
-    if isinstance(value, str) and _CREDENTIAL_SHAPES.search(value):
+    if isinstance(value, str) and util.CREDENTIAL_SHAPES.search(value):
         raise IpamError(f"a value under {key!r} is shaped like a credential; nothing was "
                         "written. Find it in the export and treat it as a finding.")
     return value

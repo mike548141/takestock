@@ -88,6 +88,9 @@ PQC_POSITIONS_SUFFIX = ".pqc-positions.yaml"
 #: The suffix of a profile's information-flow channel map (see :mod:`takestock.flows`).
 FLOWS_MAP_SUFFIX = ".flows.yaml"
 
+#: The suffix of a profile's software census manifest (see :mod:`takestock.software_census`).
+SOFTWARE_CENSUS_SUFFIX = ".software-census.yaml"
+
 # Files beside a target profile that extend it rather than being a profile.
 # The ones the package itself writes about are listed here, so the list does
 # not depend on which modules happen to have been imported. Any other module
@@ -95,7 +98,8 @@ FLOWS_MAP_SUFFIX = ".flows.yaml"
 # register_overlay_suffix().
 OVERLAY_SUFFIXES: list[str] = [".dispositions.yaml", ".derived-ports.yaml", IPAM_PLAN_SUFFIX,
                                CMDB_SCHEMA_OVERLAY_SUFFIX, DAEMON_DICTIONARY_SUFFIX,
-                               PQC_POSITIONS_SUFFIX, FLOWS_MAP_SUFFIX]
+                               PQC_POSITIONS_SUFFIX, FLOWS_MAP_SUFFIX,
+                               SOFTWARE_CENSUS_SUFFIX]
 
 
 def register_overlay_suffix(*suffixes: str) -> None:

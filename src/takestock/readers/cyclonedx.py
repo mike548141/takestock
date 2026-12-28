@@ -214,6 +214,12 @@ def _walk(items: Any) -> list[dict]:
     return out
 
 
+def _entries(items: Any) -> int:
+    """How many entries the component lists hold, those that are not objects included."""
+    return sum(1 + (_entries(c.get("components")) if isinstance(c, dict) else 0)
+               for c in (items if isinstance(items, list) else []))
+
+
 def read_bom(path: Path) -> tuple[Bom | None, str]:
     """``path`` read as a CycloneDX JSON document: (the SBOM, "") or (None, why not)."""
     try:
@@ -236,7 +242,7 @@ def read_bom(path: Path) -> tuple[Bom | None, str]:
               subject_ref=str(subject.get("bom-ref") or ""), date=date,
               components=_walk(doc.get("components")))
     reading = _table.objects_checked(path, READS["components"], bom.components,
-                                     len(bom.components))
+                                     _entries(doc.get("components")))
     if reading.problem:
         return None, (reading.problem.removeprefix(f"{path.name} ") if bom.components else
                       "it lists no component, so either there is none or the scan failed")

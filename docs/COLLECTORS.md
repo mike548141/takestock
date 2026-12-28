@@ -4381,12 +4381,13 @@ Paths are relative to the manifest. The columns read are:
 | vulnerability products | `product`, `version`, `hosts_open`, `cves_open`, `kev_listed_cves`, `kev_detail` (`CVE-2099-1 (added 2030-01-02, due 2030-01-23); …`) |
 | catalogue | `cve`, `catalogue_vendor`, `catalogue_product`, `known_ransomware_use`, `hosts_open` |
 
-Other columns are ignored. The census and the vulnerability files are the
-organisation's own analyses of the exports it holds; takestock reads them and
-does not produce them. `settings: lifecycle:` names the lifecycle table the
-support bands were read from, relative to the workspace; by default it is
-`data/software-lifecycle.yaml` (takestock's, or a workspace copy), which also
-supplies each line's own product names and end dates.
+Other columns are ignored. `takestock census` and `takestock vulnerabilities`
+write these files from the organisation's exports
+([`SOFTWARE-CENSUS.md`](SOFTWARE-CENSUS.md)), and another tool may. `settings:
+lifecycle:` names the lifecycle table the support bands were read from,
+relative to the workspace; by default it is `data/software-lifecycle.yaml`
+(takestock's, or a workspace copy), which also supplies each line's own product
+names and end dates.
 
 **A release is written only where a decision hangs on it:** the vendor band on
 the manifest's `as_of` is end-of-support or end-of-life, or security-only only
@@ -4419,7 +4420,11 @@ named measuring sources have census rows for the measured product and none of
 their support rows grades to the declared line.
 
 **Gaps.** No manifest, or an output it names that is not read, is one
-`not-collected` gap and no rows. A lifecycle table named by `settings:` that is
+`not-collected` gap and no rows. A support file with headings and no rows is
+read, with a gap: the releases with an exploited defect open are still written.
+Vulnerability rows for one spelling, case and spaces aside, are put together with
+every identifier kept, and a gap says so; another names a row that counts more
+catalogued defects than it names. A lifecycle table named by `settings:` that is
 missing, is not valid YAML or is not a mapping is one `could-not-test` gap and no
 rows. A number that cannot be read is in no population.
 Census rows whose source starts `observation-` restate an earlier run and are

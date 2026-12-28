@@ -127,11 +127,22 @@ def _on(row: dict[str, Any]) -> bool:
     return str(row.get("Powerstate")) == "poweredOn"
 
 
+def whole(worksheet: Any) -> Any:
+    """``worksheet``, to be read to its last row and column.
+
+    A workbook states each sheet's size, and openpyxl stops there when it reads one a row at a
+    time. A program that writes the size wrong would have rows left unread, with nothing said.
+    """
+    if hasattr(worksheet, "reset_dimensions"):
+        worksheet.reset_dimensions()
+    return worksheet
+
+
 def sheet(workbook: Any, name: str) -> list[dict[str, Any]]:
     """A sheet's rows keyed by its first row's headings; [] when the sheet is absent."""
     if name not in workbook.sheetnames:
         return []
-    cells = workbook[name].iter_rows(values_only=True)
+    cells = whole(workbook[name]).iter_rows(values_only=True)
     head = [str(h) if h is not None else "" for h in next(cells, [])]
     return [{h: raw[i] if i < len(raw) else None for i, h in enumerate(head)} for raw in cells]
 

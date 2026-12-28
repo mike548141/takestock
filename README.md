@@ -15,6 +15,7 @@ and writes:
 | **IP address plan** | Every site, subnet and address the evidence shows, each with its source and date | `takestock ipam` |
 | **Secure Government Email note** | Every requirement of New Zealand's Secure Government Email framework, read as met, not met or not measured | `takestock comply sge` (HTML), `takestock comply sge --format text` (plain text) |
 | **Requirements** | Requirements derived from the findings, written from public standards, ready to put to a supplier | `takestock requirements` |
+| **Software census** | Every product and version the exports name, each graded against its vendor's lifecycle, and the exploited vulnerabilities open against them | `takestock census`, `takestock vulnerabilities` |
 | **Mail path map** | The routes mail takes for an organisation's domains, the transport and signing on each hand-over, who sends as each domain, volumes, and what each domain publishes | `takestock mailpath` |
 
 > **Status:** version 0.1.1, alpha. The commands work end to end on the
@@ -236,7 +237,7 @@ Every command follows one contract, so a script can act on the result:
 | Code | Means |
 |---|---|
 | `0` | Clean: the command did its work and found nothing adverse |
-| `1` | Findings present: `observe` found a weak verdict or work on an out-of-cycle rung; `comply` found an unmet MUST requirement; `requirements` derived at least one requirement; `diff` found a change for the worse |
+| `1` | Findings present: `observe` found a weak verdict or work on an out-of-cycle rung; `comply` found an unmet MUST requirement; `requirements` derived at least one requirement; `diff` found a change for the worse; `scan-coverage` found something no scan list reads |
 | `2` | Error: bad arguments, an unreadable input, a refused scan, or an observation that could not judge because a collector failed. The observation is still written, and `summary.json` lists the failures. `diff` exits 2 when a collector lost coverage between the two observations |
 
 ## Documentation
@@ -251,6 +252,7 @@ Every command follows one contract, so a script can act on the result:
 | [`docs/DISPOSITIONS.md`](docs/DISPOSITIONS.md) | What to do about each finding: tracks, rules, decisions and dispensations |
 | [`docs/CMDB.md`](docs/CMDB.md) | The configuration register |
 | [`docs/IPAM.md`](docs/IPAM.md) | The IP address plan |
+| [`docs/SOFTWARE-CENSUS.md`](docs/SOFTWARE-CENSUS.md) | The software census, the vulnerability join, and the manifest both read |
 | [`docs/SGE-NOTE.md`](docs/SGE-NOTE.md) | The Secure Government Email note |
 | [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) | Requirements derived from the findings |
 | [`docs/REPORT-VIEW.md`](docs/REPORT-VIEW.md) | The report view: one observation as the data a page draws from, and its schema |

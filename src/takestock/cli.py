@@ -7,7 +7,10 @@ Python: ``observe`` over :mod:`takestock.observe`, ``rerun`` over
 ``comply`` over the standards registered in :mod:`takestock.comply`, and
 ``ipam`` over :mod:`takestock.ipam` where that module is installed,
 ``mailpath`` over :mod:`takestock.mailpath.run`, ``diff`` over
-:mod:`takestock.diff`, and ``view`` over :mod:`takestock.report_view`.
+:mod:`takestock.diff`, ``view`` over :mod:`takestock.report_view`, ``census`` over
+:mod:`takestock.software_census`, ``vulnerabilities`` over
+:mod:`takestock.software_vulnerabilities` and ``scan-coverage`` over
+:mod:`takestock.scan_coverage`.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import textwrap
 from importlib import import_module
 from pathlib import Path
 
-from . import __version__, carry, comply, config, diff, rerun
+from . import __version__, carry, comply, config, diff, rerun, software_census
 from .exits import EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, guarded
 from .observe import ObserveRefused, Options, observe
 from .util import fresh_file, in_observation
@@ -30,7 +33,7 @@ exit codes:
   {EXIT_FINDINGS}  findings present: observe (or rerun) found a weak verdict or work for an
      out-of-cycle rung; comply found an unmet MUST requirement;
      requirements derived at least one requirement; diff found a change for the
-     worse
+     worse; scan-coverage found something no scan list reads
   {EXIT_ERROR}  error: bad arguments, an unreadable input, a refused scan, carry or rerun, or an
      observation that could not judge because a collector failed (the
      observation is still written, and summary.json lists the failures); diff
@@ -266,6 +269,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--inbox", metavar="DIR",
                    help="read supplied exports (the information-sharing register) from DIR")
 
+    p = sub.add_parser(
+        "census", parents=[common], help="take a census of the software the exports name",
+        description=textwrap.fill(
+            "Read the exports a <stem>.software-census.yaml manifest names and write, "
+            "beside it, every product and version by the export that named it, each "
+            "graded against its vendor's lifecycle, and what could not be read "
+            "(docs/SOFTWARE-CENSUS.md). The software_support reader takes the files.", 78))
+    p.add_argument("manifest", type=Path, help="the manifest, <stem>.software-census.yaml")
+    p.add_argument("--grade-only", action="store_true",
+                   help="grade the census already written again, without reading the exports")
+
+    p = sub.add_parser(
+        "vulnerabilities", parents=[common],
+        help="join a vulnerability export to the catalogue of exploited ones",
+        description=textwrap.fill(
+            "Read the vulnerability export a census manifest names, join it by "
+            "identifier to an extract of CISA's Known Exploited Vulnerabilities "
+            "catalogue, and write what is open per product and version and one row per "
+            "catalogued defect (docs/SOFTWARE-CENSUS.md). Nothing is fetched.", 78))
+    p.add_argument("manifest", type=Path, help="the manifest, <stem>.software-census.yaml")
+    p.add_argument("--catalogue", type=Path, metavar="FILE",
+                   help="a downloaded copy of the catalogue, to make the extract from first")
+    p.add_argument("--downloaded", default="", metavar="DATE",
+                   help="the day that copy was downloaded (YYYY-MM-DD); needed with --catalogue")
+
+    p = sub.add_parser(
+        "scan-coverage", parents=[common], formatter_class=_Formatter, epilog=EXIT_CODES,
+        help="list what the register knows about and no scan list reads",
+        description=textwrap.fill(
+            "Compare a configuration register's DNS names, and the profile's suppliers, "
+            "with the profile's scan_targets lists, and list each one that no list reads "
+            "and scan_coverage: exempt: gives no reason for. Nothing is probed.", 78))
+    p.add_argument("register", type=Path, help="the register's cmdb.json, from takestock cmdb")
+    p.add_argument("target", help="a target profile: a path, or a name under targets/")
+
     sub.add_parser("version", help="print the version")
     return parser
 
@@ -437,6 +475,46 @@ def _view(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
+def _print_result(result: software_census.Result) -> int:
+    for path in result.paths:
+        print(config.display_path(path))
+    print(result.counted)
+    lost = 0
+    for said in result.said:
+        for what, text in said.lines:
+            lost += what == "gap"
+            print(f"{'coverage gap' if what == 'gap' else what}: {said.source}: {text}",
+                  file=sys.stderr)
+    if lost:
+        print(f"takestock: {lost} coverage gap(s)", file=sys.stderr)
+    return EXIT_CLEAN
+
+
+def _census(args: argparse.Namespace) -> int:
+    return _print_result(software_census.run(args.manifest, grade_only=args.grade_only))
+
+
+def _vulnerabilities(args: argparse.Namespace) -> int:
+    from . import software_vulnerabilities
+    if bool(args.catalogue) != bool(args.downloaded):
+        raise ValueError("--catalogue and --downloaded are given together or not at all")
+    return _print_result(software_vulnerabilities.run(
+        args.manifest, catalogue=args.catalogue, downloaded=args.downloaded))
+
+
+def _scan_coverage(args: argparse.Namespace) -> int:
+    from . import scan_coverage
+    found = scan_coverage.check(scan_coverage.load_items(args.register),
+                                config.load_target(args.target))
+    for u in found.unread:
+        print(f"{u.kind}: {u.name}: {u.why}")
+    for name in found.idle:
+        print(f"takestock: the exemption for {name} matches nothing checked", file=sys.stderr)
+    print(f"{len(found.unread)} of {found.checked} names and suppliers are in no scan list and "
+          "not exempted")
+    return EXIT_FINDINGS if found.unread else EXIT_CLEAN
+
+
 _COMMANDS = {
     "observe": _observe,
     "rerun": _rerun,
@@ -447,6 +525,9 @@ _COMMANDS = {
     "mailpath": _mailpath,
     "diff": _diff,
     "view": _view,
+    "census": _census,
+    "vulnerabilities": _vulnerabilities,
+    "scan-coverage": _scan_coverage,
 }
 
 

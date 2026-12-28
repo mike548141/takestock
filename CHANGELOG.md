@@ -9,6 +9,33 @@ command line or a file format, and its entry says how.
 
 ### Added
 
+- **`takestock census` takes a census of the software an organisation's exports
+  name.** A `<stem>.software-census.yaml` manifest names each export and its
+  columns: a CSV, a zip file holding one, or a workbook's sheet. RVTools
+  workbooks, the vSphere Client's lists, CycloneDX bills of materials, a
+  vulnerability export and an earlier observation are read by their own shape.
+  It writes one row per source, product and version with the number of machines
+  in that source's own unit, says where no version is known, and grades each row
+  against the software lifecycle table. A source that cannot be used, or lacks a
+  column the manifest names, stops the build; what was left out of the others is
+  printed and written to a gaps file on every build. `--grade-only` grades a
+  census again without its exports. The `software_support` reader takes the
+  files, and a manifest beside a profile is no longer taken for a profile. See
+  `docs/SOFTWARE-CENSUS.md`.
+
+- **`takestock vulnerabilities` joins a vulnerability export to CISA's catalogue
+  of exploited vulnerabilities**, on the identifier alone. It writes what is open
+  per product and version, and a row per catalogued defect with the export's view
+  and the catalogue's side by side. `--catalogue` cuts a downloaded catalogue down
+  to a dated extract that records its SHA-256, and the join reads the extract, so
+  a second run fetches nothing. An extract made for other identifiers than the
+  export now names is reported.
+
+- **`takestock scan-coverage` lists what the configuration register knows about
+  and no scan list reads**: DNS names, and declared suppliers with no address in
+  `saas_443` or `smtp_25`. The profile's new `scan_coverage: exempt:` leaves one
+  out, with a reason. It exits 1 when it lists anything.
+
 - **The IP address plan reads eight more kinds of export.** `falcon-host-detail`,
   `falcon-host-inventory` and `falcon-ip-history` (CrowdStrike Falcon's host and
   asset lists), `rvtools` (RVTools workbooks), `vsphere-export` (the vSphere
@@ -1420,6 +1447,20 @@ command line or a file format, and its entry says how.
   read `declared`.
 
 ### Fixed
+
+- **An exploited defect no longer goes missing when a product is spelled two ways.**
+  `software_support` kept only the last of two vulnerability rows whose product and
+  version differed by case or spaces. It now puts them together, keeps every
+  identifier, and says so. A support file with no rows no longer stops the reader:
+  releases with an exploited defect open are written, with a gap.
+
+- **A workbook's sheet is read to its last row.** `rvtools`, and the IP plan's
+  RVTools reader, stopped where the file's own stated size ended, so a workbook that
+  stated it wrong lost rows with nothing said.
+
+- **The `sbom` reader counts a component it cannot read.** An entry in a bill of
+  materials that is not an object was passed over, and is now in the coverage gap
+  for what was left out.
 
 - **A merge in the configuration register keeps its date and reason.** The key
   ledger's redirect line carries both (`at` and `reason`), so a build that
